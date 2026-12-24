@@ -64,19 +64,27 @@ jobs:
           node-version: '24.19.0'
           cache: 'npm'
 
-      - name: Use the long form of the runner temp directory
+      - name: Keep the Windows build outside the runner profile
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # Hosted Windows images expose TEMP and TMP as the 8.3 alias C:\Users\RUNNER~1\...; the exact-path
-          # checks in release staging reject redirected paths. Keep the directory and use its full name.
-          $long = (& node -p "require('node:fs').realpathSync.native(process.env.TEMP)").Trim()
-          if ($LASTEXITCODE -ne 0 -or $long.Contains('~') -or -not [IO.Path]::IsPathRooted($long)) {
-            throw "Could not resolve a long-form temporary directory (got '$long')."
+          # Rust path remapping does not cover every native dependency. Keep
+          # sources and compiler temp files out of the profile from the start.
+          $base = (& node -p "require('node:fs').realpathSync.native(process.env.RUNNER_TEMP)").Trim()
+          $profileRoot = [Environment]::GetFolderPath('UserProfile')
+          if ($LASTEXITCODE -ne 0 -or !$profileRoot -or $base.Contains('~') -or
+              ![IO.Path]::IsPathFullyQualified($base) -or
+              $base.StartsWith($profileRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Expected a long-form runner directory outside the Windows user profile.'
           }
-          "TEMP=$long" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "TMP=$long" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Output "TEMP and TMP: $long"
+          $root = (New-Item -ItemType Directory -Path (Join-Path $base 'core-build')).FullName
+          $long = (New-Item -ItemType Directory -Path (Join-Path $root 'temp')).FullName
+          @(
+            "CARGO_HOME=$root\cargo"
+            "RUSTUP_HOME=$root\rustup"
+            "TEMP=$long"
+            "TMP=$long"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Use the npm that wrote package-lock.json
         shell: pwsh
@@ -92,7 +100,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') { throw 'Require Windows x64' }
-          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy --no-self-update
           if ($LASTEXITCODE) { throw 'Rust installation failed' }
           'RUSTUP_TOOLCHAIN=1.100.1-x86_64-pc-windows-msvc' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           $kits = Join-Path (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10 'bin'

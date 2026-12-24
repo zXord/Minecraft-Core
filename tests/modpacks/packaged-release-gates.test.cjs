@@ -623,8 +623,11 @@ test('the build job runs every gate in order, read-only and without credentials,
   const last = assertOrdered(build.steps, [
     checkoutWithoutCredentials,
     step => pinnedNode(step) && step.with?.cache === 'npm',
-    step => /realpathSync\.native\(process\.env\.TEMP\)/u.test(String(step.run)) && /Contains\('~'\)/u.test(String(step.run)) &&
-      /"TEMP=\$long"/u.test(String(step.run)) && /"TMP=\$long"/u.test(String(step.run)) && /GITHUB_ENV/u.test(String(step.run)),
+    step => /realpathSync\.native\(process\.env\.RUNNER_TEMP\)/u.test(String(step.run)) &&
+      /Contains\('~'\)/u.test(step.run) && /GetFolderPath\('UserProfile'\)/u.test(step.run) &&
+      /StartsWith\(\$profile/u.test(step.run) && /IsPathFullyQualified/u.test(step.run) &&
+      /"CARGO_HOME=\$root\\cargo"/u.test(step.run) && /"RUSTUP_HOME=\$root\\rustup"/u.test(step.run) &&
+      /"TEMP=\$long"/u.test(step.run) && /"TMP=\$long"/u.test(step.run) && /GITHUB_ENV/u.test(step.run),
     step => commandLine(step, 'npm install -g npm@12.0.2') && /npm --version/u.test(String(step.run)) && /'12\.0\.2'/u.test(String(step.run)),
     step => /rustup toolchain install .*x86_64-pc-windows-msvc/u.test(step.run) && /rc\.exe/u.test(step.run),
     step => commandLine(step, 'npm ci --ignore-scripts --no-audit --no-fund'),
