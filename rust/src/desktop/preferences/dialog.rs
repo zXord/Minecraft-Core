@@ -15,6 +15,36 @@ fn option(ui: &mut Ui, title: &str, value: &mut bool) {
     check(ui, r, value, title, true, 16.);
 }
 
+fn about(ui: &mut Ui) {
+    let logo = row(ui, 84.);
+    style::icons::brand(ui, logo.center(), 72.);
+    let title = row(ui, 34.);
+    mid(ui, title.center(), "Core Launcher", bold(24.), WHITE);
+    let version = row(ui, 26.);
+    let mut label = format!("Version {}", env!("CARGO_PKG_VERSION"));
+    if let Some(n) = ALPHA {
+        label.push_str(&format!("  ·  Alpha {n}"));
+    }
+    mid(ui, version.center(), label, regular(16.), DIM);
+    row(ui, 14.);
+    let notice = row(ui, 24.);
+    mid(ui, notice.center(), MINECRAFT_NOTICE, regular(14.), MUTED);
+    row(ui, 12.);
+    let link = egui::Rect::from_center_size(row(ui, 42.).center(), vec2(236., 40.));
+    if ActionStyle::Quiet.button(
+        ui,
+        link,
+        Some(Icon::Github),
+        "zXord/Minecraft-Core",
+        true,
+        15.,
+    ) {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(
+            "https://github.com/zXord/Minecraft-Core",
+        ));
+    }
+}
+
 fn field_style(enabled: bool) -> Entry {
     Entry {
         fill: MODAL,
@@ -611,6 +641,7 @@ impl Desktop {
                 self.handle(result);
             }
             SettingsTab::Diagnostics => self.logging_settings(ui),
+            SettingsTab::About => about(ui),
         }
         row(ui, 16.);
     }
@@ -671,11 +702,10 @@ impl Desktop {
                         at(x, y + 65., r.width() - 50., 52.),
                         "settings-tabs",
                         |ui| {
-                            SettingsTab::ALL[tabs(
+                            SettingsTab::ALL[fitted_tabs(
                                 ui,
                                 &SettingsTab::ALL.map(SettingsTab::label),
                                 self.preferences.tab as usize,
-                                true,
                             )]
                         },
                     );

@@ -6,6 +6,8 @@ Play Minecraft Java Edition, install a modpack or run a server for friends on Wi
 
 **[Download for Windows x64](https://github.com/zXord/Minecraft-Core/releases/download/v26.12.1/Core-Launcher-Setup-26.12.1.exe)** · [What’s new in 26.12.1](https://github.com/zXord/Minecraft-Core/releases/tag/v26.12.1) · [User guide](docs/rust-preview.md) · [Report a bug](https://github.com/zXord/Minecraft-Core/issues/new?template=bug_report.yml)
 
+Unofficial Minecraft launcher. Not affiliated with or approved by Mojang or Microsoft.
+
 ## Get started
 
 Download **Core-Launcher-Setup-26.12.1.exe** and choose **Install**. The installer is unsigned, so Windows may show an unknown publisher warning. You only need the installer. The other release files are for automatic updates.

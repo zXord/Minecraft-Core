@@ -620,6 +620,48 @@ fn profiles_and_game_download_offer_one_next_step() -> Result<()> {
 }
 
 #[test]
+fn about_fits_without_scrolling_and_is_the_only_settings_tab_with_a_notice() -> Result<()> {
+    for (w, h) in [(778, 544), (800, 600), (1200, 800)] {
+        let about = frame("app-about", w, h)?;
+        assert_eq!(about.count(MINECRAFT_NOTICE), 1);
+        about.shown("Core Launcher");
+        about.shown(MINECRAFT_NOTICE);
+        about.shown("zXord/Minecraft-Core");
+        about.shown("Done");
+        about.absent("Save");
+        about.absent("Independent software");
+    }
+    for name in [
+        "settings-modal",
+        "app-appearance",
+        "app-updates",
+        "app-panel",
+        "app-middle",
+        "app-about",
+    ] {
+        let tab = frame(name, 778, 544)?;
+        if name != "app-about" {
+            tab.absent(MINECRAFT_NOTICE);
+        }
+        for label in [
+            "General",
+            "Appearance",
+            "Updates",
+            "Web panel",
+            "Diagnostics",
+            "About",
+        ] {
+            tab.shown(label);
+            assert!(
+                !tab.elided.iter().any(|text| text == label),
+                "{name} elides {label}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn settings_actions_stay_in_place_and_only_offer_save_when_edited() -> Result<()> {
     let top = frame("settings-modal", 778, 544)?;
     let end = frame("app-window", 778, 544)?;
@@ -629,6 +671,7 @@ fn settings_actions_stay_in_place_and_only_offer_save_when_edited() -> Result<()
         "Updates",
         "Web panel",
         "Diagnostics",
+        "About",
     ]);
     let sky = frame("sky-883-app-appearance", 778, 544)?;
     sky.shown("Local time  ·  Sunrise 06:00  ·  Sunset 18:00");

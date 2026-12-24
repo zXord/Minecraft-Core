@@ -172,7 +172,7 @@ pub fn display(size: f32) -> FontId {
 // The cliff keeps short names readable. Extended titles can cross the bright
 // sky, especially at the smallest window size. Shade just that part of the
 // landscape, fading back into the art on all four sides.
-fn shade_title(ui: &Ui, bounds: Rect) {
+pub(in crate::desktop) fn shade_text(ui: &Ui, bounds: Rect) {
     let view = ui.ctx().content_rect();
     let sky = view.center().x - (view.height() * 1511. / 1041.).max(view.width()) * 0.08;
     let strength = ((bounds.right() - sky) / (bounds.height() * 0.75).max(1.)).clamp(0., 1.);
@@ -211,7 +211,7 @@ pub fn title(ui: &Ui, r: Rect, title: &str, size: f32) {
     job.wrap = egui::text::TextWrapping::truncate_at_width(r.width().max(1.));
     let text = ui.painter().layout_job(job);
     let pos = r.left_center() - vec2(0., text.size().y * 0.5);
-    shade_title(ui, Rect::from_min_size(pos, text.size()));
+    shade_text(ui, Rect::from_min_size(pos, text.size()));
     ui.painter().galley(
         pos + vec2(0., (sz * 0.038).max(1.)),
         text.clone(),
@@ -289,7 +289,7 @@ pub fn world(
     let mut ink = caption;
     ink.max.x = ink.left() + width(ui, status, font.clone()).min(ink.width());
     // Both shadows belong behind the small status line, including long errors.
-    shade_title(ui, ink);
+    shade_text(ui, ink);
     let title_r = at(
         r.left() + 6. * s,
         r.top() + 47. * s,

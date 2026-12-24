@@ -738,7 +738,7 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
             }
         }
         "settings-modal" | "app-middle" | "app-window" | "app-custom" | "app-panel"
-        | "app-updates" | "app-appearance" => {
+        | "app-updates" | "app-appearance" | "app-about" => {
             app.go(Page::Settings);
             if name == "app-panel" {
                 app.profile.data.settings.extra.insert(
@@ -752,6 +752,7 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
                 "app-updates" => preferences::SettingsTab::Updates,
                 "app-panel" => preferences::SettingsTab::Panel,
                 "app-middle" => preferences::SettingsTab::Diagnostics,
+                "app-about" => preferences::SettingsTab::About,
                 _ => preferences::SettingsTab::General,
             };
             if name == "app-custom" {

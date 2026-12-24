@@ -769,6 +769,16 @@ fn app_settings_do_not_enable_startup_and_the_logger_and_panel_settings_are_reac
         w.expect("Preview builds do not download app updates.");
     }
     w.absent("Independent software by zXord");
+    w.click("About");
+    w.expect("Core Launcher");
+    w.expect(
+        "Unofficial Minecraft launcher. Not affiliated with or approved by Mojang or Microsoft.",
+    );
+    w.expect("Done");
+    w.absent("Save");
+    w.click("zXord/Minecraft-Core");
+    assert_eq!(w.opened_urls, ["https://github.com/zXord/Minecraft-Core"]);
+    w.opened_urls.clear();
     w.click("Report a bug");
     assert_eq!(
         w.opened_urls,

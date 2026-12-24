@@ -314,6 +314,23 @@ fn setup_screens_use_the_native_renderer() {
         s.frame(vec![], capture);
         let (_, frame) = s.frame(vec![], capture);
         assert!(frame.labels.iter().any(|(t, _)| t == "Core Launcher"));
+        let show_notice = mode != Mode::Remove && step == Step::Start;
+        assert_eq!(
+            frame
+                .labels
+                .iter()
+                .filter(|(t, _)| t == MINECRAFT_NOTICE)
+                .count(),
+            usize::from(show_notice),
+            "{name}"
+        );
+        if show_notice {
+            let notice = frame.label(MINECRAFT_NOTICE);
+            assert!(
+                notice.top() > frame.label("Cancel").bottom() && notice.bottom() < SIZE[1] - 6.
+            );
+            assert!(!frame.elided.iter().any(|s| s == MINECRAFT_NOTICE));
+        }
         for (text, r) in &frame.labels {
             assert!(
                 r.left() >= -1.
@@ -322,8 +339,11 @@ fn setup_screens_use_the_native_renderer() {
                     && r.bottom() <= SIZE[1] + 1.,
                 "{name} {text:?} {r:?}"
             );
-            for hidden in ["zXord", "Microsoft", "Mojang", "unofficial"] {
-                assert!(!text.contains(hidden));
+            assert!(!text.contains("zXord"));
+            if text != MINECRAFT_NOTICE {
+                for hidden in ["Microsoft", "Mojang", "Unofficial", "unofficial"] {
+                    assert!(!text.contains(hidden));
+                }
             }
         }
         if capture {

@@ -14,15 +14,17 @@ pub(super) enum SettingsTab {
     Updates,
     Panel,
     Diagnostics,
+    About,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::General,
         Self::Appearance,
         Self::Updates,
         Self::Panel,
         Self::Diagnostics,
+        Self::About,
     ];
     fn label(self) -> &'static str {
         match self {
@@ -31,6 +33,7 @@ impl SettingsTab {
             Self::Updates => "Updates",
             Self::Panel => "Web panel",
             Self::Diagnostics => "Diagnostics",
+            Self::About => "About",
         }
     }
 }

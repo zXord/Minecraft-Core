@@ -286,21 +286,36 @@ pub fn kicker(ui: &Ui, p: Pos2, s: &str) {
 }
 
 pub fn tabs(ui: &mut Ui, labels: &[&str], selected: usize, enabled: bool) -> usize {
-    tabs_if(ui, labels, selected, |_| enabled)
+    let w = ui.available_width() / labels.len().max(1) as f32;
+    tab_strip(ui, labels, selected, enabled, |_| w)
 }
-pub fn tabs_if(
+
+/// Use equal spacing instead of equal columns when captions vary in length.
+pub fn fitted_tabs<const N: usize>(ui: &mut Ui, labels: &[&str; N], selected: usize) -> usize {
+    // Measure the active weight so switching tabs never moves the targets.
+    let widths = labels.map(|label| width(ui, label, bold(17.)).ceil());
+    let padding = (ui.available_width() - widths.iter().sum::<f32>()) / N.max(1) as f32;
+    if padding < 14. {
+        return tabs(ui, labels, selected, true);
+    }
+    tab_strip(ui, labels, selected, true, |i| widths[i] + padding)
+}
+
+fn tab_strip(
     ui: &mut Ui,
     labels: &[&str],
     selected: usize,
-    selectable: impl Fn(usize) -> bool,
+    enabled: bool,
+    column: impl Fn(usize) -> f32,
 ) -> usize {
     let r = row(ui, 52.);
-    let w = r.width() / labels.len().max(1) as f32;
+    let mut x = r.left();
     let mut next = selected;
     rule(ui, r.left(), r.bottom() - 1., r.width(), BORDER);
     for (i, &label) in labels.iter().enumerate() {
-        let enabled = selectable(i);
-        let b = at(r.left() + i as f32 * w, r.top(), w, r.height());
+        let w = column(i);
+        let b = at(x, r.top(), w, r.height());
+        x = b.right();
         let response = hit(ui, b, label, enabled);
         let active = i == selected;
         if enabled && response.hovered() {

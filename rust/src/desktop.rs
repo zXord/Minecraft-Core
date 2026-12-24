@@ -46,6 +46,8 @@ use style::*;
 // Only set while packaging a numbered portable test build.
 const ALPHA: Option<&str> = option_env!("CORE_LAUNCHER_ALPHA");
 const BUG_REPORT_URL: &str = "https://github.com/zXord/Minecraft-Core/issues/new";
+const MINECRAFT_NOTICE: &str =
+    "Unofficial Minecraft launcher. Not affiliated with or approved by Mojang or Microsoft.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 enum Page {

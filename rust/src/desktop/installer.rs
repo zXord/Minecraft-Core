@@ -199,6 +199,15 @@ impl Wizard {
             ui.interact(card, ui.id().with("full-path"), egui::Sense::hover())
                 .on_hover_text(path.as_ref());
         }
+        let notice = at(X, 479., width(ui, MINECRAFT_NOTICE, regular(12.)), 20.);
+        scene::shade_text(ui, notice);
+        left(
+            ui,
+            notice.left_center(),
+            MINECRAFT_NOTICE,
+            regular(12.),
+            MUTED,
+        );
         if ActionStyle::Primary.button(ui, at(X, FOOT, 171., 48.), Some(icon), label, true, 18.) {
             return self.begin();
         }
