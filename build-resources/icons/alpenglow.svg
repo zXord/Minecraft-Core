@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
+<title>Core Launcher · Alpenglow</title>
+<desc>Two icy peaks under an aurora, with a glowing coral cube suspended in the valley.</desc>
+<defs>
+ <linearGradient id="rim" x2="0" y2="1"><stop stop-color="#82eff9"/><stop offset=".51" stop-color="#5475aa"/><stop offset="1" stop-color="#202e58"/></linearGradient>
+ <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#0a1d49"/><stop offset=".3" stop-color="#193e75"/><stop offset=".6" stop-color="#805486"/><stop offset=".85" stop-color="#ff785e"/><stop offset="1" stop-color="#ffce7a"/></linearGradient>
+ <radialGradient id="sunlight"><stop stop-color="#fffcc5"/><stop offset=".24" stop-color="#ffbf69"/><stop offset=".69" stop-color="#ff7759" stop-opacity=".52"/><stop offset="1" stop-color="#fd5f63" stop-opacity="0"/></radialGradient>
+ <linearGradient id="aurora" x2=".16" y2=".92"><stop stop-color="#05b2d8" stop-opacity="0"/><stop offset=".63" stop-color="#17e5c9" stop-opacity=".38"/><stop offset="1" stop-color="#8effdc"/></linearGradient>
+ <linearGradient id="snow" x2=".9" y2=".35"><stop stop-color="#90ebff"/><stop offset=".48" stop-color="#effcff"/><stop offset="1" stop-color="#ffc1a2"/></linearGradient>
+ <linearGradient id="ice" x2=".3" y2="1"><stop stop-color="#6ebce7"/><stop offset=".54" stop-color="#3561a6"/><stop offset="1" stop-color="#142a61"/></linearGradient>
+ <linearGradient id="water" x2="0" y2="1"><stop stop-color="#ffae82"/><stop offset=".38" stop-color="#a68baf"/><stop offset="1" stop-color="#2678aa"/></linearGradient>
+ <linearGradient id="west" x1=".12" x2=".6" y2=".94"><stop stop-color="#205589"/><stop offset="1" stop-color="#122344"/></linearGradient>
+ <linearGradient id="east" x1=".15" x2=".81" y2=".98"><stop stop-color="#152c58"/><stop offset="1" stop-color="#081732"/></linearGradient>
+ <linearGradient id="top" x2=".3" y2="1"><stop stop-color="#fff7b0"/><stop offset=".55" stop-color="#ffc376"/><stop offset="1" stop-color="#ff9650"/></linearGradient>
+ <linearGradient id="ember" x1="0" x2=".55" y2="1"><stop stop-color="#ff9857"/><stop offset="1" stop-color="#ff4e38"/></linearGradient>
+ <linearGradient id="heat" x1="1" y1="0" x2="0" y2="1"><stop stop-color="#ff7138"/><stop offset=".65" stop-color="#e93c39"/><stop offset="1" stop-color="#ad2145"/></linearGradient>
+ <path id="frame" d="M122 7Q128 3.5 134 7L230 62Q236 65.5 236 72.5V183.5Q236 190.5 230 194L134 249Q128 252.5 122 249L26 194Q20 190.5 20 183.5V72.5Q20 65.5 26 62Z"/>
+ <clipPath id="crop"><use href="#frame"/></clipPath>
+ <path id="fir" d="M0 0 6 15H3L9 26H5L13 40H2V44H-2V40H-13L-5 26H-9L-3 15H-6Z"/>
+</defs>
+<use href="#frame" fill="#071833" stroke="#09172f" stroke-width="6"/>
+<g clip-path="url(#crop)">
+ <path fill="url(#sky)" d="M16 0H240V121H16Z"/>
+ <circle cx="133" cy="102" r="66" fill="url(#sunlight)"/>
+ <path fill="url(#aurora)" d="M0 81V9L103 6 211 1 224 40C182 8 145 52 109 45Q75 37 0 91Z"/>
+ <path fill="url(#aurora)" opacity=".7" d="M91 0Q163 61 235 11L236 41C182 48 169 71 132 56Q108 44 80 49Q114 38 91 0Z"/>
+ <path fill="#cffffa" d="m98 27 1.4 5.5L105 34l-5.6 1.4L98 41l-1.4-5.6L91 34l5.6-1.5ZM153 26h2v2h-2ZM116 60h3v3h-3ZM168 46h2v2h-2ZM126 21h2v2h-2ZM141 54h2v2h-2Z"/>
+ <rect x="119" y="77" width="26" height="26" rx="2" fill="#fff5b7"/>
+ <path fill="#93517d" d="m39 104 65-27 20 25 14-6 18-24 60 38H53Z"/>
+ <path fill="#ffa478" d="M104 77 124 102 105 91 95 93ZM156 72 138 96 153 86Z"/>
+ <g id="mountains">
+  <path fill="url(#ice)" d="M10 107 41 78 50 81 78 45 99 63 108 82 135 109 20 124Z"/>
+  <path fill="#1c3971" d="m76 59-7 37 15-17-5 17 18-5-31 23-48-5 18-11 14-4Z"/>
+  <path fill="url(#snow)" d="m42 90 36-45 21 18 9 19 26 27-37-24-5-11-8 5-7-14-15 16 5-14Z"/>
+  <path fill="#ff9273" d="M78 45 99 63 108 82 135 109 108 95 95 78 90 68Z"/>
+  <path fill="#f9f7ff" d="M78 45 90 55.3 88 63Z"/>
+  <path fill="url(#ice)" d="m122 115 38-32 10-15 19-15 22 28 12-5 24 21v35Z"/>
+  <path fill="#203a76" d="m189 53 22 28 13-5 25 30-53-3 11-11-16-16 2 17-9-15Z"/>
+  <path fill="url(#snow)" d="m128 110 32-27 10-15 19-15 22 28 13-5 19 15-22-7-12 10-18-23-9 7 2-10-16 18Z"/>
+  <path fill="#ff9e73" d="m128 110 32-27 10-15 19-15-15 23-9 12Z"/>
+ </g>
+ <path fill="#103264" d="M13 87 53 107 73 96 84 99 109 110H138L172 94 216 102 239 84V155H14Z"/>
+ <path fill="url(#water)" d="M62 108H190L128 148Z"/>
+ <path fill="#ffda98" d="M107 109H157L136 112H117ZM116 115H141L134 117H119Z"/>
+ <g fill="#0c254b">
+  <use href="#fir" transform="translate(41 72) scale(1.15)"/>
+  <use href="#fir" transform="translate(61 88) scale(.75)"/>
+  <use href="#fir" transform="translate(211 80) scale(.9)"/>
+  <path d="M14 92 97 125 128 140 152 125 245 92V256H14Z"/>
+ </g>
+ <g id="foundation">
+  <path fill="url(#west)" d="M18 111 129 172V255H18Z"/>
+  <path fill="url(#east)" d="M238 111 128 172V255H238Z"/>
+  <path fill="#316daa" d="M17 106 104 147 89 158 17 116Z"/>
+  <path fill="#4588b7" d="m239 105-86 43 14 9 72-40Z"/>
+  <path fill="#75d6ef" d="M16 105 95 143 93 146 16 111ZM238 105 156 145 161 147 238 110Z"/>
+  <path fill="#091a39" d="m128 113 51 29v59l-51 29-51-29v-59Z"/>
+  <path fill="#16335f" d="m238 139-59 33v12l59-34Z"/>
+  <path fill="#204877" d="m18 137 59 34v11l-59-34Z"/>
+ </g>
+ <g id="core">
+  <path fill="url(#top)" d="m128 124 41 23-41 25-41-25Z"/>
+  <path fill="url(#ember)" d="m87 147 42 23v47.5l-1 .5-41-24Z"/>
+  <path fill="url(#heat)" d="m169 147-41 23v48l41-24Z"/>
+  <path fill="#ffecaf" d="M87 147 128 168 169 147 130 172 128 192 126 172Z"/>
+ </g>
+</g>
+<use href="#frame" stroke="url(#rim)" stroke-width="2.4" fill="none"/>
+</svg>

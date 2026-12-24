@@ -1,0 +1,405 @@
+/* Alpenglow • Original artwork and the same local Lucide atlas as the desktop. */
+:root {
+  color-scheme:dark;
+  font:16px/1.45 "Segoe UI",system-ui,sans-serif;
+  --ink:#f7faff;
+  --dim:#d3e5f8;
+  --muted:#b0c7df;
+  --night:#081524;
+  --panel:#102841e8;
+  --field:#0b1c30;
+  --button:#213c59;
+  --edge:#446585;
+  --line:#88bcee40;
+  --coral:#ff805a;
+  --mint:#6cf2cc;
+  --blue:#a7dcff;
+  --warn:#ffd097;
+  --error:#ffb5ad;
+  --bottom:calc(126px + env(safe-area-inset-bottom));
+  --pad:clamp(18px,4vw,58px);
+  color:var(--ink);
+  accent-color:var(--coral);
+  scrollbar-color:var(--edge) transparent
+}
+* { box-sizing:border-box; min-width:0 }
+body { margin:0; overflow-wrap:anywhere }
+body:not(.control-panel) { background:var(--night) }
+/* Scroll only through the space above the dock. Keyboard focus and fragment
+   links then stay visible even with the phone keyboard on screen. */
+main {
+  padding-inline:max(4%,calc(50% - 624px));
+  position:relative; isolation:isolate; overflow-y:auto;
+  height:calc(100vh - var(--bottom)); height:calc(100dvh - var(--bottom));
+  scroll-padding:12px 0; scrollbar-width:thin
+}
+main:has(>section) { height:100vh; height:100dvh }
+main::before {
+  content:""; position:fixed; inset:0; z-index:-1;
+  background:var(--night) url('/ui/art/alpenglow.png') center / cover no-repeat
+}
+h1,h2,h3,h4,p,pre { margin:0 }
+h1,h2,h3,h4 { line-height:1.22 }
+h1 { font-size:clamp(1.18rem,2vw,1.6rem) }
+h2 { font-size:clamp(1.65rem,2.6vw,2.05rem); letter-spacing:-.025em }
+h3 { font-size:1.2rem }
+h4 { font-size:1.1rem }
+p { color:var(--dim); margin:.7em 0 }
+small,time,em,.invite-help { color:var(--muted); font-size:.9rem; font-style:normal }
+a { color:var(--blue); text-decoration:none; font-weight:600 }
+a:hover,summary:hover { color:white; text-decoration:underline; text-underline-offset:4px }
+input,select,button,.btn,.close,.gear,.server-settings,.catalog article a {
+  color:var(--ink); font:inherit; padding:8px 14px; min-height:42px;
+  max-width:100%; border-radius:10px; border:1px solid var(--edge)
+}
+input,select { background:var(--field); padding:8px 10px; width:100% }
+input::placeholder { color:var(--muted) }
+input:is([type=checkbox],[type=radio]) { margin:0; width:18px; height:18px; min-height:0; flex:none; vertical-align:middle; cursor:pointer }
+input[type=number] { width:6rem }
+button,.btn,.close,.gear,.server-settings,.catalog article a {
+  display:inline-flex; align-items:center; justify-content:center; gap:.5em;
+  font-weight:600; line-height:1.2; background:var(--button); cursor:pointer; text-align:center
+}
+button:not(:disabled):hover,.btn:hover,.close:hover,.gear:hover,.server-settings:hover,.catalog article a:hover {
+  background:#335777; border-color:var(--blue); text-decoration:none
+}
+button.primary,button.start,.players section>form button:not([type=reset]) {
+  color:var(--night); border-color:transparent; background:var(--coral); font-weight:700
+}
+:is(button.primary,button.start,.players section>form button):not(:disabled):hover { background:#ffa181; border-color:#ffb095 }
+button.danger,button.stop,button.kill { background:#392732; border-color:#90515a; color:#ffe3de }
+:is(button.danger,button.stop,button.kill):not(:disabled):hover { background:#64323b; border-color:var(--error) }
+footer button.danger { background:#983244; border-color:#e26f7c; color:#fff }
+button.kill { margin-bottom:14px }
+button.start:disabled { background:#1c3047; color:#9db3c9; border-color:#354f68; opacity:1 }
+.empty { padding:clamp(24px,9vh,80px) 0; display:grid; gap:16px; text-align:center; justify-items:center }
+.empty h3 { font-weight:600 }
+.empty p { margin:0 }
+.empty a.btn { background:var(--coral); color:var(--night); border-color:transparent }
+.empty a.btn:hover { background:#ffa181 }
+.modpack section+section { margin-top:16px }
+:disabled { opacity:.6; cursor:not-allowed }
+:focus-visible { outline:3px solid #ffe5a3; outline-offset:2px }
+label { display:flex; gap:6px; flex-direction:column; color:var(--dim); font-size:.95rem }
+label.check { align-items:center; flex-direction:row; gap:9px; min-height:36px; cursor:pointer }
+summary { padding:11px 0; font-weight:600; cursor:pointer }
+summary::marker { color:var(--blue) }
+summary small { margin-left:.5rem }
+details[open]>summary { margin-bottom:6px }
+.bar,.row,.controls,.toolbar,.filter,.commands,footer,.side-title,.title-row,.info,.keep,.bar form,.invite form,.console form {
+  display:flex; align-items:center; flex-wrap:wrap; gap:12px
+}
+.bar,.row,.side-title,.info { justify-content:space-between }
+.row,.info { padding:12px 0; border-bottom:1px solid var(--line) }
+.row:last-child,.info:last-child { border:0 }
+footer { justify-content:flex-end; gap:20px; margin-top:22px }
+.warning { color:var(--warn); background:#392c25ed; padding:12px 16px; border:1px solid #9f7450; border-radius:12px }
+.on,.up { color:var(--mint) }
+.off,.status b.down { color:var(--warn) }
+.close { width:42px; padding:4px; font-size:1.5rem }
+.icon {
+  display:inline-block; width:1.35em; aspect-ratio:1; flex:none; vertical-align:middle; background-color:currentColor;
+  mask-image:url('/ui/art/lucide.png'); mask-size:1055.556% 1055.556%; mask-repeat:no-repeat
+}
+.icon.box { mask-position:0.291% 0.291% }
+.icon.server { mask-position:22.384% 0.291% }
+.icon.players { mask-position:33.430% 0.291% }
+.icon.database { mask-position:44.477% 0.291% }
+.icon.gearwheel { mask-position:55.523% 0.291% }
+.icon.sliders { mask-position:66.570% 0.291% }
+.icon.down { mask-position:99.709% 0.291% }
+.icon.blocks { mask-position:11.337% 22.384% }
+.icon.refresh { mask-position:22.384% 33.430% }
+.icon.palette { mask-position:33.430% 55.523% }
+.icon.sparkles { mask-position:77.616% 66.570% }
+/* A consistent title bar with the instance switcher, settings and dock. */
+.title-row { flex-wrap:nowrap; min-height:84px; padding:12px 0; gap:14px }
+.title-row h1 { margin-right:auto; flex:none }
+.menu,.gear,.server-settings {
+  background:#07142642; border-color:transparent; text-shadow:0 2px 7px #000; font-weight:600
+}
+.menu { width:max-content; white-space:nowrap; font-size:inherit; font-weight:700; padding:6px; margin-left:-7px; gap:.36em }
+.menu .icon { width:1.25em }
+.menu .down { width:.8em }
+.server-settings span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; max-width:28vw }
+.gear,.server-settings { min-height:44px; padding:8px 10px }
+.gear { flex:none }
+.title-row [aria-current] { background:#0b1d32d9; color:var(--coral) }
+header nav,.page,main>section,aside,.dashboard details.console {
+  border:1px solid #8faecc91; border-radius:22px; background:#0b2038ce;
+  backdrop-filter:blur(21px); box-shadow:0 10px 32px #010b1b38
+}
+header nav {
+  position:fixed; z-index:3; bottom:calc(20px + env(safe-area-inset-bottom)); left:50%; transform:translateX(-50%);
+  display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); padding:6px 12px;
+  width:min(508px,calc(100% - 24px)); background:#102944cd; border-radius:24px
+}
+header nav a {
+  position:relative; display:flex; flex-direction:column; align-items:center; justify-content:center;
+  min-height:72px; padding-bottom:5px; gap:4px; color:var(--ink); border-radius:16px; font-size:1rem
+}
+header nav .icon { width:28px }
+header nav a:hover { text-decoration:none; background:#b2dcff1a }
+header nav a[aria-current],aside a[aria-current] { color:var(--coral) }
+header nav a[aria-current]::after {
+  content:""; width:7px; height:7px; position:absolute; bottom:1px; border-radius:50%; background:currentColor
+}
+aside { margin:0; position:fixed; inset:72px auto auto max(4%,calc(50% - 618px)); width:min(380px,92%); max-height:75vh; padding:15px; color:var(--ink); background:#0b2038f5 }
+aside::backdrop { background:#02112669 }
+.side-title { font-size:1.2rem; font-weight:bold; padding:0 0 12px 10px }
+.side-title button { font-size:1.3rem }
+aside a { display:flex; align-items:center; gap:12px; padding:14px 10px; color:var(--ink); border-radius:12px }
+aside a:hover { background:var(--button); text-decoration:none }
+aside a small { margin-left:auto }
+.page { padding:clamp(25px,3vw,42px) var(--pad); min-height:calc(100dvh - var(--bottom) - 86px) }
+main>section,.prefs { max-width:710px; min-height:0; margin:8vh auto 0; padding:var(--pad) }
+main>section>p { font-size:1.1rem }
+.page>h2,.page>.bar { margin-bottom:22px }
+
+/* The server stays in view. Connection details and the live console open on demand. */
+.dashboard:has(.control-panel) {
+  border:none; backdrop-filter:none; background:none; box-shadow:none; padding:0;
+  display:flex; flex-direction:column; gap:14px; justify-content:center; position:relative
+}
+.dashboard .control-panel,.dashboard details.console { width:min(480px,100%) }
+.dashboard .bar:has(h2) {
+  display:block; padding-bottom:14px; font-weight:600; color:var(--ink); text-shadow:0 3px 9px #031020,0 0 22px #041328
+}
+.dashboard .bar h2 { font-size:clamp(2.25rem,5vw,4.6rem); margin-top:4px; letter-spacing:-.035em; line-height:1.12 }
+.dashboard .bar span { font-size:1.18rem }
+.dashboard .bar span::before,.status b::before { content:""; display:inline-block; width:.65em; height:.65em; border-radius:50%; background:currentColor; margin-right:.5em }
+iframe { display:block; border:0; width:100% }
+.game-controls,.management,.maintenance,.online {
+  border:1px solid #8faecc91; background:#0b223ce6; backdrop-filter:blur(21px); padding:0 22px
+}
+.game-controls { height:146px; padding:0; border-radius:20px 20px 0 0 }
+.game { padding:0 22px }
+.game h4 { display:flex; align-items:center; justify-content:space-between; gap:4px; padding:17px 0; border-bottom:1px solid var(--line) }
+.game h4.stop-error { min-height:54px; padding:4px 0; font-size:1rem; line-height:1.2 }
+.stop-error a { flex-shrink:0; display:flex; align-items:center; min-height:44px }
+.status { float:right; font-weight:500; font-size:1rem }
+.status b { font-weight:600 }
+.game .commands { flex-wrap:nowrap; margin:14px 0 }
+.game .commands form { flex:1 }
+.game .commands button,.game .btn { min-height:54px; padding:9px 13px }
+.game .commands button { width:100%; font-size:1.1rem }
+.game .commands .start { font-size:1.35rem }
+.game .commands form:has(.stop) { flex:1.6 }
+.game .commands .stop { font-weight:700 }
+.management,.maintenance,.online { border-top:0 }
+.management>summary,.maintenance summary,.console>summary,.online { padding-block:14px }
+.management .commands { justify-content:space-between; margin:0 0 16px }
+.management .commands button { font-weight:600 }
+.management[open] { padding-bottom:9px }
+.invite form { align-items:end; padding-bottom:12px }
+.invite label,.console input,.filter input { flex:1 }
+.maintenance:last-child,.online { border-radius:0 0 20px 20px }
+.maintenance .row { padding-top:2px }
+.online .player div { display:flex; flex-wrap:wrap; gap:10px }
+.dashboard details.console { border-radius:16px; padding:0 22px; background:#0b223ce6 }
+.dashboard details.console[open] { width:100%; padding-bottom:18px }
+.console iframe { height:356px; margin-bottom:16px }
+.console iframe.history { height:160px; margin-bottom:0 }
+.server-log { display:flex; flex-direction:column }
+.server-log .console { display:flex; flex-direction:column; flex:1 }
+.console pre { display:flex; flex-direction:column-reverse; flex:1; min-height:200px; height:0; overflow:auto }
+.server-log { height:max(426px,calc(100dvh - var(--bottom) - 86px)) }
+.server-log .console { min-height:0 }
+.console pre span { flex:none; overflow-wrap:anywhere }
+.log-link { display:inline-flex; margin-top:12px }
+.console pre { padding:15px; border-radius:12px; background:var(--field); white-space:pre-wrap; font:14px/1.5 Consolas,monospace; margin-top:16px }
+.page.players { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px; align-content:start }
+.players>h2 { grid-column:1/-1; margin-bottom:6px }
+.players section,.settings section,.modpack section,.catalog article,.versions,.compatibility,.options[open],.install-review,#preview {
+  border:1px solid var(--edge); background:var(--panel); border-radius:16px; padding:18px
+}
+.players h3 { display:flex; align-items:center; justify-content:space-between; margin-bottom:15px; font-size:1.02rem }
+.players h3 small { color:var(--blue) }
+.players form { display:flex; flex-wrap:wrap; gap:6px }
+.players form>input { flex:1 }
+.players form button { width:42px; font-size:1.3rem; padding:0 }
+.players .reason { flex-basis:100% }
+.players form:not(:focus-within):has(input[required]:placeholder-shown):has(.reason input:placeholder-shown) .reason { display:none }
+.players .row em { font-size:.82rem }
+/* Preferences and instance-specific server configuration. */
+.prefs .bar { margin-bottom:24px }
+.prefs .controls,.settings .controls { align-items:end; gap:16px }
+.prefs .controls label,.settings .controls label { flex:1 1 170px }
+.prefs .controls:not(:has([name=windowSize] option[value=custom]:checked)) label:has(input) { display:none }
+.prefs h3 { margin:28px 0 8px }
+.prefs footer { border-top:1px solid var(--line); padding-top:20px }
+.settings section { margin-bottom:16px }
+.settings h3 { margin-bottom:16px }
+.settings .info { padding:7px 0; color:var(--muted) }
+.settings .info b,.settings code { color:var(--ink); font-weight:500 }
+.settings .info .btn { min-height:36px; padding:6px }
+.settings label.check { align-self:center }
+.settings .controls input { width:100% }
+.settings .controls input[type=checkbox] { width:18px }
+.settings .controls button { margin-left:auto }
+.properties .toolbar { margin:14px 0; justify-content:end }
+.properties [form=properties] { margin-left:auto }
+.properties details { border-top:1px solid var(--line) }
+.properties details>div,.filters,.limits,.schedule { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr)); gap:16px; padding:10px 0 22px; align-items:end }
+.properties input:not([type=checkbox]) { width:100%; max-width:none }
+.properties .check { min-height:44px }
+:target:not(.table-wrap) { border-color:var(--blue) }
+
+/* Backups */
+.backups .bar select { width:auto; flex:1 }
+.options { border:1px solid transparent; border-bottom-color:var(--line); margin:6px 0 }
+.options[open] { padding:0 18px 14px }
+.options>summary { padding:14px 0 }
+.options .bar { margin:0 0 10px }
+.schedule { align-items:start }
+.schedule>div>.controls { margin-top:6px; gap:4px }
+.schedule input[type=number] { width:4.3rem }
+.schedule:has([name=frequency] option:checked:not([value="86400000"],[value="604800000"]))>div:has([name=hour]),
+.schedule:not(:has([name=frequency] option[value="604800000"]:checked))>label:has([name=day]) { display:none }
+.limits>div { display:flex; flex-wrap:wrap; align-items:center; gap:8px; color:var(--dim) }
+.limits .check { flex:0 0 100% }
+.limits label:not(.check) { flex:1 }
+.limits input[type=number] { width:5rem }
+.keep { gap:8px; padding-top:10px; border-top:1px solid var(--line) }
+.keep button { margin-left:auto }
+.backup-list,#preview { margin-top:24px }
+.backup-list .bar { margin-bottom:12px }
+.backup-list td .controls { gap:6px }
+.backup-list details[open] { width:100% }
+.backup-list details form { display:flex; gap:8px; flex-wrap:wrap }
+.backup-list details label { flex-basis:100% }
+.backups:not(:has([form=selected-backups]:checked)) #selected-backups { display:none }
+/* Installed files and catalog */
+.page nav:not(.bar) { display:flex; border-bottom:1px solid var(--line); margin:0 0 18px }
+.page nav:not(.bar) a {
+  flex:1; text-align:center; padding:12px 6px; color:var(--dim); border-bottom:3px solid transparent;
+  margin-bottom:-1px; display:flex; align-items:center; justify-content:center; gap:8px
+}
+.page nav:not(.bar) a:hover { color:var(--ink); background:#a9ddff0b; text-decoration:none }
+.page nav:not(.bar) a[aria-current] { color:var(--ink); border-color:var(--coral) }
+.page nav.content-tabs+nav { margin-top:-12px }
+.toolbar+.table-wrap { margin-top:8px }
+.toolbar input { flex:1 1 180px }
+.toolbar a { padding:6px }
+#update-all,#bulk-mods { margin-top:12px; display:flex; justify-content:end; gap:8px; flex-wrap:wrap }
+.mods:not(:has([form=bulk-mods]:checked)) #bulk-mods,
+.mods:has(.pick-on:checked) #bulk-mods .turn-on,
+.mods:not(:has(.pick-on:checked)) #bulk-mods .turn-off { display:none }
+.mods .compatibility { margin-top:14px }
+.mods .compatibility .close { float:right }
+.mods .compatibility article { margin:10px 0; padding:10px; border-left:3px solid var(--warn) }
+.mods .compatibility form { display:inline-block }
+.catalog>form { display:flex; align-items:end; flex-wrap:wrap; gap:12px; margin:12px 0 16px }
+.catalog label:has(input[type=search]) { flex:1 }
+.catalog>form details { flex-basis:100% }
+.catalog .filters { padding:6px 0; align-items:end }
+.catalog article,.versions { margin:10px 0 }
+.catalog article { display:flex; justify-content:space-between; gap:14px; align-items:center }
+.catalog article p { margin:.4em 0 }
+.catalog article a { flex:none }
+.catalog .versions { padding-block:6px }
+.catalog .versions .row>div { flex:1 0 55% }
+.catalog .versions p { white-space:pre-wrap; max-height:260px; overflow:auto }
+.install-review h3,.install-review h4 { margin-top:16px }
+.catalog.install-review form { display:block }
+/* Tables become stacked rows on smaller screens. */
+.table-wrap { margin:16px 0 4px }
+table { border-collapse:collapse; width:100%; text-align:left; table-layout:fixed }
+th,td { padding:10px 6px; border-bottom:1px solid var(--line); vertical-align:middle }
+th,td { font-size:.92rem }
+:where(.mods,.backups) td button.primary { background:var(--button); color:var(--ink); border-color:var(--edge) }
+:where(.mods,.backups) td button.primary:not(:disabled):hover { color:var(--night) }
+th,th small { color:var(--muted); font-weight:600 }
+th small { display:block; font-weight:400; font-size:.82rem }
+th:first-child { width:25% }
+.mods th:nth-child(2) { width:22% }
+.mods th:nth-child(4) { width:10% }
+.backups th:nth-child(2),.backups th:nth-child(3) { width:12% }
+.backups th:last-child { width:31% }
+tr:has(input:checked) { background:#2b5170a8 }
+td[colspan] { text-align:center; padding:36px 0; color:var(--dim) }
+td small { display:block }
+td button,td select,th button { min-height:36px; padding:6px 8px }
+td form { display:inline-flex; flex-wrap:wrap; gap:6px; margin:3px 0; vertical-align:middle }
+td form label { flex:1 1 115px }
+td select { font-size:.92rem }
+td strong { font-size:1rem }
+
+@media(max-width:1100px) {
+  .page.players { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .page { padding:24px }
+}
+@media(max-width:930px) {
+  table,tbody,thead { display:block }
+  tr { display:flex; flex-wrap:wrap; align-items:center; gap:8px 14px; border-bottom:1px solid var(--line); padding:12px 0 }
+  td,th { border:0; padding:0 }
+  td:first-child { flex-basis:100%; font-weight:600 }
+  .page .table-wrap table th { width:auto; display:none }
+  .page .table-wrap table th:has(a),.page .table-wrap table th:has(form),.page .table-wrap table th:has(small) { display:block }
+  .table-wrap table th small { display:inline; margin-left:.5em }
+  tr:has(th):not(:has(a,form,small)) { display:none }
+  td:last-child { flex-basis:100% }
+  td form { gap:6px; align-items:center }
+  td button,td select,th button { min-height:42px; padding:7px 10px }
+  .page nav:not(.bar) a { min-height:44px }
+  .page nav.content-tabs:first-of-type a { flex-direction:column }
+  .table-wrap input[type=checkbox] { width:21px; height:21px }
+  .mods td:nth-child(2) { flex-basis:100% }
+  .mods td:nth-child(2) form { flex-wrap:nowrap }
+  .mods td:nth-child(3):not(:empty)::before { content:"Current · "; color:var(--muted) }
+}
+@media(max-width:650px) {
+  :root { --bottom:calc(96px + env(safe-area-inset-bottom)) }
+  main { padding-inline:12px }
+  .title-row { min-height:70px; gap:6px; padding:10px 0 }
+  .title-row .server-settings span { display:none }
+  .menu { margin-left:0; font-size:1.03rem; padding:6px 3px }
+  .gear,.server-settings { padding:8px; flex:none; width:42px }
+  header nav { padding:4px; bottom:calc(10px + env(safe-area-inset-bottom)); border-radius:18px; background:#102944ed }
+  header nav a { font-size:clamp(.68rem,3.1vw,.9rem); min-height:62px; gap:3px }
+  header nav .icon { width:23px }
+  header nav a[aria-current]::after { width:5px; height:5px }
+  .dashboard .bar h2 { font-size:clamp(2.1rem,9.5vw,3rem) }
+  .dashboard .bar span { font-size:1rem }
+  .dashboard .bar:has(h2) { text-shadow:0 1px 6px #000,0 2px 2px #051324; padding:0 8px 12px }
+  .management,.maintenance,.online,.dashboard details.console,.game { padding-inline:14px }
+  .page { padding:18px 14px; border-radius:18px; min-height:calc(100svh - 72px - var(--bottom)) }
+  .page.prefs,main>section { margin-top:0; min-height:0 }
+  main>section { margin-top:12vh }
+  .bar,.toolbar { gap:8px }
+  .page nav:not(.bar) a { font-size:.9rem; padding-inline:2px; flex-wrap:wrap; gap:4px }
+  .page nav.content-tabs:first-of-type a { font-size:.82rem }
+  .page nav.content-tabs:first-of-type:has(a:nth-child(4)) a { font-size:clamp(.7rem,3.4vw,.82rem) }
+  .catalog>form>label:first-of-type:not(:has(input)) { flex-basis:100% }
+  .catalog article { flex-wrap:wrap; padding:14px }
+  .settings section,.players section,.options[open] { padding:12px }
+  .options[open] { padding-top:0 }
+  .settings .info { display:grid; grid-template-columns:minmax(74px,28%) 1fr; gap:8px }
+  .page.players { grid-template-columns:1fr; gap:10px }
+  .players h3 { margin-bottom:10px }
+  .settings .controls label,.prefs .controls label { flex-basis:100% }
+  .toolbar input[type=search] { flex-basis:42% }
+  .toolbar button,.bar form button,.bar form select,.properties .btn { font-size:.9rem; padding:7px 9px }
+  .backups .bar form { width:100%; gap:6px }
+  .bar select { flex:1 }
+  .keep button { margin-left:0 }
+  .properties [form=properties] { margin-left:0 }
+}
+@media(max-width:445px) {
+  .game .commands { gap:6px }
+  .game .commands button { font-size:.9rem; padding:8px 4px }
+  .game .commands button.start { font-size:1.12rem }
+  .game h4,.game .status { font-size:.95rem }
+  .game-controls { height:140px }
+  .management>summary { font-size:.93rem }
+  .status { font-size:.9rem }
+  .toolbar button,.properties .btn { font-size:.86rem }
+  .title-row h1 { flex:auto }
+}
+@media(max-width:350px) {
+  .game h4,.game .status { font-size:.85rem }
+  .management>summary,.management .status { font-size:.84rem }
+  .toolbar { gap:6px }
+  .backups .bar select { flex-basis:100% }
+  .page nav.content-tabs:first-of-type a { font-size:.75rem }
+}

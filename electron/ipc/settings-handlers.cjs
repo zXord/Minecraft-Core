@@ -4,6 +4,7 @@ const { ensureServersDat } = require('../utils/servers-dat.cjs');
 const path = require('path');
 const fs = require('fs');
 const fsPromises = require('fs/promises');
+const crypto = require('node:crypto');
 const { rm } = require('fs/promises');
 const { getLoggerHandlers } = require('./logger-handlers.cjs');
 const instanceContext = require('../utils/instance-context.cjs');
@@ -25,15 +26,46 @@ const {
 const {
   stopAndDisposeManagementServers
 } = require('../services/management-server.cjs');
+const { markCurrentServerMutationDirty } = require('../services/server-mutation-context.cjs');
 
 const logger = getLoggerHandlers();
+
+async function writeClientConfigAtomic(configFile, value, {
+  fsApi = fsPromises,
+  tokenFactory = crypto.randomUUID
+} = {}) {
+  if (typeof configFile !== 'string' || !path.isAbsolute(configFile) ||
+      !fsApi || typeof fsApi.writeFile !== 'function' || typeof fsApi.rename !== 'function' ||
+      typeof fsApi.unlink !== 'function' || typeof tokenFactory !== 'function') {
+    throw new TypeError('Atomic client config dependencies are invalid');
+  }
+  const token = String(tokenFactory());
+  if (!/^[A-Za-z0-9._-]+$/u.test(token)) throw new TypeError('Atomic client config token is invalid');
+  const temporaryFile = path.join(
+    path.dirname(configFile),
+    `.${path.basename(configFile)}.${process.pid}.${token}.tmp`
+  );
+  try {
+    await fsApi.writeFile(temporaryFile, JSON.stringify(value, null, 2), {
+      encoding: 'utf8',
+      flag: 'wx',
+      mode: 0o600
+    });
+    await fsApi.rename(temporaryFile, configFile);
+  } finally {
+    try { await fsApi.unlink(temporaryFile); } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+  }
+}
 
 const DEFAULT_SERVER_SETTINGS = {
   port: 25565,
   maxRam: 4,
   managementPort: 8080,
   autoStartMinecraft: false,
-  autoStartManagement: false
+  autoStartManagement: false,
+  contentRevision: 0
 };
 
 function getServerConfigDefaults(serverPath = '') {
@@ -91,7 +123,8 @@ function getMergedServerSettings(serverPath) {
       maxRam: config.maxRam,
       managementPort: config.managementPort,
       autoStartMinecraft: !!config.autoStartMinecraft,
-      autoStartManagement: !!config.autoStartManagement
+      autoStartManagement: !!config.autoStartManagement,
+      contentRevision: config.contentRevision
     } : {})
   };
 }
@@ -135,6 +168,17 @@ function isSameServerInstance(left, right) {
   }
 
   return !!left.path && !!right.path && left.path === right.path;
+}
+
+// The same folder as the server mutation coordinator keys it (case and Unicode
+// normalization ignored), so a registration the policy leaves unreserved is
+// never written here.
+function sameInstancePath(left, right) {
+  if (typeof left !== 'string' || typeof right !== 'string' || !left.trim() || !right.trim()) {
+    return false;
+  }
+  const key = (value) => path.resolve(value.trim()).normalize('NFC').toLocaleLowerCase('en-US');
+  return key(left) === key(right);
 }
 
 function getRemovedServerInstances(currentInstances, nextInstances) {
@@ -262,10 +306,6 @@ function getPreferredStoredServerPath() {
   const matchedInstance = serverInstances.find((instance) => instance.path === lastServerPath);
   const preferredPath = matchedInstance?.path || serverInstances[0].path;
 
-  if (preferredPath && preferredPath !== lastServerPath) {
-    appStore.set('lastServerPath', preferredPath);
-  }
-
   return preferredPath;
 }
 
@@ -290,7 +330,13 @@ function resolveServerPathFromPayload(payload = {}) {
 /**
  * Create settings IPC handlers
  */
-function createSettingsHandlers() {
+function createSettingsHandlers({ invalidateManagementSession = () => {} } = {}) {
+  function invalidateClientPath(clientPath) {
+    const key = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+    for (const instance of appStore.get('instances') || []) {
+      if (instance?.type === 'client' && typeof instance.path === 'string' && key(instance.path) === key(clientPath)) invalidateManagementSession(instance.id);
+    }
+  }
   logger.info('Settings handlers initialized', {
     category: 'settings',
     data: { handler: 'createSettingsHandlers' }
@@ -493,12 +539,21 @@ function createSettingsHandlers() {
           autoStartManagement: autoStartManagement !== undefined ? autoStartManagement : currentSettings.autoStartManagement
         };
 
-        if (resolvedServerPath && (port !== undefined || managementPort !== undefined)) {
+        // Only a port that this save changes is checked. While the server runs,
+        // its Java process holds the saved Minecraft port and Minecraft Core holds
+        // the running management port, so checking those again would refuse every
+        // save. A folder without a config file has nothing saved: all its ports are new.
+        const isNewPort = (next, saved) => isDefaultConfig || coerceNumber(next) !== coerceNumber(saved);
+        const checkMinecraftPort = isNewPort(updatedSettings.port, currentSettings.port);
+        const checkManagementPort = isNewPort(updatedSettings.managementPort, currentSettings.managementPort);
+
+        if (resolvedServerPath && (port !== undefined || managementPort !== undefined) &&
+            (checkMinecraftPort || checkManagementPort)) {
           const portValidation = await validateServerPorts({
             instanceId,
             serverPath: resolvedServerPath,
-            minecraftPort: updatedSettings.port,
-            managementPort: updatedSettings.managementPort
+            minecraftPort: checkMinecraftPort ? updatedSettings.port : null,
+            managementPort: checkManagementPort ? updatedSettings.managementPort : null
           });
 
           if (!portValidation.valid) {
@@ -944,6 +999,13 @@ function createSettingsHandlers() {
             const folderServerConfig = instance.type === 'server' && instance.path
               ? readServerConfig(instance.path, getServerConfigDefaults(instance.path))
               : null;
+            // Re-listing a registered server (same id, same folder) only reorders or
+            // renames the list. Its values were read from that folder, so nothing is
+            // ever written back to it.
+            const alreadyRegistered = instance.type === 'server' && currentInstances.some(existing =>
+              existing && existing.type === 'server' && existing.id === instance.id &&
+              sameInstancePath(existing.path, instance.path)
+            );
             const folderClientConfig = instance.type === 'client' && instance.path
               ? readClientConfig(instance.path)
               : null;
@@ -960,7 +1022,8 @@ function createSettingsHandlers() {
               }
 
               let migratedSecret = '';
-              if ((!folderServerConfig || !folderServerConfig.managementInviteSecret) && existingInstance?.managementInviteSecret && instance.path) {
+              if (!alreadyRegistered && folderServerConfig && !folderServerConfig.managementInviteSecret &&
+                  existingInstance?.managementInviteSecret && instance.path) {
                 try {
                   ensureEncryptionAvailable();
                   migratedSecret = unpackSecret(existingInstance.managementInviteSecret);
@@ -992,11 +1055,24 @@ function createSettingsHandlers() {
                 validInstance.managementInviteHost = folderInviteHost;
               } else if (typeof instance.managementInviteHost === 'string') {
                 validInstance.managementInviteHost = instance.managementInviteHost;
-                if (instance.path) {
-                  updateServerConfig(instance.path, {
-                    ...(folderServerConfig || {}),
-                    managementInviteHost: instance.managementInviteHost
-                  }, getServerConfigDefaults(instance.path));
+                // Only a new registration's existing folder receives the host, and a
+                // folder that cannot take it never stops the list from being saved.
+                if (instance.path && folderServerConfig && !alreadyRegistered && instance.managementInviteHost) {
+                  try {
+                    updateServerConfig(instance.path, {
+                      ...folderServerConfig,
+                      managementInviteHost: instance.managementInviteHost
+                    }, getServerConfigDefaults(instance.path));
+                  } catch (error) {
+                    logger.warn('Invite host was not written to the server folder', {
+                      category: 'settings',
+                      data: {
+                        handler: 'save-instances',
+                        instanceId: instance.id,
+                        error: error.message
+                      }
+                    });
+                  }
                 }
               } else if (existingInstance && typeof existingInstance.managementInviteHost === 'string') {
                 validInstance.managementInviteHost = existingInstance.managementInviteHost;
@@ -1259,28 +1335,7 @@ function createSettingsHandlers() {
             const config = readServerConfig(instance.path, getServerConfigDefaults(instance.path));
             let packedSecret = config && config.managementInviteSecret
               ? getPackedInviteSecretFromFolder(instance.path)
-              : '';
-
-            if ((!config || !config.managementInviteSecret) && instance.managementInviteSecret) {
-              try {
-                ensureEncryptionAvailable();
-                const plainSecret = unpackSecret(instance.managementInviteSecret);
-                if (plainSecret) {
-                  const updatedConfig = updateServerConfig(instance.path, {
-                    ...(config || {}),
-                    managementInviteSecret: plainSecret,
-                    managementInviteHost: typeof config?.managementInviteHost === 'string' && config.managementInviteHost
-                      ? config.managementInviteHost
-                      : (typeof instance.managementInviteHost === 'string' ? instance.managementInviteHost : '')
-                  }, getServerConfigDefaults(instance.path));
-                  packedSecret = updatedConfig && updatedConfig.managementInviteSecret
-                    ? getPackedInviteSecretFromFolder(instance.path)
-                    : packedSecret;
-                }
-              } catch {
-                packedSecret = '';
-              }
-            }
+              : (existingInstance?.managementInviteSecret || instance.managementInviteSecret || '');
 
             return {
               ...instance,
@@ -1315,17 +1370,6 @@ function createSettingsHandlers() {
 
           return instance;
         });
-
-        if (JSON.stringify(hydratedInstances) !== JSON.stringify(validInstances)) {
-          appStore.set('instances', hydratedInstances);
-        }
-
-        instanceContext.updateInstances(hydratedInstances);
-
-        const serverInstance = hydratedInstances.find((instance) => instance && instance.type === 'server' && instance.path);
-        if (serverInstance && serverInstance.path) {
-          appStore.set('lastServerPath', serverInstance.path);
-        }
 
         const duration = Date.now() - startTime;
         
@@ -1439,6 +1483,7 @@ function createSettingsHandlers() {
         const oldName = instances[idx].name;
         const instanceToRename = instances[idx];
         const isClientInstance = instanceToRename?.type === 'client';
+        if (isClientInstance) invalidateManagementSession(id);
         instances[idx].name = newName;
         if (isClientInstance) {
           instances[idx].clientName = newName;
@@ -1479,7 +1524,7 @@ function createSettingsHandlers() {
             clientName: newName
           };
 
-          await fsPromises.writeFile(clientConfigPath, JSON.stringify(nextClientConfig, null, 2));
+          await writeClientConfigAtomic(clientConfigPath, nextClientConfig);
         }
 
         appStore.set('instances', instances);
@@ -1603,6 +1648,7 @@ function createSettingsHandlers() {
         }
         
         const remaining = instances.filter(i => i.id !== id);
+        if (inst.type === 'client') invalidateManagementSession(id);
         
         logger.debug('Starting instance configuration persistence', {
           category: 'settings',
@@ -1763,7 +1809,18 @@ function createSettingsHandlers() {
     },
 
     // Save client configuration
-    'save-client-config': async (_e, { path: clientPath, serverIp, serverPort, clientId, clientName, sessionToken, serverProtocol, inviteSecret, managementCertFingerprint }) => {
+    'save-client-config': async (_e, {
+      path: clientPath,
+      serverIp,
+      serverPort,
+      clientId,
+      clientName,
+      sessionToken,
+      serverProtocol,
+      inviteSecret,
+      managementCertFingerprint,
+      initializeMultiplayer = true
+    }) => {
       const startTime = Date.now();
       
       logger.debug('IPC handler invoked', {
@@ -1815,6 +1872,10 @@ function createSettingsHandlers() {
           return { success: false, error: 'Invalid server IP address' };
         }
 
+        if (typeof initializeMultiplayer !== 'boolean') {
+          return { success: false, error: 'Invalid multiplayer initialization option' };
+        }
+
         const normalizedProtocol = typeof serverProtocol === 'string' ? serverProtocol.trim().toLowerCase() : '';
         if (normalizedProtocol && normalizedProtocol !== 'http' && normalizedProtocol !== 'https') {
           logger.error('Configuration validation failed', {
@@ -1851,6 +1912,7 @@ function createSettingsHandlers() {
             }
           });
 
+          markCurrentServerMutationDirty(clientPath);
           fs.mkdirSync(clientPath, { recursive: true });
 
           logger.info('Client directory created successfully', {
@@ -1905,7 +1967,10 @@ function createSettingsHandlers() {
           clientId: clientId || `client-${Date.now()}`,
           clientName: clientName || 'Unnamed Client',
           lastConnected: new Date().toISOString(),
-          serverProtocol: storedProtocol || 'https'
+          serverProtocol: storedProtocol || 'https',
+          contentRevision: Number.isSafeInteger(existingConfig.contentRevision) && existingConfig.contentRevision >= 0
+            ? existingConfig.contentRevision
+            : 0
         };
         if (storedToken) {
           config.sessionToken = storedToken;
@@ -1933,7 +1998,9 @@ function createSettingsHandlers() {
           ...(config.sessionToken ? { sessionToken: packSecret(config.sessionToken) } : {}),
           ...(config.inviteSecret ? { inviteSecret: packSecret(config.inviteSecret) } : {})
         };
-        await fsPromises.writeFile(configFile, JSON.stringify(configForDisk, null, 2));
+        markCurrentServerMutationDirty(clientPath);
+        invalidateClientPath(clientPath);
+        await writeClientConfigAtomic(configFile, configForDisk);
 
         logger.info('Client configuration file saved successfully', {
           category: 'settings',
@@ -1948,7 +2015,7 @@ function createSettingsHandlers() {
 
         // Create servers.dat so the server appears in multiplayer list (only if not already initialized)
         const serversInitializedFile = path.join(clientPath, '.servers-initialized');
-        if (!fs.existsSync(serversInitializedFile)) {
+        if (initializeMultiplayer && !fs.existsSync(serversInitializedFile)) {
           logger.debug('Initializing servers.dat file', {
             category: 'settings',
             data: {
@@ -2029,6 +2096,7 @@ function createSettingsHandlers() {
             serverPort: resolvedPort,
             serverProtocol: config.serverProtocol || instances[clientInstanceIndex].serverProtocol,
             clientId: config.clientId,
+            name: config.clientName,
             clientName: config.clientName,
             sessionToken: config.sessionToken || instances[clientInstanceIndex].sessionToken,
             inviteSecret: config.inviteSecret || instances[clientInstanceIndex].inviteSecret,
@@ -2122,4 +2190,4 @@ function createSettingsHandlers() {
   };
 }
 
-module.exports = { createSettingsHandlers };
+module.exports = { createSettingsHandlers, writeClientConfigAtomic };

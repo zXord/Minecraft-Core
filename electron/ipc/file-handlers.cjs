@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const fsPromises = require('fs/promises');
+const crypto = require('node:crypto');
 const { dialog, shell } = require('electron');
 const appStore = require('../utils/app-store.cjs');
 const {
@@ -12,6 +13,13 @@ const {
 const { createZip } = require('../utils/backup-util.cjs');
 const { getLoggerHandlers } = require('./logger-handlers.cjs');
 const { isPathInside } = require('../utils/security-boundaries.cjs');
+const { ModpackError } = require('../services/modpacks/errors.cjs');
+const {
+  getServerMutationCoordinator,
+  markCurrentServerMutationDirty
+} = require('../services/server-mutation-context.cjs');
+const { canonicalCoordinatorSelector } = require('../services/coordinator-identity.cjs');
+const { NESTED_MANAGED_CLIENT_MESSAGE } = require('../services/server-mutation-policy.cjs');
 
 const logger = getLoggerHandlers();
 const ALLOWED_CHECKSUM_ALGORITHMS = new Set(['sha1', 'sha256', 'sha512', 'md5']);
@@ -192,7 +200,7 @@ async function calculateFileChecksum(filePath, algorithm = 'sha1') {
   }
 }
 
-function createFileHandlers(win) {
+function createFileHandlers(win, { assertServerDestination = null } = {}) {
   logger.info('File handlers initialized', {
     category: 'storage',
     data: { handler: 'createFileHandlers', hasWindow: !!win }
@@ -590,6 +598,39 @@ function createFileHandlers(win) {
           return folder;
         }
 
+        const coordinator = getServerMutationCoordinator();
+        return await coordinator.runMutation(
+          canonicalCoordinatorSelector({
+            instances: appStore.get('instances'),
+            selector: { instanceId: null, serverPath: folder },
+            coordinator
+          }),
+          {
+            operation: 'initialize-server-folder',
+            operationId: `server-folder-${crypto.randomUUID()}`,
+            revisionMode: 'auto',
+            quiesce: null,
+            ordinary: true
+          },
+          async lease => {
+            if (assertServerDestination) {
+              // A plain client folder may hold or sit inside a server folder, as in
+              // v26.6.1; only a client that uses a matching modpack refuses.
+              const instances = appStore.get('instances');
+              const clients = Array.isArray(instances) ? instances.filter(instance => instance?.type === 'client' &&
+                typeof instance.path === 'string' && instance.path.trim() &&
+                (isPathInside(folder, instance.path) || isPathInside(instance.path, folder))) : [];
+              for (const client of clients) {
+                try {
+                  await assertServerDestination(client.path);
+                } catch (cause) {
+                  throw new ModpackError('INVALID_REQUEST', NESTED_MANAGED_CLIENT_MESSAGE, { cause });
+                }
+              }
+              await assertServerDestination(folder);
+            }
+            lease.markDirty();
+
         // Create needed directories
         const requiredDirs = ['mods', 'logs', 'config'];
         
@@ -684,7 +725,9 @@ function createFileHandlers(win) {
           }
         });
 
-        return folder;
+            return folder;
+          }
+        );
       } catch (error) {
         const duration = Date.now() - startTime;
         logger.error(`Folder selection failed: ${error.message}`, {
@@ -787,6 +830,7 @@ function createFileHandlers(win) {
           return null;
         }
 
+        const configPath = path.join(targetPath, '.minecraft-core.json');
         const config = readServerConfig(targetPath, getPortableServerConfigDefaults(targetPath));
 
         if (!config) {
@@ -984,6 +1028,7 @@ function createFileHandlers(win) {
           }
         });
 
+        markCurrentServerMutationDirty(targetPath);
         fs.writeFileSync(eulaPath, content);
         const duration = Date.now() - startTime;
 
@@ -1304,6 +1349,7 @@ async function deleteWorld(serverPath) {
       }
     });
 
+    markCurrentServerMutationDirty(serverPath);
     await fsPromises.mkdir(backupPath, { recursive: true });
     
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');

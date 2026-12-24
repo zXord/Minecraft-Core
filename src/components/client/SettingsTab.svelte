@@ -1,12 +1,15 @@
 <script>
-  import { createEventDispatcher } from 'svelte';
+  import { createEventDispatcher, onDestroy } from 'svelte';
   import { clientState } from '../../stores/clientStore.js';
+  import OfflineProfile from './OfflineProfile.svelte';
 
   export let instance;
   export let authStatus;
   export let authData;
   export let username;
   export let authenticateWithMicrosoft;
+  export let selectOfflineProfile = () => {};
+  export let identityLocked = false;
   export let openClientFolder;
   export let deleteFiles;
   export let promptDelete;
@@ -17,6 +20,8 @@
   export let checkClientSynchronization;
   export let redownloadClient;
   export let redownloadClientFull;
+  export let packState = null;
+  $: legacyContentAllowed = packState?.status === 'unmanaged';
 
   // Create event dispatcher for communicating state changes to parent
   const dispatch = createEventDispatcher();
@@ -37,6 +42,9 @@
   let selectedReusableAuthInstanceId = '';
   let isImportingExistingAuth = false;
   let reusableAuthLoadKey = '';
+  let importRequestSequence = 0;
+  let settingsDisposed = false;
+  onDestroy(() => { settingsDisposed = true; importRequestSequence += 1; });
 
   function formatBytes(bytes) {
     if (bytes === 0) return '0 B';
@@ -96,6 +104,8 @@
     const nextLoadKey = `${instance?.id || ''}:${instance?.path || ''}`;
     if (nextLoadKey && nextLoadKey !== reusableAuthLoadKey) {
       reusableAuthLoadKey = nextLoadKey;
+      importRequestSequence += 1;
+      isImportingExistingAuth = false;
       loadReusableAuthAccounts();
     }
   }
@@ -106,6 +116,7 @@
 
   // Enhanced functions with loading states
   async function handleAuthenticate() {
+    if (identityLocked) return;
     isAuthenticating = true;
     try {
       // Clear existing auth and force fresh login
@@ -171,24 +182,31 @@
   }
 
   async function handleImportExistingAuth() {
-    if (!instance?.path || !selectedReusableAuthInstanceId) return;
+    if (identityLocked || !instance?.path || !selectedReusableAuthInstanceId) return;
+    const targetPath = instance.path;
+    const targetId = instance.id;
+    const request = ++importRequestSequence;
+    const currentImport = () => !settingsDisposed && request === importRequestSequence
+      && instance?.id === targetId && instance?.path === targetPath;
 
     isImportingExistingAuth = true;
     reusableAuthError = '';
 
     try {
       const importResult = await window.electron.invoke('minecraft-import-auth-from-instance', {
-        targetClientPath: instance.path,
+        targetClientPath: targetPath,
         sourceInstanceId: selectedReusableAuthInstanceId
       });
+      if (!currentImport()) return;
 
       if (!importResult?.success) {
         throw new Error(importResult?.error || 'Failed to import login');
       }
 
       const authResult = await window.electron.invoke('minecraft-load-auth', {
-        clientPath: instance.path
+        clientPath: targetPath
       });
+      if (!currentImport()) return;
 
       if (!authResult?.success) {
         throw new Error(authResult?.error || 'Imported login could not be loaded');
@@ -209,13 +227,14 @@
       });
       await loadReusableAuthAccounts();
     } catch (error) {
+      if (!currentImport()) return;
       reusableAuthError = error?.message || 'Failed to import login';
       dispatch('show-message', {
         type: 'error',
         message: reusableAuthError
       });
     } finally {
-      isImportingExistingAuth = false;
+      if (currentImport()) isImportingExistingAuth = false;
     }
   }
 
@@ -504,6 +523,7 @@
 
   // Retry the automatic loader detection after a short delay when a sync check is skipped
   function scheduleFabricAutoRetry() {
+    if (!legacyContentAllowed) return;
     if (fabricAutoCheckCooldown) return;
     fabricAutoCheckCooldown = true;
     setTimeout(() => {
@@ -512,6 +532,7 @@
   }
 
   $: if (
+    legacyContentAllowed &&
     !fabricAutoChecked &&
     !fabricAutoCheckInProgress &&
     !fabricAutoCheckCooldown &&
@@ -630,7 +651,7 @@
             <div class="section-header">
               <h4>🔐 Authentication</h4>
               <div class="status-badge {authStatus === 'authenticated' ? 'success' : 'error'}">
-                {authStatus === 'authenticated' ? '✅ Logged In' : '❌ Not Authenticated'}
+                {authStatus === 'authenticated' ? '✅ Logged In' : authStatus === 'offline' ? 'Offline (unauthenticated)' : '❌ Not Authenticated'}
               </div>
           </div>
             <div class="section-content">
@@ -644,25 +665,27 @@
                 <button 
                   class="modern-btn secondary sm" 
                   on:click={handleAuthenticate} 
-                  disabled={isAuthenticating}
+                  disabled={isAuthenticating || identityLocked}
                   title="Get fresh authentication token"
                 >
                   {isAuthenticating ? '⏳ Authenticating...' : '🔄 Refresh Login'}
                 </button>
                 </div>
             {:else}
-                <p class="auth-description">Microsoft authentication required</p>
+                <p class="auth-description">{authStatus === 'offline' ? `Offline username: ${username}` : 'Choose a Microsoft account or an offline profile.'}</p>
                 <div class="auth-buttons stacked">
                   <button 
                     class="modern-btn primary sm" 
                     on:click={handleAuthenticate} 
-                    disabled={isAuthenticating}
+                    disabled={isAuthenticating || identityLocked}
                     title="Login with Microsoft"
                   >
                     {isAuthenticating ? '⏳ Authenticating...' : '🔑 Login with Microsoft'}
                   </button>
                 </div>
             {/if}
+
+            <OfflineProfile {selectOfflineProfile} disabled={identityLocked || isImportingExistingAuth} />
 
             <div class="reuse-auth-panel">
               <div class="reuse-auth-header">
@@ -700,7 +723,7 @@
                 <button
                   class="modern-btn secondary sm"
                   on:click={handleImportExistingAuth}
-                  disabled={!selectedReusableAuthInstanceId || isImportingExistingAuth}
+                  disabled={identityLocked || !selectedReusableAuthInstanceId || isImportingExistingAuth}
                 >
                   {isImportingExistingAuth ? 'Importing Login...' : 'Use Selected Login'}
                 </button>
@@ -712,7 +735,7 @@
           </div>
           
           <!-- Client Management Section (60%) -->
-          <div class="section management-section">
+          {#if legacyContentAllowed}<div class="section management-section">
             <div class="section-header">
               <h4>🎮 Client Management</h4>
               {#if serverInfo?.minecraftVersion}
@@ -782,6 +805,7 @@
             {/if}
             </div>
           </div>
+          {:else}<div class="section management-section"><h4>Matching client pack</h4><p>Content and the exact runtime are checked through Matching client pack. Legacy repair and version cleanup are disabled while this client is managed or its requirement is unavailable.</p></div>{/if}
         </div>
       </div>
           </div>

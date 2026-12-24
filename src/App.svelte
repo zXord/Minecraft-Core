@@ -3,14 +3,23 @@
   /// <reference path="./electron.d.ts" />
   import { onMount, onDestroy, setContext } from "svelte";
   import { serverState } from "./stores/serverState.js";
-  import { errorMessage, cacheModInstanceState, restoreModInstanceState, resetModInstanceState } from "./stores/modStore.js";
+  import { errorMessage, cacheModInstanceState, restoreModInstanceState, resetModInstanceState, activateIgnoredUpdatesServerPath } from "./stores/modStore.js";
   import { route, navigate } from "./router.js";
   import { setupIpcListeners } from "./modules/serverListeners.js";
 
   // Dynamic route imports - components loaded on demand
   let ServerDashboard;
   let ModsPage;
+  let ModpackPage;
   let SettingsPage;
+  let ServerSetupWizard;
+  let ClientSetupWizard;
+  let PlayerList;
+  let Backups;
+  let ClientInterface;
+  let AppSettingsModal;
+  let modpackNavigationTarget = null;
+  let modpackNavigationSequence = 0;
 
   // Cache for loaded route components to prevent re-fetching
   async function loadRoute(routeName) {
@@ -27,38 +36,77 @@
           ModsPage = module.default;
         }
         return ModsPage;
+      case 'modpack':
+        if (!ModpackPage) {
+          const module = await import('./routes/ModpackPage.svelte');
+          ModpackPage = module.default;
+        }
+        return ModpackPage;
       case 'settings':
         if (!SettingsPage) {
           const module = await import('./routes/SettingsPage.svelte');
           SettingsPage = module.default;
         }
         return SettingsPage;
+      case 'server-setup':
+        if (!ServerSetupWizard) {
+          const module = await import('./components/setup/ServerSetupWizard.svelte');
+          ServerSetupWizard = module.default;
+        }
+        return ServerSetupWizard;
+      case 'client-setup':
+        if (!ClientSetupWizard) {
+          const module = await import('./components/client/ClientSetupWizard.svelte');
+          ClientSetupWizard = module.default;
+        }
+        return ClientSetupWizard;
+      case 'players':
+        if (!PlayerList) {
+          const module = await import('./components/players/PlayerList.svelte');
+          PlayerList = module.default;
+        }
+        return PlayerList;
+      case 'backups':
+        if (!Backups) {
+          const module = await import('./components/Backups.svelte');
+          Backups = module.default;
+        }
+        return Backups;
+      case 'client-interface':
+        if (!ClientInterface) {
+          const module = await import('./components/client/ClientInterface.svelte');
+          ClientInterface = module.default;
+        }
+        return ClientInterface;
+      case 'app-settings':
+        if (!AppSettingsModal) {
+          const module = await import('./components/common/AppSettingsModal.svelte');
+          AppSettingsModal = module.default;
+        }
+        return AppSettingsModal;
     }
   }
   import { saveInstances } from "./modules/instanceUtils.js";
   import logger from "./utils/logger.js";
 
   // Components
-  import SetupWizard from "./components/setup/SetupWizard.svelte";
-  import PlayerList from "./components/players/PlayerList.svelte";
-  import Backups from "./components/Backups.svelte";
-  import ClientInterface from "./components/client/ClientInterface.svelte";
-  import ClientSetupWizard from "./components/client/ClientSetupWizard.svelte";
   import StatusManager from "./components/common/StatusManager.svelte";
   import ConfirmationDialog from "./components/common/ConfirmationDialog.svelte";
-  import AppSettingsModal from "./components/common/AppSettingsModal.svelte";
   import UpdateNotification from "./components/common/UpdateNotification.svelte";
-  import { Toaster } from "svelte-sonner";
+  import StartupHealthBanner from "./components/common/StartupHealthBanner.svelte";
+  import { Toaster, toast } from "svelte-sonner";
   import { showExitConfirmation } from "./stores/exitStore.js";
   import ModAvailabilityNotifications from "./components/common/ModAvailabilityNotifications.svelte";
-  import { getUpdateCount, autoUpdateChecksEnabled } from "./stores/modStore.js";
+  import { deriveModpackNotificationPresentation, modpackNotificationStore } from "./stores/modpackNotificationStore.js";
+  import { modpackApi } from "./utils/modpacks/modpackApi.js";
+  import { getUpdateCount, autoUpdateChecksEnabled, waitForIgnoredUpdatesPersistence } from "./stores/modStore.js";
   const updateCountStore = getUpdateCount();
   import { checkForUpdates, loadServerConfig, loadMods, loadContent, setActiveModServerPath } from "./utils/mods/modAPI.js";
   let updateIntervalId = null;
 
   // --- Flow & Tabs ---
   let step = "loading"; // loading → chooseFolder → chooseVersion → done
-  const tabs = ["dashboard", "players", "mods", "backups", "settings"];
+  const tabs = ["dashboard", "players", "mods", "modpack", "backups", "settings"];
   let path = "";
   let isLoading = true; // Add loading state
 
@@ -79,12 +127,58 @@
   // App settings modal state
   let showAppSettings = false;
   let lastServerModContextPath = "";
+  let serverPathRestorationPending = true;
+  let serverPathRestorationReady = false;
+  let pendingServerRestorationPath = "";
+  let modpackStateTrackingReady = false;
+  let trackedModpackServerId = "";
+  let modpackStateRequestSequence = 0;
+  let currentServerModpackManaged = false;
+  let currentServerModpackStateKnown = false;
+  let currentServerModpackStateGeneration = 0;
 
   // Error boundary state
   let hasError = false;
   let errorInfo = null; // Used for storing error details for potential debugging display
   $: activeServerPath =
     currentInstance?.type === "server" ? currentInstance.path || "" : "";
+  $: activeServerId =
+    currentInstance?.type === "server" ? currentInstance.id || "" : "";
+  $: if (modpackStateTrackingReady && activeServerId !== trackedModpackServerId) {
+    trackedModpackServerId = activeServerId;
+    currentServerModpackManaged = false;
+    currentServerModpackStateKnown = false;
+    void refreshCurrentServerModpackState(activeServerId);
+  }
+  $: currentServerNotificationPresentation = deriveModpackNotificationPresentation({
+    items: $modpackNotificationStore.items,
+    serverId: activeServerId,
+    managed: currentServerModpackManaged
+  });
+
+  async function refreshCurrentServerModpackState(serverId) {
+    const requestSequence = ++modpackStateRequestSequence;
+    if (!serverId) return;
+    try {
+      const state = await modpackApi.getState(serverId);
+      if (requestSequence !== modpackStateRequestSequence || activeServerId !== serverId) return;
+      currentServerModpackManaged = state?.modpackManaged === true;
+      currentServerModpackStateKnown = typeof state?.modpackManaged === 'boolean';
+      if (currentServerModpackStateKnown) currentServerModpackStateGeneration += 1;
+    } catch (error) {
+      if (requestSequence !== modpackStateRequestSequence || activeServerId !== serverId) return;
+      currentServerModpackManaged = false;
+      currentServerModpackStateKnown = false;
+      logger.debug("Modpack navigation state is unavailable", {
+        category: "ui",
+        data: {
+          component: "App",
+          instanceId: serverId,
+          errorType: error?.constructor?.name || "Error"
+        }
+      });
+    }
+  }
 
   // Session tracking
   const sessionId = Date.now().toString();
@@ -243,8 +337,33 @@
       instanceId: instance.id,
       serverPath: instance.path,
     });
+    if (currentInstance?.id !== instance.id || currentInstance?.path !== instance.path || instanceType !== "server") return;
     if (settingsResult?.success && settingsResult.settings) {
       hydrateServerState(settingsResult.settings);
+    }
+  }
+
+  async function restoreServerPath(newPath) {
+    if (!newPath || !serverPathRestorationPending || step === "registering") return;
+    if (!serverPathRestorationReady) {
+      pendingServerRestorationPath = newPath;
+      return;
+    }
+    const matchingInstance = instances.find(
+      (instance) => instance.type === "server" && instance.path === newPath,
+    );
+    if (!matchingInstance) return;
+
+    // Startup restoration needs the same stores and scoped settings as a
+    // sidebar selection. A later startup echo must not replace a user choice.
+    step = "done";
+    try {
+      await switchInstance(matchingInstance);
+    } catch (error) {
+      logger.warn("Restored server settings could not be loaded", {
+        category: "core",
+        data: { component: "App", errorType: error?.constructor?.name || "Error" },
+      });
     }
   }
 
@@ -254,6 +373,7 @@
     }
 
     setActiveModServerPath(serverPath);
+    void activateIgnoredUpdatesServerPath(serverPath);
     const restored = serverPath ? restoreModInstanceState(serverPath) : false;
 
     if (!restored) {
@@ -265,13 +385,20 @@
   }
 
   async function primeServerModState(serverPath) {
-    if (!serverPath) return;
+    const isCurrent = () => lastServerModContextPath === serverPath;
+    if (!serverPath || !isCurrent()) return;
 
     try {
       await loadServerConfig(serverPath);
+      // Do not start a newer shared content request for an obsolete selection;
+      // it would cancel a pending load for the server restored meanwhile.
+      if (!isCurrent()) return;
       await loadMods(serverPath);
+      if (!isCurrent()) return;
       try { await loadContent(serverPath, "shaders"); } catch {}
+      if (!isCurrent()) return;
       try { await loadContent(serverPath, "resourcepacks"); } catch {}
+      if (!isCurrent()) return;
       if (autoUpdateChecksEnabled.getForPath(serverPath)) {
         await checkForUpdates(serverPath);
       }
@@ -314,10 +441,10 @@
     }
   }
 
-  function getInstanceStatus(instance) {
+  function getInstanceStatus(instance, statuses) {
     if (!instance || instance.type !== "server") return null;
     return (
-      serverStatuses[instance.id] || {
+      statuses[instance.id] || {
         instanceId: instance.id,
         isRunning: false,
         status: "stopped",
@@ -417,6 +544,7 @@
     if (!Array.isArray(instancesList) || instancesList.length === 0) return;
     for (const serverInstance of instancesList.filter((inst) => inst && inst.type === "server" && inst.path)) {
       try {
+        await waitForIgnoredUpdatesPersistence(serverInstance.path);
         const settingsResult = await window.electron.invoke("get-settings", {
           instanceId: serverInstance.id,
           serverPath: serverInstance.path,
@@ -465,6 +593,18 @@
   }
 
   onMount(() => {
+    modpackNotificationStore.connect();
+    modpackNotificationStore.listNotifications().catch(() => {});
+    const unsubscribeModpackState = modpackApi.onStateChanged(state => {
+      const stateServerId = state?.instanceId || state?.serverId || "";
+      if (!stateServerId || stateServerId !== activeServerId) return;
+      // Only a fresh main-owned state read can unlock loose mod edits after detach.
+      currentServerModpackStateKnown = false;
+      currentServerModpackStateGeneration += 1;
+      void refreshCurrentServerModpackState(stateServerId);
+    });
+    modpackStateTrackingReady = true;
+
     // Enhanced component lifecycle logging
     logger.debug("App component mounted", {
       category: "ui",
@@ -484,6 +624,12 @@
     // Initialize logger instance detection
     logger.refreshInstanceDetection();
     window.appStartupCompleted = true;
+    window.appStartupQuiescent = false;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      // The updater's deferred startup request runs at 2s. Holding the smoke
+      // readiness barrier beyond it proves that deferred mount work is quiet.
+      setTimeout(() => { window.appStartupQuiescent = true; }, 2500);
+    }));
 
     // Enhanced user session logging
     logger.info("User session started", {
@@ -577,98 +723,11 @@
     }, 2000); // Start checking 2 seconds after app loads
 
     // 1) First, set up the restoration listeners BEFORE anything else
-    window.electron.on("update-server-path", (newPath) => {
-      logger.info("Server path update received", {
-        category: "core",
-        data: {
-          component: "App",
-          newPath,
-          hasPath: !!newPath,
-        },
-      });
+    window.electron.on("update-server-path", restoreServerPath);
 
-      if (newPath) {
-        path = newPath;
-
-        // Find and select the instance with this path
-        const matchingInstance = instances.find(
-          (instance) => instance.type === "server" && instance.path === newPath,
-        );
-
-        if (matchingInstance) {
-          logger.info("Matching server instance found and selected", {
-            category: "core",
-            data: {
-              component: "App",
-              instanceId: matchingInstance.id,
-              instanceName: matchingInstance.name,
-            },
-          });
-          currentInstance = matchingInstance;
-          storeCurrentInstance(matchingInstance);
-          instanceType = "server";
-          step = "done";
-        } else {
-          logger.warn("No matching server instance found for path", {
-            category: "core",
-            data: {
-              component: "App",
-              newPath,
-              availableInstances: instances.length,
-            },
-          });
-        }
-      }
-    });
-
-    window.electron.on("restore-server-settings", (settings) => {
-      logger.info("Server settings restoration received", {
-        category: "settings",
-        data: {
-          component: "App",
-          hasSettings: !!settings,
-          settingsKeys: settings ? Object.keys(settings) : [],
-        },
-      });
-
-      if (settings) {
-        // Update the serverState store with restored settings
-        serverState.update((state) => {
-          const newState = {
-            ...state,
-            port: settings.port || state.port,
-            maxRam: settings.maxRam || state.maxRam,
-          };
-
-          logger.info(
-            "Global state change: serverState updated with restored settings",
-            {
-              category: "core",
-              data: {
-                component: "App",
-                stateChange: "serverState",
-                previousPort: state.port,
-                newPort: newState.port,
-                previousMaxRam: state.maxRam,
-                newMaxRam: newState.maxRam,
-                source: "restored-settings",
-              },
-            },
-          );
-
-          return newState;
-        });
-
-        logger.debug("Server state updated with restored settings", {
-          category: "settings",
-          data: {
-            component: "App",
-            port: settings.port,
-            maxRam: settings.maxRam,
-          },
-        });
-      }
-    });
+    // switchInstance reads settings for the accepted instance. The legacy
+    // restore-server-settings broadcast has no instance identity and can arrive
+    // after a user selection, so it must not hydrate the selected server.
 
     // Show exit confirmation when main process requests it
     window.electron.on("app-close-request", () => {
@@ -745,16 +804,29 @@
           // Valid instances found
           instances = initialInstances;
 
-          // Keep sidebar order as the source of truth for selection/startup.
-          currentInstance = instances[0] || null;
-          storeCurrentInstance(currentInstance);
+          // Native preload reads the persisted path asynchronously. Do not set a
+          // provisional sidebar-first path: its persistence/acknowledgement can
+          // replace the saved server before main's delayed restoration arrives.
+          let savedServerPath = "";
+          try {
+            const saved = await window.serverPath?.get?.();
+            savedServerPath = typeof saved === "string" ? saved : saved?.path || "";
+          } catch {}
 
-          // Set path and type based on current instance
-          if (currentInstance) {
+          // A user selection or setup made while the read was pending wins.
+          if (serverPathRestorationPending) {
+            currentInstance = instances.find(instance => instance.type === "server" && instance.path === pendingServerRestorationPath)
+              || instances.find(instance => instance.type === "server" && instance.path === savedServerPath)
+              || instances[0] || null;
+            storeCurrentInstance(currentInstance);
+            const startupInstance = currentInstance;
+
+            // Set path and type based on the accepted startup instance.
             if (currentInstance.type === "server") {
               path = currentInstance.path;
               instanceType = "server";
             } else {
+              path = "";
               instanceType = "client";
             }
 
@@ -762,18 +834,20 @@
             if (currentInstance.type === "server") {
               await loadServerSettingsForInstance(currentInstance);
             }
-            // Set step to done to show the main UI
-            step = "done";
-            // Prime server config, then content, then run update check so counts show on launch
-            if (path) {
-              const restoredServerModState = activateServerModContext(path);
-              if (!restoredServerModState) {
-                void primeServerModState(path);
+            // Settings may finish after a user opened setup or selected another
+            // instance. Only the accepted startup selection may open and prime.
+            if (serverPathRestorationPending && currentInstance === startupInstance) {
+              step = "done";
+              if (path) {
+                const restoredServerModState = activateServerModContext(path);
+                if (!restoredServerModState) {
+                  void primeServerModState(path);
+                }
               }
             }
           }
           // Ensure management server auto-starts even if user lands on client first
-          autoStartInstancesIfNeeded(instances);
+          await autoStartInstancesIfNeeded(instances);
           refreshServerStatuses();
         } else {
           logger.info("No valid instances found during setup check", {
@@ -799,6 +873,11 @@
         // If any error occurs, don't show the instance selector automatically
         step = "done";
         isLoading = false;
+      } finally {
+        serverPathRestorationReady = true;
+        const restoredPath = pendingServerRestorationPath;
+        pendingServerRestorationPath = "";
+        await restoreServerPath(restoredPath);
       }
     };
 
@@ -821,6 +900,10 @@
 
     // Cleanup on component destroy
     return () => {
+      modpackStateTrackingReady = false;
+      modpackStateRequestSequence += 1;
+      unsubscribeModpackState();
+      modpackNotificationStore.destroy();
       logger.debug("App component cleanup", {
         category: "ui",
         data: {
@@ -908,7 +991,9 @@
 
   // Handle setup completion
   async function handleSetupComplete(event) {
-    const newPath = event.detail.path;
+    serverPathRestorationPending = false;
+    const requestedInstanceId = event.detail.instanceId || "";
+    let newPath = requestedInstanceId ? "" : event.detail.path;
     let createdInstance = null;
     logger.info("Setup completed", {
       category: "core",
@@ -921,105 +1006,213 @@
       },
     });
 
-    // Update path to the selected folder for the new instance
+    // A completed modpack job publishes the reserved instance in the main
+    // process. Resolve that registered record instead of accepting renderer
+    // filesystem authority or creating a speculative instance.
+    if (requestedInstanceId) {
+      let persisted;
+      try {
+        persisted = await window.electron.invoke("get-instances");
+      } catch (error) {
+        logger.error("Failed to load the published modpack instance", {
+          category: "storage",
+          data: { component: "App", instanceId: requestedInstanceId, error: error?.message || String(error) },
+        });
+        return;
+      }
+      const reserved = Array.isArray(persisted)
+        ? persisted.find((instance) => instance?.id === requestedInstanceId && instance?.type === "server" && instance?.path)
+        : null;
+      if (!reserved) {
+        logger.error("Completed modpack job did not publish its reserved instance", {
+          category: "storage",
+          data: { component: "App", instanceId: requestedInstanceId, modpackJobId: event.detail.modpackJobId || null },
+        });
+        return;
+      }
+      newPath = reserved.path;
+      instances = [
+        ...instances.filter((instance) => instance.id !== reserved.id && instance.path !== reserved.path),
+        reserved,
+      ];
+      currentInstance = reserved;
+      createdInstance = reserved;
+      storeCurrentInstance(reserved);
+    }
+
+    // Update path only after the main-process registration has been resolved.
     path = newPath;
     updateServerPath();
 
-    // If no instances exist, this is the initial setup
-    if (instances.length === 0) {
-      const inst = {
-        id: "default-server",
-        name: "Default Server",
-        type: "server",
-        path: newPath,
-      };
-      instances = [inst];
-      currentInstance = inst;
-      createdInstance = inst;
-      storeCurrentInstance(inst);
-      saveInstancesIfNeeded();
-    } else if (instanceType === "server") {
-      // Create a new server instance
-      const nextServerCount = instances.filter((i) => i.type === "server").length + 1;
-      const inst = {
-        id: `server-${Date.now()}`,
-        name: `Server ${nextServerCount}`,
-        type: "server",
-        path: newPath,
-      };
-      instances = [...instances, inst];
-      currentInstance = inst;
-      createdInstance = inst;
-      storeCurrentInstance(inst);
-      saveInstancesIfNeeded();
-    }
+    // A published modpack instance is already registered by the main process,
+    // so only the legacy manual setup writes the settings and the registry.
+    if (!requestedInstanceId) {
+      // Legacy manual setup (an Empty/Custom server or an existing server
+      // folder) still owns its selected path and settings flow. The main
+      // process answers a server's reads only once the server is registered,
+      // and the views and the modpack state read query the selected server as
+      // soon as it opens, so the new server is opened only after its
+      // registration. The settings write and the registration both change the
+      // new server folder, so the registration waits until the settings are
+      // written.
+      let pendingInstance = null;
+      if (instances.length === 0) {
+        // If no instances exist, this is the initial setup
+        pendingInstance = {
+          id: "default-server",
+          name: "Default Server",
+          type: "server",
+          path: newPath,
+        };
+      } else if (instanceType === "server") {
+        // Create a new server instance
+        const nextServerCount = instances.filter((i) => i.type === "server").length + 1;
+        pendingInstance = {
+          id: `server-${Date.now()}`,
+          name: `Server ${nextServerCount}`,
+          type: "server",
+          path: newPath,
+        };
+      }
 
-    if (createdInstance?.type === "server" && createdInstance.path) {
-      instanceType = "server";
-      path = createdInstance.path;
-      updateServerPath();
+      // The finished setup view gives way to a progress view, so it cannot
+      // start another setup while this server is registered.
+      step = "registering";
       try {
-        await loadServerSettingsForInstance(createdInstance);
-      } catch (error) {
-        logger.warn("Failed to hydrate new server instance settings", {
-          category: "settings",
-          data: {
-            component: "App",
-            instanceId: createdInstance.id,
-            error: error?.message || String(error),
-          },
+        const settingsResult = await window.electron.invoke("update-settings", {
+          instanceId: pendingInstance?.id,
+          serverPath: newPath,
         });
-      }
-      const restoredServerModState = activateServerModContext(createdInstance.path);
-      if (!restoredServerModState) {
-        void primeServerModState(createdInstance.path);
-      }
-      refreshServerStatuses();
-    }
-
-    // Save settings as well to ensure path is remembered
-    window.electron.invoke("update-settings", {
-      instanceId: createdInstance?.id,
-      serverPath: newPath,
-    });
-
-    // Persist the updated instances list - this part is crucial
-    window.electron
-      .invoke("save-instances", instances)
-      .then((result) => {
-        if (!result || !result.success) {
-          logger.error("Failed to save instances after setup", {
-            category: "storage",
+        if (!settingsResult || !settingsResult.success) {
+          logger.warn("Failed to save settings for the new server", {
+            category: "settings",
             data: {
               component: "App",
-              instanceCount: instances.length,
-              error: result?.error,
-            },
-          });
-        } else {
-          logger.info("Instances saved successfully after setup", {
-            category: "storage",
-            data: {
-              component: "App",
-              instanceCount: instances.length,
+              instanceId: pendingInstance?.id,
+              error: settingsResult?.error,
             },
           });
         }
-        // Return to main view
-        step = "done";
-      })
-      .catch((error) => {
-        logger.error(`Failed to save instances: ${error.message}`, {
-          category: "storage",
+      } catch (error) {
+        logger.warn(`Failed to save settings for the new server: ${setupFailureText(error) || "unknown error"}`, {
+          category: "settings",
           data: {
             component: "App",
-            errorType: error.constructor.name,
-            instanceCount: instances.length,
+            instanceId: pendingInstance?.id,
+            errorType: error?.constructor?.name || typeof error,
           },
         });
-        // Return to main view anyway
+      }
+
+      try {
+        // Persist the updated instances list - this part is crucial
+        await saveInstancesAfterSetup({
+          list: pendingInstance ? [...instances, pendingInstance] : instances,
+        });
+
+        // A failed save was reported with Try again; the server is still opened
+        // for this session, as before.
+        if (pendingInstance) {
+          instances = [...instances.filter((instance) => instance.id !== pendingInstance.id), pendingInstance];
+          currentInstance = pendingInstance;
+          createdInstance = pendingInstance;
+          storeCurrentInstance(pendingInstance);
+        }
+      } catch (error) {
+        // Never leave the "Adding the server..." view up.
         step = "done";
+        throw error;
+      }
+    }
+
+    try {
+      if (createdInstance?.type === "server" && createdInstance.path) {
+        instanceType = "server";
+        path = createdInstance.path;
+        try {
+          await loadServerSettingsForInstance(createdInstance);
+        } catch (error) {
+          logger.warn("Failed to hydrate new server instance settings", {
+            category: "settings",
+            data: {
+              component: "App",
+              instanceId: createdInstance.id,
+              error: error?.message || String(error),
+            },
+          });
+        }
+        const restoredServerModState = activateServerModContext(createdInstance.path);
+        if (!restoredServerModState) {
+          void primeServerModState(createdInstance.path);
+        }
+        refreshServerStatuses();
+      }
+    } finally {
+      // Return to main view, also when hydrating the new server failed.
+      step = "done";
+    }
+  }
+
+  // IPC failures are Errors in practice, but the setup has to finish whatever
+  // was thrown, so the reason is read without assuming its shape.
+  function setupFailureText(error) {
+    if (typeof error === "string") return error.trim();
+    return typeof error?.message === "string" ? error.message.trim() : "";
+  }
+
+  // Without this save a new Custom server is gone after the next restart, so
+  // a failed save is shown to the user with a way to try again.
+  async function saveInstancesAfterSetup({ retry = false, list = instances } = {}) {
+    const unknownFailure = "The instance list could not be saved.";
+    let failure = "";
+    try {
+      const result = await window.electron.invoke("save-instances", list);
+      if (!result || !result.success) {
+        failure = setupFailureText(result?.error) || unknownFailure;
+      }
+    } catch (error) {
+      failure = setupFailureText(error) || unknownFailure;
+    }
+
+    if (!failure) {
+      logger.info("Instances saved successfully after setup", {
+        category: "storage",
+        data: {
+          component: "App",
+          instanceCount: list.length,
+          retry,
+        },
       });
+      if (retry) {
+        toast.success("Server saved", {
+          description: "The new server is now in your instance list.",
+          duration: 5000,
+        });
+        // The new server was opened unregistered, so its modpack state could
+        // not be read. A known state also has the Dashboard check it again.
+        const serverId = currentInstance?.type === "server" ? currentInstance.id : "";
+        if (serverId) void refreshCurrentServerModpackState(serverId);
+      }
+      return;
+    }
+
+    logger.error("Failed to save instances after setup", {
+      category: "storage",
+      data: {
+        component: "App",
+        instanceCount: list.length,
+        error: failure,
+        retry,
+      },
+    });
+    toast.error("The new server was not saved", {
+      description: `Minecraft Core could not add it to your instance list, so it will be missing after a restart. ${failure}`,
+      duration: 15000,
+      action: {
+        label: "Try again",
+        onClick: () => void saveInstancesAfterSetup({ retry: true }),
+      },
+    });
   }
 
   // Toggle sidebar visibility
@@ -1054,6 +1247,8 @@
 
   // Show instance selection screen
   function showAddInstanceScreen() {
+    if (step === "registering") return;
+    serverPathRestorationPending = false;
     logger.info("Add instance screen requested", {
       category: "ui",
       data: {
@@ -1284,6 +1479,10 @@
 
   // Switch between instances
   async function switchInstance(instance) {
+    // The new server opens as soon as it is registered; switching meanwhile
+    // would be overridden and leave the saved server path pointing elsewhere.
+    if (step === "registering") return;
+    serverPathRestorationPending = false;
     logger.info("Switching to instance", {
       category: "ui",
       data: {
@@ -1326,6 +1525,7 @@
       const restoredServerModState = activateServerModContext(nextServerPath);
       updateServerPath();
       await loadServerSettingsForInstance(instance);
+      if (currentInstance !== instance || path !== nextServerPath) return;
       refreshServerStatuses();
       if (!restoredServerModState) {
         void primeServerModState(nextServerPath);
@@ -1335,6 +1535,23 @@
       path = "";
       activateServerModContext("");
     }
+  }
+
+  async function handleModpackNotificationNavigation(event) {
+    const serverId = event?.detail?.serverId;
+    const target = instances.find((instance) => instance?.type === "server" && instance.id === serverId);
+    if (target && target.id !== currentInstance?.id) {
+      await switchInstance(target);
+    }
+    modpackNavigationSequence += 1;
+    modpackNavigationTarget = {
+      token: modpackNavigationSequence,
+      serverId,
+      notificationId: event?.detail?.notificationId || null,
+      notificationType: event?.detail?.notificationType || null,
+      result: event?.detail?.result || null
+    };
+    navigate("/modpack");
   }
 
   // Update CSS variable for content area width based on window size
@@ -1502,12 +1719,12 @@
               <!-- Display mode -->
               <div class="instance-details">
                 <span class="instance-name" title={instance.name}>{instance.name}</span>
-                {#if instance.type === "server" && getInstanceStatus(instance)}
+                {#if instance.type === "server" && getInstanceStatus(instance, serverStatuses)}
                   <span
                     class="instance-status-badge"
-                    class:running={getInstanceStatus(instance)?.isRunning}
+                    class:running={getInstanceStatus(instance, serverStatuses)?.isRunning}
                   >
-                    {getInstanceStatus(instance)?.isRunning ? "Running" : "Stopped"}
+                    {getInstanceStatus(instance, serverStatuses)?.isRunning ? "Running" : "Stopped"}
                   </span>
                 {/if}
               </div>
@@ -1585,23 +1802,42 @@
       </div>
     {/if}
 
-    <div class="main-content">
+    <div class="main-content" class:modpack-route={step === 'done' && $route === '/modpack'}>
+      <StartupHealthBanner />
       {#if step === "chooseFolder"}
         <div class="setup-container">
           {#if instanceType === "server"}
-            <SetupWizard
-              on:setup-complete={(event) => {
-                handleSetupComplete(event);
-              }}
-            />
+            {#await loadRoute('server-setup')}
+              <div class="route-loading"><div class="loading-spinner"></div><p>Loading server setup...</p></div>
+            {:then Component}
+              <svelte:component
+                this={Component}
+                defaultMaxRam={$serverState.maxRam}
+                defaultServerPort={25565}
+                on:setup-complete={(event) => {
+                  handleSetupComplete(event);
+                }}
+              />
+            {:catch error}
+              <div class="route-error"><p>Failed to load server setup. Please restart the app.</p></div>
+            {/await}
           {:else if instanceType === "client"}
-            <ClientSetupWizard
-              on:setup-complete={(event) => {
-                handleClientSetupComplete(event);
-              }}
-            />
+            {#await loadRoute('client-setup')}
+              <div class="route-loading"><div class="loading-spinner"></div><p>Loading client setup...</p></div>
+            {:then Component}
+              <svelte:component
+                this={Component}
+                on:setup-complete={(event) => {
+                  handleClientSetupComplete(event);
+                }}
+              />
+            {:catch error}
+              <div class="route-error"><p>Failed to load client setup. Please restart the app.</p></div>
+            {/await}
           {/if}
         </div>
+      {:else if step === "registering"}
+        <div class="route-loading"><div class="loading-spinner"></div><p>Adding the server...</p></div>
       {:else if isLoading}
         <!-- Loading screen -->
         <div class="loading-screen">
@@ -1631,28 +1867,35 @@
           <header class="server-header">
             <div class="header-title-row">
               <h1>Minecraft Core</h1>
-              <button
-                class="app-settings-button"
-                on:click={() => {
-                  logger.info("App settings button clicked", {
-                    category: "ui",
-                    data: {
-                      component: "App",
-                      action: "openAppSettings",
-                    },
-                  });
-                  showAppSettings = true;
-                }}
-                title="App Settings"
-                aria-label="Open app settings"
-              >
-                ⚙️
-              </button>
+              <div class="header-actions">
+                <button
+                  class="app-settings-button"
+                  on:click={() => {
+                    logger.info("App settings button clicked", {
+                      category: "ui",
+                      data: {
+                        component: "App",
+                        action: "openAppSettings",
+                      },
+                    });
+                    showAppSettings = true;
+                  }}
+                  title="App Settings"
+                  aria-label="Open app settings"
+                >
+                  ⚙️
+                </button>
+              </div>
             </div>
             <div class="server-tabs">
               {#each tabs as t (t)}
                 <button
                   class="server-tab-button {$route === '/' + t ? 'active' : ''}"
+                  aria-label={t === "modpack"
+                    ? currentServerNotificationPresentation.currentServerUnreadCount > 0
+                      ? `Modpack, ${currentServerNotificationPresentation.currentServerUnreadCount} unread ${currentServerNotificationPresentation.currentServerUnreadCount === 1 ? "notification" : "notifications"}`
+                      : "Modpack"
+                    : undefined}
                   on:click={() => {
                     logger.info("Tab navigation", {
                       category: "ui",
@@ -1673,6 +1916,8 @@
                     👥 Players
                   {:else if t === "mods"}
                     🧩 Mods {#if $updateCountStore > 0}<span class="nav-update-badge" title="Pending content updates">{$updateCountStore}</span>{/if}
+                  {:else if t === "modpack"}
+                    📦 Modpack {#if currentServerNotificationPresentation.currentServerUnreadCount > 0}<span class="nav-update-badge" aria-hidden="true" title="Unread modpack notifications">{currentServerNotificationPresentation.currentServerUnreadCount}</span>{/if}
                   {:else if t === "backups"}
                     💾 Backups
                   {:else if t === "settings"}
@@ -1694,7 +1939,10 @@
                     <p>Loading Dashboard...</p>
                   </div>
                 {:then Component}
-                  <svelte:component this={Component} serverPath={activeServerPath} {currentInstance} />
+                  <svelte:component this={Component} serverPath={activeServerPath} {currentInstance}
+                    modpackStateGeneration={currentServerModpackStateGeneration}
+                    modpackManaged={trackedModpackServerId === activeServerId && currentServerModpackStateKnown
+                      ? currentServerModpackManaged : null} />
                 {:catch error}
                   <div class="route-error">
                     <p>Failed to load Dashboard. Please try again.</p>
@@ -1710,7 +1958,13 @@
               </div>
             {:else if $route === "/players"}
               <div class="content-panel">
-                <PlayerList serverPath={activeServerPath} />
+                {#await loadRoute('players')}
+                  <div class="route-loading"><div class="loading-spinner"></div><p>Loading Players...</p></div>
+                {:then Component}
+                  <svelte:component this={Component} serverPath={activeServerPath} />
+                {:catch error}
+                  <div class="route-error"><p>Failed to load Players. Please try again.</p></div>
+                {/await}
               </div>
             {:else if $route === "/mods"}
               <div class="content-panel">
@@ -1720,7 +1974,11 @@
                     <p>Loading Mods...</p>
                   </div>
                 {:then Component}
-                  <svelte:component this={Component} serverPath={activeServerPath} />
+                  <svelte:component this={Component} serverPath={activeServerPath}
+                    modpackStateGeneration={currentServerModpackStateGeneration}
+                    modpackManaged={trackedModpackServerId === activeServerId && currentServerModpackStateKnown
+                      ? currentServerModpackManaged : null}
+                    on:openModpack={() => navigate('/modpack')} />
                 {:catch error}
                   <div class="route-error">
                     <p>Failed to load Mods page. Please try again.</p>
@@ -1734,9 +1992,37 @@
                   </div>
                 {/await}
               </div>
+            {:else if $route === "/modpack"}
+              <div class="content-panel">
+                {#await loadRoute('modpack')}
+                  <div class="route-loading">
+                    <div class="loading-spinner"></div>
+                    <p>Loading Modpack...</p>
+                  </div>
+                {:then Component}
+                  <svelte:component this={Component} serverPath={activeServerPath} {currentInstance} navigationTarget={modpackNavigationTarget} />
+                {:catch error}
+                  <div class="route-error">
+                    <p>Failed to load the Modpack page. Please try again.</p>
+                    <button on:click={() => {
+                      logger.error(`Modpack chunk load failed: ${error.message}`, {
+                        category: "ui",
+                        data: { component: "App", route: "modpack", error: error.message }
+                      });
+                      window.location.reload();
+                    }}>Refresh</button>
+                  </div>
+                {/await}
+              </div>
             {:else if $route === "/backups"}
               <div class="content-panel">
-                <Backups serverPath={activeServerPath} />
+                {#await loadRoute('backups')}
+                  <div class="route-loading"><div class="loading-spinner"></div><p>Loading Backups...</p></div>
+                {:then Component}
+                  <svelte:component this={Component} serverPath={activeServerPath} />
+                {:catch error}
+                  <div class="route-error"><p>Failed to load Backups. Please try again.</p></div>
+                {/await}
               </div>
             {:else if $route === "/settings"}
               <div class="content-panel">
@@ -1817,7 +2103,11 @@
         {:else if instanceType === "client"}
           {#if currentInstance && currentInstance.path && currentInstance.serverIp}
             {#key currentInstance.id}
-              <ClientInterface
+              {#await loadRoute('client-interface')}
+                <div class="route-loading"><div class="loading-spinner"></div><p>Loading Client...</p></div>
+              {:then Component}
+              <svelte:component
+                this={Component}
                 instance={currentInstance}
                 onOpenAppSettings={() => (showAppSettings = true)}
                 on:instance-updated={handleClientInstanceUpdated}
@@ -1870,19 +2160,29 @@
                   }
                 }}
               />
+              {:catch error}
+                <div class="route-error"><p>Failed to load the client interface. Please try again.</p></div>
+              {/await}
             {/key}
           {:else}
             <!-- Client instance exists but is not configured - show setup wizard -->
             <div class="setup-container">
-              <ClientSetupWizard
-                on:setup-complete={(event) => {
-                  handleClientSetupComplete(event);
-                }}
-              />
+              {#await loadRoute('client-setup')}
+                <div class="route-loading"><div class="loading-spinner"></div><p>Loading client setup...</p></div>
+              {:then Component}
+                <svelte:component
+                  this={Component}
+                  on:setup-complete={(event) => {
+                    handleClientSetupComplete(event);
+                  }}
+                />
+              {:catch error}
+                <div class="route-error"><p>Failed to load client setup. Please restart the app.</p></div>
+              {/await}
             </div>
           {/if}
         {/if}
-      {/if}
+    {/if}
     </div>
     <ConfirmationDialog
       bind:visible={$showExitConfirmation}
@@ -1915,10 +2215,19 @@
         showExitConfirmation.set(false);
       }}
     />
-    <AppSettingsModal
-      bind:visible={showAppSettings}
-      on:close={() => (showAppSettings = false)}
-    />
+    {#if showAppSettings}
+      {#await loadRoute('app-settings')}
+        <div class="route-loading"><div class="loading-spinner"></div><p>Loading settings...</p></div>
+      {:then Component}
+        <svelte:component
+          this={Component}
+          bind:visible={showAppSettings}
+          on:close={() => (showAppSettings = false)}
+        />
+      {:catch error}
+        <div class="route-error"><p>Failed to load app settings. Please try again.</p></div>
+      {/await}
+    {/if}
   <StatusManager />
   <ModAvailabilityNotifications />
     <UpdateNotification />
@@ -1954,6 +2263,7 @@
 
   .main-content {
     flex: 1;
+    min-width: 0;
     padding: 0;
     margin-left: 0;
     box-sizing: border-box; /* Match other containers */
@@ -1978,29 +2288,6 @@
   .setup-container :global(h2) {
     color: white;
     margin-bottom: 2rem;
-  }
-
-  .setup-container :global(button) {
-    background-color: #3b82f6;
-    color: white;
-    border: none;
-    border-radius: 4px;
-    padding: 0.75rem 2rem;
-    font-size: 1rem;
-    cursor: pointer;
-    margin: 1rem 0;
-  }
-
-  .setup-container :global(select) {
-    padding: 0.75rem;
-    margin: 0.5rem 0 1.5rem;
-    width: 100%;
-    max-width: 400px;
-    font-size: 1rem;
-    background-color: #2d3748;
-    color: white;
-    border: 1px solid #4b5563;
-    border-radius: 4px;
   }
 
   .setup-container :global(label) {
@@ -2029,6 +2316,14 @@
     width: 100%;
   }
 
+  .header-actions {
+    position: absolute;
+    right: 0;
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+  }
+
   h1 {
     margin: 0;
     color: white;
@@ -2036,8 +2331,7 @@
   }
 
   .app-settings-button {
-    position: absolute;
-    right: 0;
+    position: relative;
     background: rgba(255, 255, 255, 0.1);
     border: 1px solid rgba(255, 255, 255, 0.2);
     color: rgba(255, 255, 255, 0.8);
@@ -2125,10 +2419,17 @@
   .content-panel {
     /* RESPONSIVE WIDTH FOR ALL TAB CONTENT */
     width: var(--content-area-width) !important;
+    max-width: 100%;
     margin: 0 auto;
     box-sizing: border-box !important;
     padding: 0 !important; /* Consistent padding */
   }
+
+  /* This flow fits the available window; other routes retain their sizing. */
+  .main-content.modpack-route { min-width: 0; }
+  .modpack-route .server-header,
+  .modpack-route .tab-content { min-width: 0; max-width: 100%; box-sizing: border-box; }
+  .modpack-route .content-panel { width: 100% !important; min-width: 0; max-width: 1120px; }
 
   /* Force consistent dimensions for server tab content only - don't interfere with client */
   .content-panel > :global(.dashboard-panel),

@@ -7,6 +7,7 @@ const path = require('node:path');
 const Module = require('node:module');
 const AdmZip = require('adm-zip');
 const { createZip, normalizeCompressionLevel } = require('../electron/utils/backup-util.cjs');
+const { withBackupMutationLock } = require('../electron/services/backup-mutation-lock.cjs');
 
 async function withBackupService(fn) {
   const modulePath = path.resolve(__dirname, '../electron/services/backup-service.cjs');
@@ -56,6 +57,19 @@ async function withTempServer(fn) {
 
   try {
     return await fn({ root, serverPath, backupDir: path.join(serverPath, 'backups') });
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+}
+
+// A registered server folder that is missing: on an unplugged drive, or deleted
+// or moved outside the app. Its parent folder (the drive) is missing too.
+async function withMissingServer(fn) {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'minecraft-core-backup-missing-'));
+  const drive = path.join(root, 'unplugged-drive');
+
+  try {
+    return await fn({ root, drive, serverPath: path.join(drive, 'server') });
   } finally {
     await fsp.rm(root, { recursive: true, force: true });
   }
@@ -219,6 +233,125 @@ test('listBackupsWithMetadata removes stale incomplete backups but keeps fresh o
       assert.equal(fs.existsSync(freshZipPath), true);
       assert.equal(fs.existsSync(freshMetaPath), true);
       assert.equal(backups.some(backup => backup.name === freshName), true);
+    });
+  });
+});
+
+test('corrupt lifecycle-looking metadata is never deleted by cleanup or ordinary delete', async () => {
+  await withBackupService(async (backupService) => {
+    await withTempServer(async ({ backupDir, serverPath }) => {
+      const name = 'restore-point-corrupt.zip';
+      const zipPath = path.join(backupDir, name);
+      const metadataPath = zipPath.replace(/\.zip$/i, '.json');
+      const staleDate = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+      await fsp.writeFile(zipPath, 'diagnostic restore bytes');
+      await fsp.writeFile(metadataPath, JSON.stringify({
+        kind: 'minecraft-core-lifecycle-restore-point',
+        pins: [],
+        status: 'in-progress',
+        size: 0,
+        timestamp: staleDate.toISOString()
+      }));
+      await fsp.utimes(zipPath, staleDate, staleDate);
+      await fsp.utimes(metadataPath, staleDate, staleDate);
+
+      const cleanup = await backupService.cleanupIncompleteBackups(serverPath, { olderThanMs: 0, now: Date.now() });
+      assert.equal(cleanup.deleted, 0);
+      assert.equal(fs.existsSync(zipPath), true);
+      assert.equal(fs.existsSync(metadataPath), true);
+      const deletion = await backupService.deleteBackup({ serverPath, name });
+      assert.equal(deletion.success, false);
+      assert.match(deletion.error, /pinned|restore point/i);
+      assert.equal(fs.existsSync(zipPath), true);
+    });
+  });
+});
+
+test('metadata-only lifecycle identity on an ordinary backup name is fail-closed', async () => {
+  await withBackupService(async (backupService) => {
+    await withTempServer(async ({ backupDir, serverPath }) => {
+      const name = 'backup-full-ambiguous.zip';
+      const zipPath = path.join(backupDir, name);
+      await fsp.writeFile(zipPath, 'diagnostic restore bytes');
+      await fsp.writeFile(zipPath.replace(/\.zip$/i, '.json'), JSON.stringify({
+        kind: 'minecraft-core-lifecycle-restore-point',
+        pins: []
+      }));
+      const deletion = await backupService.deleteBackup({ serverPath, name });
+      assert.equal(deletion.success, false);
+      assert.equal(fs.existsSync(zipPath), true);
+    });
+  });
+});
+
+test('a missing server folder lists no backups and cleans up nothing, as in v26.6.1, without creating it', async () => {
+  await withBackupService(async (backupService) => {
+    await withMissingServer(async ({ root, drive, serverPath }) => {
+      assert.deepEqual(await backupService.listBackupsWithMetadata(serverPath), []);
+      assert.deepEqual(await backupService.cleanupIncompleteBackups(serverPath, { olderThanMs: 0 }), {
+        success: true,
+        deleted: 0,
+        skipped: 0,
+        failedDeletions: [],
+        deletedBackups: []
+      });
+      assert.deepEqual(await backupService.cleanupAutomaticBackups(serverPath, 1), {
+        success: true,
+        deleted: 0,
+        message: 'No automated backups to clean up'
+      });
+
+      // A file where the server folder was holds no backups either.
+      const filePath = path.join(root, 'not-a-folder');
+      await fsp.writeFile(filePath, 'file');
+      assert.deepEqual(await backupService.listBackupsWithMetadata(filePath), []);
+
+      assert.equal(fs.existsSync(drive), false);
+    });
+  });
+});
+
+test('deleting from a missing server folder checks the name first and reports success, as in v26.6.1', async () => {
+  await withBackupService(async (backupService) => {
+    await withMissingServer(async ({ drive, serverPath }) => {
+      assert.deepEqual(await backupService.deleteBackup({
+        serverPath,
+        name: 'backup-world-2026-10-01_10-00-00.zip'
+      }), { success: true });
+      assert.deepEqual(await backupService.deleteBackup({ serverPath, name: '../outside.zip' }), {
+        success: false,
+        error: 'Invalid backup name'
+      });
+
+      // A lifecycle restore point name stays refused, as in a folder without that file.
+      const restorePoint = await backupService.deleteBackup({ serverPath, name: 'restore-point-2026-10-01.zip' });
+      assert.equal(restorePoint.success, false);
+      assert.match(restorePoint.error, /pinned/i);
+
+      assert.equal(fs.existsSync(drive), false);
+    });
+  });
+});
+
+test('a missing server folder still fails rename and restore, and the backup lock still refuses it', async () => {
+  await withBackupService(async (backupService) => {
+    await withMissingServer(async ({ drive, serverPath }) => {
+      // v26.6.1 failed both here too.
+      await assert.rejects(
+        () => backupService.renameBackup({ serverPath, oldName: 'old.zip', newName: 'new.zip' }),
+        { code: 'ENOENT' }
+      );
+      assert.deepEqual(await backupService.restoreBackup({ serverPath, name: 'old.zip', serverStatus: 'Stopped' }), {
+        success: false,
+        error: 'Backup file not found.'
+      });
+
+      // Lifecycle restore points take this lock and keep failing closed.
+      let ran = false;
+      await assert.rejects(withBackupMutationLock(serverPath, async () => { ran = true; }), { code: 'ENOENT' });
+      assert.equal(ran, false);
+
+      assert.equal(fs.existsSync(drive), false);
     });
   });
 });

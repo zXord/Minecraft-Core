@@ -2,11 +2,17 @@
   import { clientState, setAppVersions } from '../../stores/clientStore.js';
   import { showDownloads } from '../../stores/modStore.js';
   import { toast } from 'svelte-sonner';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import DownloadProgress from '../mods/components/DownloadProgress.svelte';
   import { initDownloadManager } from '../../utils/mods/modDownloadManager.js';
+  import { relateAppVersions } from '../../utils/version/appVersionRelation.js';
+  import OfflineProfile from './OfflineProfile.svelte';
   export let authStatus;
+  export let packState = null;
+  $: legacyContentAllowed = packState?.status === 'unmanaged';
+  $: managedReady = packState?.status === 'ready' && packState?.verified === true;
   export let authenticateWithMicrosoft;
+  export let selectOfflineProfile = () => {};
   export let checkAuthentication;
   export let username;
   export let authData;
@@ -62,6 +68,11 @@
   let stagedVersionHydrationPending =
     typeof window !== 'undefined' && !!window.electron?.invoke;
   
+  // Whether the main process lets this PC switch to the host's older version.
+  // It refuses, with a reason, when this PC has modpack data.
+  let hostVersionSwitch = { allowed: false, warning: null, reason: null };
+  let hostVersionSwitchRequest = 0;
+
   // Debug terminal toggle setting
   let showDebugTerminal = false;
   
@@ -77,10 +88,18 @@
   }
 
   $: canLaunchMinecraft =
-    clientSyncStatus === 'ready' &&
-    downloadStatus === 'ready' &&
+    (legacyContentAllowed ? clientSyncStatus === 'ready' && downloadStatus === 'ready' : managedReady) &&
     !stagedVersionHydrationPending &&
     $clientState.appVersionCompatible;
+
+  // Play still needs exactly equal versions; the relation only decides what the
+  // friend is told and offered while they differ.
+  $: appVersionRelation = relateAppVersions($clientState.clientAppVersion, $clientState.serverAppVersion);
+  $: appVersionBlocked = !$clientState.appVersionCompatible && $clientState.appVersionMismatch;
+  $: hostVersionSwitchTarget = appVersionBlocked && appVersionRelation === 'client-newer'
+    ? $clientState.serverAppVersion
+    : null;
+  $: requestHostVersionSwitch(hostVersionSwitchTarget);
 
   $: isCheckingMods =
     downloadStatus === 'checking' || downloadStatus === 'checking-updates';
@@ -120,6 +139,42 @@
   // Modified launch function that passes debug terminal setting and memory allocation
   function launchMinecraftWithDebug() {
     launchMinecraft(showDebugTerminal, maxMemory);
+  }
+
+  // Asks the main process, without a GitHub lookup, whether this PC may switch
+  // to the host's older version. Only its answer can offer the switch.
+  async function requestHostVersionSwitch(hostVersion) {
+    const request = ++hostVersionSwitchRequest;
+    hostVersionSwitch = { allowed: false, warning: null, reason: null };
+    if (!hostVersion || typeof window === 'undefined' || !window.electron?.invoke) {
+      return;
+    }
+
+    try {
+      const result = await window.electron.invoke('check-for-specific-version', hostVersion, { lookupRelease: false });
+      if (request !== hostVersionSwitchRequest) {
+        return;
+      }
+      if (result?.success && result.needsUpdate && result.isDowngrade) {
+        hostVersionSwitch = { allowed: true, warning: result.warning || null, reason: null };
+      } else if (result?.code === 'DOWNGRADE_REFUSED') {
+        hostVersionSwitch = { allowed: false, warning: null, reason: result.error || null };
+      }
+    } catch {
+      // Without an answer the switch is not offered; Refresh still works.
+    }
+  }
+
+  // Re-reads the host's version. A changed host version is asked about by the
+  // reactive request above; an unchanged one is asked again, since this PC's
+  // modpack data may have changed.
+  async function refreshHostVersion() {
+    const previousTarget = hostVersionSwitchTarget;
+    await handleRefreshFromDashboard?.();
+    await tick();
+    if (hostVersionSwitchTarget === previousTarget) {
+      requestHostVersionSwitch(hostVersionSwitchTarget);
+    }
   }
 
   // Download specific server version
@@ -449,8 +504,8 @@
             </div>
           {:else if authStatus === 'needs-auth'}
             <div class="auth-section">
-              <h2>Microsoft Authentication Required</h2>
-              <p>You need to authenticate with your Microsoft account to play Minecraft.</p>
+              <h2>Choose a Player Profile</h2>
+              <p>Sign in with Microsoft or choose an offline profile.</p>
               <div class="auth-actions">
                 <button class="auth-button" on:click={authenticateWithMicrosoft}>
                   🔑 Login with Microsoft
@@ -459,6 +514,7 @@
                   ♻️ Use Existing Login
                 </button>
               </div>
+              <OfflineProfile {selectOfflineProfile} disabled={isLaunching || launchStatus === 'running' || launchStatus === 'launching'} />
             </div>
           {:else if authStatus === 'authenticating'}
             <div class="auth-section">
@@ -481,22 +537,31 @@
               <h2>Checking Saved Login...</h2>
               <p>Looking for your saved Microsoft session before we start syncing mods and client files.</p>
             </div>
-          {:else if authStatus === 'authenticated' || (username && authData) || (username && username.length > 0)}
+          {:else if authStatus === 'authenticated' || authStatus === 'offline' || (username && authData) || (username && username.length > 0)}
             <!-- Compact Game Information and Controls -->
             <div class="game-info-compact">
               <!-- Dynamic Status Header with User Info -->
               <div class="ready-header">
                 <h2 class="status-header {
-                  !$clientState.appVersionCompatible && $clientState.appVersionMismatch ? 'needs-update' :
+                  appVersionBlocked ? 'needs-update' :
                   stagedVersionHydrationPending ? 'waiting' :
+                  !legacyContentAllowed ? (managedReady ? 'ready' : 'waiting') :
                   clientSyncStatus !== 'ready' ? 'needs-client' :
                   isCheckingMods || isDownloadingMods ? 'waiting' :
                   downloadStatus !== 'ready' ? 'needs-mods' : 'ready'
                 }">
-                  {#if !$clientState.appVersionCompatible && $clientState.appVersionMismatch}
-                    🔄 App Update Required
+                  {#if appVersionBlocked}
+                    {#if appVersionRelation === 'client-newer'}
+                      🔄 Host Update Required
+                    {:else if appVersionRelation === 'client-older'}
+                      🔄 App Update Required
+                    {:else}
+                      ⚠️ App Version Mismatch
+                    {/if}
                   {:else if stagedVersionHydrationPending}
                     ⏳ Checking App Update...
+                  {:else if !legacyContentAllowed}
+                    {managedReady ? 'Ready to Play' : 'Matching Pack Review Required'}
                   {:else if clientSyncStatus !== 'ready'}
                     📥 Client Download Required
                   {:else if isCheckingMods}
@@ -510,7 +575,7 @@
                   {/if}
                 </h2>
                 <div class="player-info-inline">
-                  <span class="player-label">Logged in as:</span>
+                  <span class="player-label">{authStatus === 'offline' ? 'Offline (unauthenticated):' : 'Logged in as:'}</span>
                   <span class="player-name">{username}</span>
                 </div>
               </div>
@@ -544,6 +609,7 @@
                 </div>
               {/if}
               
+              {#if legacyContentAllowed}
               <!-- Compact Status Indicators -->
               <div class="status-row">
                 <!-- Client Status -->
@@ -557,7 +623,7 @@
                   </div>
                 {:else if clientSyncStatus === 'downloading'}
                   <div class="status-indicator downloading">
-                    📥 <span>Downloading Client ({Math.round((clientDownloadProgress.current / clientDownloadProgress.total) * 100) || 0}%)</span>
+                    📥 <span>Downloading Client…</span>
                   </div>
                 {:else if clientSyncStatus === 'ready'}
                   <div class="status-indicator ready">
@@ -576,7 +642,7 @@
                   </div>
                 {:else if downloadStatus === 'downloading'}
                   <div class="status-indicator downloading">
-                    📥 <span>Downloading Mods ({downloadProgress}%)</span>
+                    📥 <span>Downloading Mods…</span>
                   </div>
                 {:else if downloadStatus === 'ready'}
                   <div class="status-indicator ready">
@@ -620,6 +686,7 @@
                 <div class="detail-section">
                   <h3>Downloading Minecraft Client</h3>
                   <div class="progress-container">
+                    <progress aria-label="Client download in progress; total unknown"></progress>
                     <p>{clientDownloadProgress.type}: {clientDownloadProgress.task}</p>
                     {#if clientDownloadProgress.total > 0}
                       <div class="progress-bar">
@@ -819,10 +886,8 @@
                 <div class="detail-section">
                   <h3>Downloading Mods</h3>
                   <div class="progress-container">
-                    <div class="progress-bar">
-                      <div class="progress-fill" style="width: {downloadProgress}%"></div>
-                    </div>
-                    <p class="progress-text">Overall Progress: {downloadProgress}%</p>
+                    <progress aria-label="Mod download in progress; total unknown"></progress>
+                    <p class="progress-text">Downloading required mods; waiting for the result.</p>
                     {#if currentDownloadFile}
                       <div class="current-file-section">
                         <p class="current-file">Downloading: {currentDownloadFile}</p>
@@ -1012,6 +1077,7 @@
                 {/if}
               {/if}
               
+              {/if}
               <!-- Compact Memory Settings -->
               <div class="memory-settings-compact">
                 <span class="memory-label">🧠 Max RAM (GB):</span>
@@ -1026,7 +1092,9 @@
                   title="Amount of RAM to allocate to Minecraft"
                 />
                 <span class="memory-info">
-                  {#if requiredMods && requiredMods.length > 50}
+                  {#if !legacyContentAllowed}
+                    {maxMemory}GB allocated to the matching client pack
+                  {:else if requiredMods && requiredMods.length > 50}
                     {maxMemory}GB (Heavy modpack - 6-8GB recommended)
                   {:else if requiredMods && requiredMods.length > 20}
                     {maxMemory}GB (Medium modpack - 4-6GB recommended)
@@ -1061,10 +1129,18 @@
                     {/if}
                   {:else}
                     <button class="play-button-main disabled" disabled>
-                      {#if !$clientState.appVersionCompatible && $clientState.appVersionMismatch}
-                        🔄 UPDATE REQUIRED
+                      {#if appVersionBlocked}
+                        {#if appVersionRelation === 'client-newer'}
+                          🔄 HOST UPDATE REQUIRED
+                        {:else if appVersionRelation === 'client-older'}
+                          🔄 UPDATE REQUIRED
+                        {:else}
+                          ⚠️ VERSION MISMATCH
+                        {/if}
                       {:else if stagedVersionHydrationPending}
                         ⏳ CHECKING APP UPDATE...
+                      {:else if !legacyContentAllowed}
+                        MATCHING PACK REVIEW REQUIRED
                       {:else if clientSyncStatus !== 'ready'}
                         📥 DOWNLOAD CLIENT FIRST
                       {:else if isCheckingMods}
@@ -1081,17 +1157,39 @@
                       <div class="status-message">
                         Checking app update state before launch.
                       </div>
-                    {:else if !$clientState.appVersionCompatible && $clientState.appVersionMismatch}
+                    {:else if appVersionBlocked}
                       <div class="status-message version-mismatch">
-                        <div class="version-warning">
-                          ⚠️ <strong>App Version Mismatch</strong>
-                        </div>
-                        <div class="version-details">
-                          Your app version ({$clientState.clientAppVersion}) doesn't match the server version ({$clientState.serverAppVersion}).
-                        </div>
-                        <div class="version-action">
-                          Please update your app to continue playing.
-                        </div>
+                        {#if appVersionRelation === 'client-newer'}
+                          <div class="version-warning">
+                            ⚠️ <strong>Host Update Required</strong>
+                          </div>
+                          <div class="version-details">
+                            The host is running Minecraft Core {$clientState.serverAppVersion}; you have {$clientState.clientAppVersion}. You both need the same version to play.
+                          </div>
+                          <div class="version-action">
+                            Ask the host to update Minecraft Core, then press Refresh.
+                          </div>
+                        {:else if appVersionRelation === 'client-older'}
+                          <div class="version-warning">
+                            ⚠️ <strong>App Version Mismatch</strong>
+                          </div>
+                          <div class="version-details">
+                            Your app version ({$clientState.clientAppVersion}) doesn't match the server version ({$clientState.serverAppVersion}).
+                          </div>
+                          <div class="version-action">
+                            Please update your app to continue playing.
+                          </div>
+                        {:else}
+                          <div class="version-warning">
+                            ⚠️ <strong>App Version Mismatch</strong>
+                          </div>
+                          <div class="version-details">
+                            Your app version ({$clientState.clientAppVersion}) doesn't match the host's version ({$clientState.serverAppVersion}).
+                          </div>
+                          <div class="version-action">
+                            You both need the same version of Minecraft Core to play.
+                          </div>
+                        {/if}
                         
                         <!-- Show download progress if downloading -->
                         {#if specificVersionDownload.isDownloading}
@@ -1137,38 +1235,73 @@
                               </button>
                             </div>
                           </div>
-                        {:else if specificVersionDownload.error}
-                          <!-- Show error message -->
-                          <div class="version-download-error">
-                            <div class="error-message">
-                              ❌ <strong>Download Failed</strong>
+                        {:else if appVersionRelation === 'client-older'}
+                          {#if specificVersionDownload.error}
+                            <!-- Show error message -->
+                            <div class="version-download-error">
+                              <div class="error-message">
+                                ❌ <strong>Download Failed</strong>
+                              </div>
+                              <div class="error-details">
+                                {specificVersionDownload.error}
+                              </div>
+                              <div class="version-update-actions">
+                                {#if $clientState.serverAppVersion && $clientState.serverAppVersion !== $clientState.clientAppVersion}
+                                  <button class="update-action-btn server-version" on:click={() => downloadServerVersion($clientState.serverAppVersion)}>
+                                    🔄 Retry Download
+                                  </button>
+                                {/if}
+                              </div>
                             </div>
-                            <div class="error-details">
-                              {specificVersionDownload.error}
-                            </div>
+                          {:else}
+                            <!-- Show initial download button -->
                             <div class="version-update-actions">
                               {#if $clientState.serverAppVersion && $clientState.serverAppVersion !== $clientState.clientAppVersion}
                                 <button class="update-action-btn server-version" on:click={() => downloadServerVersion($clientState.serverAppVersion)}>
-                                  🔄 Retry Download
+                                  📥 Download Server Version ({$clientState.serverAppVersion})
                                 </button>
                               {/if}
                             </div>
-                          </div>
-                        {:else}
-                          <!-- Show initial download button -->
+                          {/if}
+                        {:else if appVersionRelation === 'client-newer'}
+                          {#if specificVersionDownload.error}
+                            <div class="version-download-error">
+                              <div class="error-message">
+                                ❌ <strong>Download Failed</strong>
+                              </div>
+                              <div class="error-details">
+                                {specificVersionDownload.error}
+                              </div>
+                            </div>
+                          {/if}
                           <div class="version-update-actions">
-                            {#if $clientState.serverAppVersion && $clientState.serverAppVersion !== $clientState.clientAppVersion}
-                              <button class="update-action-btn server-version" on:click={() => downloadServerVersion($clientState.serverAppVersion)}>
-                                📥 Download Server Version ({$clientState.serverAppVersion})
-                              </button>
-                            {/if}
+                            <button class="update-action-btn" on:click={refreshHostVersion} disabled={isChecking}>
+                              🔄 Refresh
+                            </button>
                           </div>
+                          {#if hostVersionSwitch.allowed}
+                            <!-- Offered only when the main process found no modpack data on this PC -->
+                            <div class="version-switch">
+                              {#if hostVersionSwitch.warning}
+                                <div class="version-switch-warning">{hostVersionSwitch.warning}</div>
+                              {/if}
+                              <div class="version-update-actions">
+                                <button class="update-action-btn server-version secondary" on:click={() => downloadServerVersion($clientState.serverAppVersion)}>
+                                  Use version {$clientState.serverAppVersion} on this PC
+                                </button>
+                              </div>
+                            </div>
+                          {:else if hostVersionSwitch.reason}
+                            <div class="version-switch version-switch-refused">{hostVersionSwitch.reason}</div>
+                          {/if}
                         {/if}
                       </div>
                     {:else if clientSyncStatus !== 'ready'}
                       <div class="status-message">
                         Download the Minecraft client files before playing.
                       </div>
+                    {:else if !legacyContentAllowed}
+                      <div class="status-message">Refresh and review the matching client pack before launching.</div>
                     {:else if isCheckingMods}
                       <div class="status-message">
                         Checking mods and updates before launch.
@@ -2014,6 +2147,29 @@
     background: rgba(16, 185, 129, 0.25);
     border-color: rgba(16, 185, 129, 0.5);
     color: #059669;
+  }
+
+  .update-action-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
+    transform: none;
+  }
+
+  .update-action-btn.server-version.secondary {
+    background: transparent;
+  }
+
+  .version-switch {
+    margin-top: 0.75rem;
+    padding-top: 0.75rem;
+    border-top: 1px solid rgba(245, 158, 11, 0.2);
+  }
+
+  .version-switch-warning,
+  .version-switch-refused {
+    color: #d1d5db;
+    font-size: 0.8rem;
+    line-height: 1.4;
   }
 
   /* Version Download Progress Styles */

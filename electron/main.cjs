@@ -1,18 +1,76 @@
 // Main electron entry point
+const { markStartupTrace } = require('./utils/startup-trace.cjs');
+markStartupTrace('main:entry');
 const path = require('path');
-const { app, BrowserWindow, Menu, Tray, ipcMain, shell, session } = require('electron');
-const { setupIpcHandlers } = require('./ipc-handlers.cjs');
-const { setupAppCleanup } = require('./utils/app-cleanup.cjs');
-const { setMainWindow } = require('./utils/safe-send.cjs');
-const appStore = require('./utils/app-store.cjs');
-const { ensureConfigFile } = require('./utils/config-manager.cjs');
-const { shouldAllowNavigation } = require('./utils/navigation-policy.cjs');
-const { cleanupRuntimeFiles } = require('./utils/runtime-paths.cjs');
-const { getTlsFingerprint, normalizeFingerprint } = require('./utils/tls-utils.cjs');
-const { shouldUseDevServer } = require('./utils/runtime-mode.cjs');
+markStartupTrace('main:import:path:complete');
+const { app, BrowserWindow, Menu, Tray, Notification, dialog, ipcMain, shell, session } = require('electron');
+markStartupTrace('main:import:electron:complete');
 const fs = require('fs');
-const { getUpdateService } = require('./services/update-service.cjs');
+markStartupTrace('main:import:fs:complete');
+const { createRuntimeFlags } = require('./bootstrap/runtime-flags.cjs');
+markStartupTrace('main:import:runtime-flags:complete');
+const { createPackagedSmokeGuard } = require('./bootstrap/packaged-smoke-guard.cjs');
+markStartupTrace('main:import:packaged-smoke-guard:complete');
+const runtimeFlags = createRuntimeFlags({ isPackaged: Boolean(app.isPackaged) });
+const packagedSmokeGuard = runtimeFlags.packagedSmokeMode ? createPackagedSmokeGuard({ app }) : null;
+if (runtimeFlags.packagedSmokeMode) {
+  globalThis.__MINECRAFT_CORE_PACKAGED_SMOKE_EVIDENCE__ = () => Object.freeze({
+    updaterEnabled: runtimeFlags.updaterEnabled,
+    automaticReleaseChecksEnabled: runtimeFlags.automaticReleaseChecksEnabled,
+    publicManagementListenersEnabled: runtimeFlags.publicManagementListenersEnabled,
+    ...packagedSmokeGuard.evidence()
+  });
+}
+if (runtimeFlags.testMode) {
+  process.env.MINECRAFT_CORE_USER_DATA_DIR = runtimeFlags.isolatedUserDataPath;
+}
+const { createMainBootstrap } = require('./bootstrap/create-main-bootstrap.cjs');
+markStartupTrace('main:import:main-bootstrap:complete');
+const { createModpackServiceGraph } = require('./bootstrap/create-modpack-service-graph.cjs');
+markStartupTrace('main:import:modpack-service-graph:complete');
+const { loadTestIpcOverrides, loadTestModpackFactory, loadTestRecoveryFactory, resolveServiceGraphUserData } = require('./bootstrap/load-test-modpack-factory.cjs');
+markStartupTrace('main:import:test-modpack-factory:complete');
+const { setupAppCleanup } = require('./utils/app-cleanup.cjs');
+markStartupTrace('main:import:app-cleanup:complete');
+const { setMainWindow } = require('./utils/safe-send.cjs');
+markStartupTrace('main:import:safe-send:complete');
+const appStore = require('./utils/app-store.cjs');
+markStartupTrace('main:import:app-store:complete');
+const { shouldAllowNavigation } = require('./utils/navigation-policy.cjs');
+markStartupTrace('main:import:navigation-policy:complete');
+const { cleanupRuntimeFiles } = require('./utils/runtime-paths.cjs');
+markStartupTrace('main:import:runtime-paths:complete');
+const { getTlsFingerprint, normalizeFingerprint } = require('./utils/tls-utils.cjs');
+markStartupTrace('main:import:tls-utils:complete');
+const { shouldUseDevServer } = require('./utils/runtime-mode.cjs');
+markStartupTrace('main:import:runtime-mode:complete');
+const { loadRendererContent } = require('./utils/renderer-loader.cjs');
+markStartupTrace('main:import:renderer-loader:complete');
+const { resolveWindowIconPath } = require('./utils/asset-resolver.cjs');
+markStartupTrace('main:import:asset-resolver:complete');
+const { createOrderlyQuitBarrier } = require('./utils/orderly-quit-barrier.cjs');
+markStartupTrace('main:import:orderly-quit-barrier:complete');
+const {
+  applyWindowsTaskbarDetails,
+  createStartupWindow,
+  createWindowReadyTracker,
+  resolveInitialWindowVisibility,
+  startApplicationAfterReady,
+  waitForStartupWindowDocument
+} = require('./utils/startup-window.cjs');
+markStartupTrace('main:import:startup-window:complete');
+const { claimEarlyStartupWindow, isNonInteractiveStartup } = require('./startup-entry.cjs');
+markStartupTrace('main:import:startup-entry:complete');
+const { getUpdateService, setInstallActivityProbe } = require('./services/update-service.cjs');
+markStartupTrace('main:import:update-service:complete');
+const { installServerMutationCoordinator } = require('./services/server-mutation-context.cjs');
+markStartupTrace('main:import:server-mutation-context:complete');
 const devConfig = require('../config/dev-config.cjs');
+markStartupTrace('main:import:dev-config:complete');
+markStartupTrace('main:imports:complete');
+const startupStartedAt = Date.now();
+const mainWindowReadyTrackers = new WeakMap();
+const mainWindowNavigationPromises = new WeakMap();
 
 // Initialize logger service early
 let logger = null;
@@ -86,6 +144,69 @@ function logStartupError(message, error) {
   } catch {
     // ignore logger failures while reporting startup failures
   }
+}
+
+// Logs through the app logger, or the console when the logger could not start,
+// so no startup problem goes unrecorded.
+function logWithFallback(level, message, options = {}) {
+  try {
+    if (logger && typeof logger[level] === 'function') {
+      logger[level](message, options);
+      return;
+    }
+  } catch {
+    // Fall back to the console below.
+  }
+  try {
+    (level === 'error' ? console.error : console.warn)(`[Minecraft Core] ${message}`);
+  } catch {
+    // Nothing else can report it.
+  }
+}
+
+const processLogger = Object.freeze({
+  error: (message, options) => logWithFallback('error', message, options),
+  warn: (message, options) => logWithFallback('warn', message, options)
+});
+
+// Only the installed copy shows Windows toasts: Electron's toast activator
+// re-points the Start Menu shortcut and the toast COM registration at whichever
+// exe shows one first. QA and development copies keep in-app notifications.
+function configureNativeToasts() {
+  try {
+    const { configureNativeToastPolicy } = require('./utils/native-toast-policy.cjs');
+    const { getInstallIdentity } = require('./utils/install-identity.cjs');
+    return configureNativeToastPolicy(getInstallIdentity());
+  } catch (error) {
+    logWithFallback('warn', 'Windows notifications stay off: this copy of Minecraft Core could not be identified', {
+      category: 'core',
+      data: { errorMessage: describeStartupError(error).errorMessage }
+    });
+    return false;
+  }
+}
+
+function describeRendererTarget(targetUrl) {
+  try {
+    const parsed = new URL(targetUrl);
+    if (parsed.protocol === 'data:') return 'data-html';
+    return `${parsed.protocol}//${parsed.hostname}${parsed.port ? `:${parsed.port}` : ''}`;
+  } catch {
+    return 'unparseable';
+  }
+}
+
+function markStartupTiming(marker, details = {}) {
+  markStartupTrace(marker);
+  if (!logger) return;
+  logger.info('Startup timing marker', {
+    category: 'performance',
+    data: {
+      marker,
+      elapsedMs: Date.now() - startupStartedAt,
+      ...details
+    }
+  });
 }
 
 // Utility function to open folders directly using child_process
@@ -486,7 +607,7 @@ function isAllowedWindowNavigation(contents, targetUrl) {
   return shouldAllowNavigation(targetUrl, { isMainWindow, allowedFilePaths });
 }
 
-app.on('web-contents-created', (_event, contents) => {
+function handleWebContentsCreated(_event, contents) {
   contents.setWindowOpenHandler(({ url }) => {
     if (isAllowedWindowNavigation(contents, url)) return { action: 'allow' };
     openExternalSafely(url);
@@ -498,18 +619,60 @@ app.on('web-contents-created', (_event, contents) => {
     event.preventDefault();
     openExternalSafely(url);
   });
-});
+}
 
-app.on('certificate-error', (event, _webContents, url, _error, certificate, callback) => {
+function handleCertificateError(event, _webContents, url, _error, certificate, callback) {
   if (shouldTrustAppCertificate(url, certificate)) {
     event.preventDefault();
     callback(true);
     return;
   }
   callback(false);
-});
+}
+
+let applicationHandlersInstalled = false;
+
+function installApplicationHandlers() {
+  if (applicationHandlersInstalled) return false;
+  app.on('web-contents-created', handleWebContentsCreated);
+  app.on('certificate-error', handleCertificateError);
+  app.on('window-all-closed', handleWindowAllClosed);
+  app.on('before-quit', handleBeforeQuit);
+  app.on('activate', handleActivate);
+  applicationHandlersInstalled = true;
+  return true;
+}
+
+function removeApplicationHandlers() {
+  if (!applicationHandlersInstalled || typeof app.removeListener !== 'function') return false;
+  app.removeListener('web-contents-created', handleWebContentsCreated);
+  app.removeListener('certificate-error', handleCertificateError);
+  app.removeListener('window-all-closed', handleWindowAllClosed);
+  app.removeListener('before-quit', handleBeforeQuit);
+  app.removeListener('activate', handleActivate);
+  applicationHandlersInstalled = false;
+  return true;
+}
 
 let handlersInitialized = false;
+let autoRestartListenersInitialized = false;
+
+function initializePostRecoveryListeners() {
+  if (autoRestartListenersInitialized) return false;
+  const { initializeAutoRestartListeners } = require('./services/auto-restart.cjs');
+  initializeAutoRestartListeners();
+  autoRestartListenersInitialized = true;
+  return true;
+}
+
+function disposeApplicationStartup() {
+  if (autoRestartListenersInitialized) {
+    const { disposeAutoRestartListeners } = require('./services/auto-restart.cjs');
+    disposeAutoRestartListeners();
+    autoRestartListenersInitialized = false;
+  }
+  return removeApplicationHandlers();
+}
 
 // Global reference to the main window
 let win;
@@ -520,113 +683,37 @@ let tray = null;
 // Check if app should start minimized
 const shouldStartMinimized = process.argv.includes('--start-minimized');
 
-/**
- * Normalize filenames array.
- * @param {string[]} filenames
- * @returns {string[]}
- */
-function normalizeFilenames(filenames) {
-  const normalizedNames = [];
-  const seenNames = new Set();
-  for (const name of filenames) {
-    if (!name) continue;
-    const normalized = path.normalize(name);
-    if (seenNames.has(normalized)) continue;
-    seenNames.add(normalized);
-    normalizedNames.push(normalized);
+function resolveApplicationIconPath() {
+  let appPath = path.join(__dirname, '..');
+  try {
+    appPath = app.getAppPath?.() || appPath;
+  } catch {
+    // Keep the entry-point-relative path when Electron cannot report its app path.
   }
-  return normalizedNames;
+  let userDataPath = null;
+  try {
+    userDataPath = app.getPath?.('userData') || null;
+  } catch {
+    // Keep the repository/resource icon when the optional development cache is unavailable.
+  }
+  return resolveWindowIconPath({
+    platform: process.platform,
+    isPackaged: Boolean(app.isPackaged),
+    projectRoot: path.join(__dirname, '..'),
+    appPath,
+    resourcesPath: process.resourcesPath,
+    userDataPath
+  });
 }
 
-/**
- * Collect candidate directories for asset resolution.
- * @returns {Set<string>}
- */
-function collectCandidateDirs() {
-  const candidateDirs = new Set();
-
-  const addCandidateDir = (value) => {
-    if (!value) return;
-    try {
-      candidateDirs.add(path.resolve(value));
-    } catch {
-      // ignore invalid paths
-    }
-  };
-
-  // Core search locations (dev + packaged)
-  addCandidateDir(path.join(__dirname, '..'));
-  addCandidateDir(process.cwd());
-
-  if (typeof app?.getAppPath === 'function') {
-    try {
-      addCandidateDir(app.getAppPath());
-    } catch {
-      // ignore app path resolution errors
-    }
+function resolveApplicationPath() {
+  try {
+    const appPath = app.getAppPath?.();
+    if (typeof appPath === 'string' && appPath.trim()) return appPath;
+  } catch {
+    // Keep the entry-point-relative path as a development relaunch fallback.
   }
-
-  if (app.isPackaged) {
-    const resourcesRoot = process.resourcesPath || path.join(process.cwd(), 'resources');
-    addCandidateDir(resourcesRoot);
-    addCandidateDir(path.join(resourcesRoot, 'build'));
-    addCandidateDir(path.join(resourcesRoot, 'build-resources'));
-    addCandidateDir(path.join(resourcesRoot, 'app.asar.unpacked'));
-    addCandidateDir(path.join(resourcesRoot, 'app.asar.unpacked', 'build'));
-    addCandidateDir(path.join(resourcesRoot, 'app.asar.unpacked', 'build-resources'));
-  } else {
-    // Dev: include project root and build-resources explicitly
-    addCandidateDir(path.resolve('.'));
-    addCandidateDir(path.resolve('build'));
-    addCandidateDir(path.resolve('build-resources'));
-    addCandidateDir(path.join(__dirname));
-  }
-
-  return candidateDirs;
-}
-
-function findExistingFile(candidateDirs, normalizedNames) {
-  for (const baseDir of candidateDirs) {
-    for (const name of normalizedNames) {
-      const candidate = path.join(baseDir, name);
-      try {
-        if (fs.existsSync(candidate)) {
-          return candidate;
-        }
-      } catch {
-        // ignore fs probe errors
-      }
-    }
-  }
-  return null;
-}
-
-function findAbsoluteFallback(normalizedNames) {
-  for (const name of normalizedNames) {
-    const absolutePath = path.resolve(name);
-    try {
-      if (fs.existsSync(absolutePath)) {
-        return absolutePath;
-      }
-    } catch {
-      // ignore fs probe errors
-    }
-  }
-  return null;
-}
-
-/**
- * Resolve an asset path regardless of dev or packaged runtime.
- * Prefers build resources when packaged while allowing root fallbacks in dev.
- * @param {...string} filenames
- * @returns {string|null}
- */
-function resolveAssetPath(...filenames) {
-  const normalizedNames = normalizeFilenames(filenames);
-  const candidateDirs = collectCandidateDirs();
-  const found = findExistingFile(candidateDirs, normalizedNames);
-  if (found) return found;
-  return findAbsoluteFallback(normalizedNames);
+  return path.join(__dirname, '..');
 }
 
 
@@ -646,8 +733,7 @@ function createTray() {
   
   try {
     let trayIcon;
-    const trayAsset = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
-    const iconPath = resolveAssetPath(trayAsset, 'icon.ico', 'icon.png');
+    const iconPath = resolveApplicationIconPath();
 
     if (iconPath) {
       trayIcon = nativeImage.createFromPath(iconPath);
@@ -729,7 +815,7 @@ function createTray() {
             data: { hasWindow: !!win }
           });
         }
-        if (win) {
+        if (win && !fatalStartupFailure) {
           win.show();
           win.focus();
         }
@@ -786,7 +872,7 @@ function createTray() {
         }
       });
     }
-    if (win) {
+    if (win && !fatalStartupFailure) {
       if (win.isVisible()) {
         win.hide();
       } else {
@@ -865,10 +951,7 @@ function createWindow() {
   const preloadPath = path.join(__dirname, 'preload.cjs');
 
   // Set up the window icon
-  const windowIconPath = resolveAssetPath(
-    process.platform === 'win32' ? 'icon.ico' : 'icon.png',
-    'icon.png'
-  );
+  const windowIconPath = resolveApplicationIconPath();
 
   if (!windowIconPath && logger) {
     logger.warn('Window icon not resolved, using default', {
@@ -881,6 +964,7 @@ function createWindow() {
     });
   }
 
+  markStartupTiming('main-window:browser-window:create:start');
   win = new BrowserWindow({
     width: windowWidth,
     height: windowHeight,
@@ -896,27 +980,42 @@ function createWindow() {
       sandbox: true
     },
     // Don't show initially if starting minimized
-    show: false
+    show: false,
+    backgroundColor: '#0f172a'
+  });
+  applyWindowsTaskbarDetails(win, {
+    platform: process.platform,
+    iconPath: windowIconPath,
+    isPackaged: Boolean(app.isPackaged),
+    executablePath: process.execPath,
+    applicationPath: resolveApplicationPath()
+  });
+  mainWindowReadyTrackers.set(win, createWindowReadyTracker(win));
+  markStartupTiming('main-window:browser-window:create:complete', { windowId: win.id });
+
+  win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || !logger) return;
+    logger.warn('Renderer navigation failed', {
+      category: 'core',
+      data: {
+        errorCode,
+        errorDescription: String(errorDescription || '').slice(0, 160),
+        target: describeRendererTarget(validatedURL)
+      }
+    });
   });
 
-  // Explicitly set Windows taskbar overlay icon
-  if (process.platform === 'win32' && windowIconPath) {
-    const { nativeImage } = require('electron');
-    try {
-      const overlayIcon = nativeImage.createFromPath(windowIconPath);
-      if (!overlayIcon.isEmpty()) {
-        win.setOverlayIcon(overlayIcon, 'Minecraft Core');
+  win.webContents.on('render-process-gone', (_event, details) => {
+    if (!logger) return;
+    logger.error('Renderer process exited unexpectedly', {
+      category: 'core',
+      data: {
+        reason: typeof details?.reason === 'string' ? details.reason : 'unknown',
+        exitCode: Number.isInteger(details?.exitCode) ? details.exitCode : null
       }
-    } catch (error) {
-      if (logger) {
-        logger.warn('Failed to set overlay icon', {
-          category: 'core',
-          data: { error: error.message }
-        });
-      }
-    }
-  }
-  
+    });
+  });
+
   const windowCreationTime = Date.now() - startTime;
   if (logger) {
     logger.info('Main window created successfully', {
@@ -959,28 +1058,6 @@ function createWindow() {
     }
   });
 
-  // Auto-start Browser Control Panel if configured
-  try {
-    const settings = appStore.get('appSettings') || {};
-    const bp = settings.browserPanel || {};
-    if (bp.enabled && bp.autoStart) {
-      try {
-        const { getBrowserPanel } = require('./services/browser-panel-server.cjs');
-        const panel = getBrowserPanel();
-        const port = bp.port || 8081;
-        panel.start(port).then((res) => {
-          if (logger) {
-            logger.info('Browser Panel auto-start attempted', { category: 'core', data: { success: !!(res && res.success), port, error: res && !res.success ? res.error : undefined } });
-          }
-        });
-      } catch (e) {
-        if (logger) {
-          logger.error(`Browser Panel auto-start failed: ${e.message}`, { category: 'core', data: { errorType: e.constructor.name } });
-        }
-      }
-    }
-  } catch { /* ignore */ }
-  
   win.on('close', () => {
     if (logger) {
       logger.info('Window close event triggered', {
@@ -1016,32 +1093,49 @@ function createWindow() {
   
   // Show window after load unless starting minimized
   win.once('ready-to-show', () => {
-    const shouldShow = !shouldStartMinimized || !appSettings.startMinimized || !tray;
-    
+    markStartupTiming('main-window:ready-to-show', { windowId: win.id });
+    // A main window whose startup failed for good stays hidden behind the report.
+    if (fatalStartupFailure) {
+      if (logger) {
+        logger.info('Main window kept hidden after a startup failure', { category: 'core' });
+      }
+      return;
+    }
+    // A degraded start shows its warning banner, without stealing focus at login.
+    const visibility = resolveInitialWindowVisibility({
+      startMinimizedArg: shouldStartMinimized,
+      startMinimizedSetting: appSettings.startMinimized,
+      hasTray: Boolean(tray),
+      degraded: readStartupHealth()?.status === 'degraded'
+    });
+
     if (logger) {
       logger.debug('Window ready to show', {
         category: 'core',
         data: {
-          shouldShow,
+          visibility,
           shouldStartMinimized,
           startMinimizedSetting: appSettings.startMinimized,
           hasTray: !!tray
         }
       });
     }
-    
-    if (shouldShow) {
-      win.show();
+
+    if (visibility === 'hidden') {
       if (logger) {
-        logger.info('Main window shown to user', {
+        logger.info('Main window kept hidden (start minimized)', {
           category: 'core',
-          data: { trigger: 'ready-to-show' }
+          data: { startMinimized: true }
         });
       }
-    } else if (logger) {
-      logger.info('Main window kept hidden (start minimized)', {
+      return;
+    }
+    if (visibility === 'show-inactive') win.showInactive();
+    else win.show();
+    if (logger) {
+      logger.info('Main window shown to user', {
         category: 'core',
-        data: { startMinimized: true }
+        data: { trigger: 'ready-to-show', visibility }
       });
     }
   });
@@ -1064,7 +1158,14 @@ function createWindow() {
       });
     }
     
-    setupIpcHandlers(win);
+    markStartupTrace('main:ipc:start');
+    initializePostRecoveryListeners();
+    markStartupTrace('main:ipc:listeners:complete');
+    const { setupIpcHandlers } = require('./ipc-handlers.cjs');
+    markStartupTrace('main:ipc:handler-module:complete');
+    configureBrowserPanelPolicy();
+    setupIpcHandlers(win, serviceGraph);
+    markStartupTrace('main:ipc:complete');
     handlersInitialized = true;
     
     if (logger) {
@@ -1184,140 +1285,39 @@ function createWindow() {
     });
   }
   
-  if (isDev) {
-    // Development mode: try dev servers
-    const tryLoadURL = (url) => {
-      if (logger) {
-        logger.debug(`Attempting to load dev server: ${url}`, {
-          category: 'core',
-          data: { url, mode: 'development' }
-        });
-      }
-      
-      win.loadURL(url).then(() => {
-        if (logger) {
-          logger.info(`Successfully loaded dev server: ${url}`, {
-            category: 'core',
-            data: { url, success: true }
-          });
-        }
-      }).catch((error) => {
-        if (logger) {
-          logger.warn(`Failed to load dev server ${url}: ${error.message}`, {
-            category: 'core',
-            data: {
-              url,
-              errorType: error.constructor.name,
-              fallbackAttempt: url.includes('5173')
-            }
-          });
-        }
-        
-        if (url.includes('5173')) {
-          // Try port 5174
-          const fallbackUrl = 'http://localhost:5174';
-          if (logger) {
-            logger.debug(`Trying fallback dev server: ${fallbackUrl}`, {
-              category: 'core',
-              data: { fallbackUrl }
-            });
-          }
-          
-          win.loadURL(fallbackUrl).then(() => {
-            if (logger) {
-              logger.info(`Successfully loaded fallback dev server: ${fallbackUrl}`, {
-                category: 'core',
-                data: { fallbackUrl, success: true }
-              });
-            }
-          }).catch((fallbackError) => {
-            if (logger) {
-              logger.error(`Both dev servers failed: ${fallbackError.message}`, {
-                category: 'core',
-                data: {
-                  primaryUrl: url,
-                  fallbackUrl,
-                  errorType: fallbackError.constructor.name
-                }
-              });
-            }
-            
-            // Both dev servers failed, fallback to production build
-            const distPath = path.join(__dirname, '..', 'dist', 'index.html');
-            if (fs.existsSync(distPath)) {
-              win.loadFile(distPath).then(() => {
-                if (logger) {
-                  logger.info('Loaded production build as fallback', {
-                    category: 'core',
-                    data: { distPath, fallbackFromDev: true }
-                  });
-                }
-              }).catch((distError) => {
-                if (logger) {
-                  logger.fatal(`Failed to load production build: ${distError.message}`, {
-                    category: 'core',
-                    data: {
-                      distPath,
-                      errorType: distError.constructor.name,
-                      allLoadMethodsFailed: true
-                    }
-                  });
-                }
-              });
-            } else {
-              if (logger) {
-                logger.fatal('No dev server and no production build found', {
-                  category: 'core',
-                  data: {
-                    distPath,
-                    distExists: false,
-                    devServersFailed: true
-                  }
-                });
-              }
-            }
-          });
+  const distPath = path.join(__dirname, '..', 'dist', 'index.html');
+  markStartupTiming('main-window:navigation:start', { isDevelopment: isDev });
+  const rendererWindow = win;
+  const navigation = loadRendererContent({
+    isDevelopment: isDev,
+    window: rendererWindow,
+    distPath,
+    ...(!app.isPackaged && process.env.MINECRAFT_CORE_DEV_SERVER_URL
+      ? { devServerUrl: process.env.MINECRAFT_CORE_DEV_SERVER_URL }
+      : {}),
+    onRendererReady: () => initializeLastServer(rendererWindow)
+  }).then(outcome => {
+    markStartupTiming('main-window:navigation:complete', { status: outcome.status, mode: outcome.mode });
+    if (logger) logger.info('Renderer load completed', {
+      category: 'core',
+      data: outcome
+    });
+    return outcome;
+  }).catch(error => {
+    markStartupTiming('main-window:navigation:failed', { errorType: describeStartupError(error).errorType });
+    const details = describeStartupError(error);
+    if (logger) {
+      logger.error('Renderer load failed', {
+        category: 'core',
+        data: {
+          mode: isDev ? 'development' : 'production',
+          errorType: details.errorType
         }
       });
-    };
-    
-    tryLoadURL('http://localhost:5173');
-  } else {
-    // Production mode: load the built app directly
-    const distPath = path.join(__dirname, '..', 'dist', 'index.html');
-    if (fs.existsSync(distPath)) {
-      win.loadFile(distPath).then(() => {
-        if (logger) {
-          logger.info('Production build loaded successfully', {
-            category: 'core',
-            data: { distPath, mode: 'production' }
-          });
-        }
-      }).catch((error) => {
-        if (logger) {
-          logger.fatal(`Failed to load production build: ${error.message}`, {
-            category: 'core',
-            data: {
-              distPath,
-              errorType: error.constructor.name,
-              mode: 'production'
-            }
-          });
-        }
-      });
-    } else {
-      if (logger) {
-        logger.fatal('Production build not found', {
-          category: 'core',
-          data: {
-            distPath,
-            distExists: false,
-            mode: 'production'
-          }
-        });
-      }
     }
-  }
+    return { status: 'failed' };
+  });
+  mainWindowNavigationPromises.set(rendererWindow, navigation);
   
   // Save window size when resized (only if window is resizable)
   win.on('resize', () => {
@@ -1348,194 +1348,413 @@ function createWindow() {
   });
 }
 
-// Set app name explicitly to avoid version display
-app.setName('Minecraft Core');
+let serviceGraph = null;
+let mainBootstrap = null;
+let orderlyQuitBarrier = null;
+let appWatchdogSupervisor = null;
+let browserPanelInstance = null;
+let updateServiceInstance = null;
+let browserPanelPolicyConfigured = false;
+// Set once startup has failed for good: the half-started main window is never
+// shown again behind the fatal report.
+let fatalStartupFailure = false;
 
-// Set Windows App User Model ID for proper taskbar icon grouping
-// This must match the appId in package.json build configuration
-if (process.platform === 'win32') {
-  app.setAppUserModelId('com.minecraft-core.app');
+function readStartupHealth() {
+  try {
+    return serviceGraph?.startup?.getHealth?.() || null;
+  } catch {
+    return null;
+  }
 }
 
-// Initialize app when ready
-app.whenReady().then(() => {
-  // Clean up any old runtime files from previous sessions
-  cleanupRuntimeFiles();
+// Browser panel writers use the app's shared server mutation policy (with its
+// modpack-state and matching-client checks), exactly like desktop IPC. It is
+// configured before anything creates the panel.
+function configureBrowserPanelPolicy() {
+  if (browserPanelPolicyConfigured) return;
+  const { configureBrowserPanelMutationPolicy } = require('./services/browser-panel-server.cjs');
+  configureBrowserPanelMutationPolicy(serviceGraph.serverMutationPolicy);
+  browserPanelPolicyConfigured = true;
+}
 
-  setupCertificateVerification();
-  
-  Menu.setApplicationMenu(null);
-  
-  // Create system tray
-  createTray();
-  
-  createWindow();
-  
-  // Initialize update service and start periodic checks
-  const updateService = getUpdateService();
-  updateService.startPeriodicChecks();
-  
-  // Start app watchdog only when a Minecraft server starts
-  const eventBus = require('./utils/event-bus.cjs');
-  const { spawn } = require('child_process');
-  let appWatchdogProcess = null;
-  const appWatchdogPath = path.join(__dirname, 'watchdog', 'app-watchdog.cjs');
-
-  eventBus.on('server-started', () => {
-    if (!fs.existsSync(appWatchdogPath)) {
-      return;
-    }
-    if (appWatchdogProcess) {
-      return;
-    }
-    try {
-      appWatchdogProcess = spawn(process.execPath, [
-        appWatchdogPath,
-        process.pid.toString(),
-        'minecraft-core-app'
-      ], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-        shell: false,
-        env: {
-          ...process.env,
-          ELECTRON_RUN_AS_NODE: '1'
-        }
-      });
-      appWatchdogProcess.on('error', (error) => {
-        console.warn(`Failed to start app watchdog: ${error.message}`);
-        appWatchdogProcess = null;
-      });
-      appWatchdogProcess.unref();
-    } catch (error) {
-      console.warn(`Failed to spawn app watchdog: ${error.message}`);
-      appWatchdogProcess = null;
-    }
+function createSplashWindow() {
+  return createStartupWindow({
+    BrowserWindow,
+    iconPath: resolveApplicationIconPath() || undefined,
+    isPackaged: Boolean(app.isPackaged),
+    executablePath: process.execPath,
+    applicationPath: resolveApplicationPath()
   });
-  
-  // Stop the app watchdog when the server stops or crashes
-  function stopAppWatchdog() {
-    const { getRuntimePaths } = require('./utils/runtime-paths.cjs');
-    const runtimePaths = getRuntimePaths();
-    let pid = null;
-    if (fs.existsSync(runtimePaths.appWatchdogPid)) {
-      try {
-        pid = parseInt(fs.readFileSync(runtimePaths.appWatchdogPid, 'utf8'));
-      } catch {
-        pid = null;
-      }
-    }
-    if (pid) {
-      try {
-        const { execSync } = require('child_process');
-        execSync(`taskkill /PID ${pid} /F`);
-        fs.unlinkSync(runtimePaths.appWatchdogPid);
-      } catch {
-        pid = null;
-      }
-    }
-    appWatchdogProcess = null;
+}
+
+function usableWindow(window) {
+  try {
+    return window && !window.isDestroyed?.() ? window : null;
+  } catch {
+    return null;
   }
+}
 
-  eventBus.on('server-normal-exit', stopAppWatchdog);
-  eventBus.on('server-crashed', stopAppWatchdog);
-  
-  // DON'T start metrics on app startup - only when server starts
-  // startMetricsReporting();
-  
-  // Initialize with last server path if available
-  // IMPORTANT: Wait for the web contents to be ready before sending data
-  win.webContents.once('did-finish-load', () => {
+function resolveLogDirectory() {
+  try {
+    const userData = app.getPath('userData');
+    return typeof userData === 'string' && userData ? path.join(userData, 'logs') : null;
+  } catch {
+    return null;
+  }
+}
+
+// No usable app came up. A test, smoke or E2E harness start only logs the
+// failure and fails its exit code. Anyone else gets the fatal report (Check
+// for updates, download page, log folder, Quit) over a visible window: the
+// splash, or a new one after a login start that showed none, so an update
+// download is never an invisible process and closing that window quits. The
+// half-started main window, whose IPC is live, is destroyed first.
+async function reportFatalStartupFailure(error, { splash = null, mainWindow = null } = {}) {
+  fatalStartupFailure = true;
+  const interactive = !isNonInteractiveStartup();
+  let reportWindow = usableWindow(splash);
+  if (interactive && !reportWindow) {
     try {
-      let lastServerPath = appStore.get('lastServerPath');
-      const instances = appStore.get('instances') || [];
-      const serverInstances = instances.filter((inst) => inst && inst.type === 'server' && inst.path);
-      const matchingServerInstance = serverInstances.find((inst) => inst.path === lastServerPath);
-      const firstExistingServerInstance = serverInstances.find((inst) => fs.existsSync(inst.path));
-
-      if (matchingServerInstance && fs.existsSync(matchingServerInstance.path)) {
-        lastServerPath = matchingServerInstance.path;
-      } else if (firstExistingServerInstance) {
-        appStore.set('lastServerPath', firstExistingServerInstance.path);
-        lastServerPath = firstExistingServerInstance.path;
-      } else if (lastServerPath) {
-        appStore.set('lastServerPath', null);
-        lastServerPath = null;
-      }
-      
-      if (lastServerPath && win && win.webContents) {
-        // Ensure config file exists with defaults
-        const serverSettings = appStore.get('serverSettings') || {
-          port: 25565,
-          maxRam: 4,
-          autoStartMinecraft: false,
-          autoStartManagement: false
-        };
-        const autoRestart = appStore.get('autoRestart') || { enabled: false, delay: 10, maxCrashes: 3 };
-        
-        // Create a default config if needed
-        ensureConfigFile(lastServerPath, {
-          version: null,
-          port: serverSettings.port,
-          maxRam: serverSettings.maxRam,
-          autoRestart: {
-            enabled: autoRestart.enabled,
-            delay: autoRestart.delay, 
-            maxCrashes: autoRestart.maxCrashes
-          }
-        });
-        
-        // Send updated path to renderer with a small delay to ensure renderer is ready
-        setTimeout(() => {
-          win.webContents.send('update-server-path', lastServerPath);
-          
-          // Restore server settings (port and RAM)
-          if (serverSettings) {
-            win.webContents.send('restore-server-settings', serverSettings);
-          }
-        }, 500); // Small delay to ensure renderer is fully ready
-        
-        // Initialize auto-restart settings from this server's config
-        const { initFromServerConfig } = require('./services/auto-restart.cjs');
-        initFromServerConfig(lastServerPath);
-      }
+      reportWindow = createSplashWindow();
+      await waitForStartupWindowDocument(reportWindow);
     } catch {
-      return;
+      // A window whose page did not load is still shown: the report renders into it.
+      try {
+        reportWindow?.show?.();
+      } catch {
+        // The dialog still shows on its own.
+      }
+    }
+  }
+  for (const failedWindow of new Set([usableWindow(mainWindow), usableWindow(win)].filter(Boolean))) {
+    try {
+      // Without any other window a hidden main window keeps the dialog's process alive.
+      if (reportWindow || !interactive) failedWindow.destroy();
+      else failedWindow.hide();
+    } catch {
+      // The report still runs.
+    }
+  }
+  const { createFatalStartupReporter } = require('./utils/startup-failure-reporter.cjs');
+  const reporter = createFatalStartupReporter({
+    dialog,
+    shell,
+    app,
+    getUpdateService,
+    logDirectory: resolveLogDirectory(),
+    interactive,
+    userDataPath: serviceGraph?.paths?.userData || null,
+    workerPath: serviceGraph?.paths?.archiveWorker || null,
+    logger: {
+      error: (message, details) => logWithFallback('error', message, { category: 'core', data: { ...details, forceLog: true } })
     }
   });
-  
-  // Setup cleanup handlers
-  setupAppCleanup(app, win);
-}).catch((error) => {
-  logStartupError('Application startup failed before main window could load', error);
-});
+  return reporter.report(error, { splash: reportWindow, mainWindow: null });
+}
 
-// Quit when all windows are closed (except on macOS)
-app.on('window-all-closed', () => {
+function waitForMainWindowReady(mainWindow) {
+  try {
+    const tracker = mainWindowReadyTrackers.get(mainWindow);
+    if (!tracker) throw new TypeError('Main window readiness was not registered');
+    return tracker.wait();
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+function waitForWindowNavigationReady(mainWindow) {
+  const tracker = mainWindowReadyTrackers.get(mainWindow);
+  const navigation = mainWindowNavigationPromises.get(mainWindow);
+  if (!tracker || !navigation || mainWindow.isDestroyed?.()) return Promise.resolve(false);
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      mainWindow.removeListener?.('closed', closed);
+      resolve(value);
+    };
+    const closed = () => finish(false);
+    mainWindow.once('closed', closed);
+    Promise.resolve(navigation).then(outcome => {
+      if (outcome?.status !== 'loaded') finish(false);
+    }).catch(() => finish(false));
+    Promise.all([tracker.wait(), navigation]).then(([, outcome]) => {
+      finish(outcome?.status === 'loaded' && !mainWindow.isDestroyed?.());
+    }).catch(() => finish(false));
+    if (mainWindow.isDestroyed?.()) finish(false);
+  });
+}
+
+// The splash is cosmetic: failing to close it never fails a started app.
+function closeEarlyStartupWindow(startupWindow) {
+  markStartupTiming('startup-window:close');
+  try {
+    if (!startupWindow || startupWindow.isDestroyed?.()) return;
+    startupWindow.close?.();
+  } catch (error) {
+    try {
+      startupWindow.destroy?.();
+    } catch {
+      // Logged below.
+    }
+    logWithFallback('warn', 'The startup window could not be closed', {
+      category: 'core',
+      data: { errorMessage: describeStartupError(error).errorMessage }
+    });
+  }
+}
+
+function handleWindowAllClosed() {
   // Always quit when X button is used to close the window
   // The minimize to tray feature should ONLY work with the minimize button
   if (process.platform !== 'darwin') {
     app.quit();
   }
-});
+}
 
-// Clean up tray on quit
-app.on('before-quit', () => {
+function destroyTray() {
   if (tray) {
     tray.destroy();
     tray = null;
   }
-});
+}
 
-app.on('activate', () => {
+function handleBeforeQuit(event) {
+  orderlyQuitBarrier?.handleBeforeQuit(event);
+}
+
+function handleActivate() {
   // On macOS, recreate the window when clicking dock icon
   if (BrowserWindow.getAllWindows().length === 0) {
-    createWindow();
-    
-    // Reset the main window reference but don't register handlers again
-    setMainWindow(win);
+    const recreation = mainBootstrap?.createWindowAfterRecovery?.();
+    if (!recreation) return;
+    void Promise.resolve(recreation).then(mainWindow => {
+      if (mainWindow) setMainWindow(mainWindow);
+    }).catch(error => {
+      logStartupError('Window activation was blocked because startup recovery is unavailable', error);
+    });
   }
+}
+
+function startAppWatchdogMonitoring() {
+  const eventBus = require('./utils/event-bus.cjs');
+  const { createAppWatchdogSupervisor } = require('./watchdog/app-watchdog-supervisor.cjs');
+  if (!appWatchdogSupervisor) {
+    appWatchdogSupervisor = createAppWatchdogSupervisor({
+      eventBus,
+      warn: message => logWithFallback('warn', message, { category: 'core', data: { service: 'app-watchdog' } })
+    });
+  }
+  return appWatchdogSupervisor.start();
+}
+
+function stopAppWatchdogMonitoring() {
+  appWatchdogSupervisor?.dispose();
+  appWatchdogSupervisor = null;
+}
+
+async function startConfiguredPublicManagementListeners() {
+  const settings = appStore.get('appSettings') || {};
+  const browserPanel = settings.browserPanel || {};
+  if (!browserPanel.enabled || !browserPanel.autoStart) return { success: true, skipped: true };
+  try {
+    configureBrowserPanelPolicy();
+    const { getBrowserPanel } = require('./services/browser-panel-server.cjs');
+    browserPanelInstance = getBrowserPanel();
+    const port = browserPanel.port || 8081;
+    const result = await browserPanelInstance.start(port);
+    logger?.info('Browser Panel auto-start attempted', {
+      category: 'core',
+      data: { success: Boolean(result?.success), port, error: result && !result.success ? result.error : undefined }
+    });
+    return result;
+  } catch (error) {
+    logger?.error(`Browser Panel auto-start failed: ${error.message}`, {
+      category: 'core',
+      data: { errorType: error.constructor.name }
+    });
+    return { success: false, error: error.message };
+  }
+}
+
+async function stopConfiguredPublicManagementListeners() {
+  const panel = browserPanelInstance;
+  browserPanelInstance = null;
+  await panel?.stop?.();
+}
+
+function initializeLastServer(mainWindow) {
+  try {
+    let lastServerPath = appStore.get('lastServerPath');
+    const instances = appStore.get('instances') || [];
+    const serverInstances = instances.filter(instance => instance && instance.type === 'server' && instance.path);
+    const matchingServerInstance = serverInstances.find(instance => instance.path === lastServerPath);
+    const firstExistingServerInstance = serverInstances.find(instance => fs.existsSync(instance.path));
+
+    if (matchingServerInstance && fs.existsSync(matchingServerInstance.path)) {
+      lastServerPath = matchingServerInstance.path;
+    } else if (firstExistingServerInstance) {
+      appStore.set('lastServerPath', firstExistingServerInstance.path);
+      lastServerPath = firstExistingServerInstance.path;
+    } else if (lastServerPath) {
+      appStore.set('lastServerPath', null);
+      lastServerPath = null;
+    }
+
+    if (!lastServerPath || !mainWindow || mainWindow.isDestroyed?.() || !mainWindow.webContents) return;
+    const serverSettings = appStore.get('serverSettings') || {
+      port: 25565,
+      maxRam: 4,
+      autoStartMinecraft: false,
+      autoStartManagement: false
+    };
+    setTimeout(() => {
+      if (!mainWindow || mainWindow.isDestroyed?.()) return;
+      const webContents = mainWindow.webContents;
+      if (!webContents || webContents.isDestroyed?.()) return;
+      webContents.send('update-server-path', lastServerPath);
+      webContents.send('restore-server-settings', serverSettings);
+    }, 500);
+    const { initFromServerConfig } = require('./services/auto-restart.cjs');
+    initFromServerConfig(lastServerPath);
+  } catch {
+    return;
+  }
+}
+
+const updaterController = {
+  start() {
+    updateServiceInstance = getUpdateService();
+    return updateServiceInstance.startPeriodicChecks();
+  },
+  dispose() {
+    return updateServiceInstance?.stopPeriodicChecks?.();
+  }
+};
+
+const trayController = {
+  start: createTray,
+  dispose: destroyTray
+};
+
+const watchdogController = {
+  start: startAppWatchdogMonitoring,
+  dispose: stopAppWatchdogMonitoring
+};
+
+const managementServerController = {
+  listen: startConfiguredPublicManagementListeners,
+  dispose: stopConfiguredPublicManagementListeners
+};
+
+const runtimeRoot = path.resolve(__dirname, '..');
+const userDataPath = resolveServiceGraphUserData({ runtimeFlags, app, runtimeRoot });
+const modpackFactory = loadTestModpackFactory({ isPackaged: Boolean(app.isPackaged) });
+const recoveryFactory = loadTestRecoveryFactory({ isPackaged: Boolean(app.isPackaged) });
+const testIpcOverrides = loadTestIpcOverrides({ isPackaged: Boolean(app.isPackaged) });
+const nativeToastsAllowed = configureNativeToasts();
+
+markStartupTrace('main:graph:start');
+serviceGraph = createModpackServiceGraph({
+  app,
+  store: appStore,
+  userDataPath,
+  dialog,
+  Notification: nativeToastsAllowed ? Notification : null,
+  shell,
+  logger: processLogger,
+  runtimeRoots: {
+    resourcesPath: app.isPackaged && typeof process.resourcesPath === 'string' ? process.resourcesPath : runtimeRoot,
+    runtimeRoot,
+    isPackaged: Boolean(app.isPackaged),
+    arch: process.arch
+  },
+  windowFactory: createWindow,
+  getWindow: () => win,
+  modpackFactory,
+  recoveryFactory,
+  ipc: {
+    nativeNotificationsEnabled: runtimeFlags.nativeNotificationsEnabled,
+    updaterEnabled: runtimeFlags.updaterEnabled,
+    ...(testIpcOverrides || {})
+  },
+  updater: updaterController,
+  tray: trayController,
+  watchdog: watchdogController,
+  managementServer: managementServerController,
+  startup: {
+    waitForWindowNavigationReady,
+    automaticReleaseChecksEnabled: runtimeFlags.automaticReleaseChecksEnabled,
+    installSecurity: installApplicationHandlers,
+    cleanupRuntime: cleanupRuntimeFiles,
+    markTiming: markStartupTiming,
+    configureAfterReady() {
+      setupCertificateVerification();
+      Menu.setApplicationMenu(null);
+    },
+    afterWindowCreated(mainWindow) {
+      setupAppCleanup(app, mainWindow);
+    },
+    dispose: disposeApplicationStartup
+  }
+});
+markStartupTrace('main:graph:complete');
+installServerMutationCoordinator(serviceGraph.coordinator);
+// No app update installs while modpack or exclusive server work is in flight.
+setInstallActivityProbe(() => serviceGraph.startup.listActiveWork());
+
+mainBootstrap = createMainBootstrap({
+  electronApi: { app, BrowserWindow, Menu, Tray, ipcMain, shell, session },
+  serviceGraph,
+  runtimeFlags
+});
+orderlyQuitBarrier = createOrderlyQuitBarrier({
+  dispose: () => mainBootstrap?.dispose(),
+  quit: () => app.quit(),
+  onDisposeError: error => logStartupError('Application shutdown cleanup failed', error)
+});
+markStartupTrace('main:before-ready:start');
+mainBootstrap.initializeBeforeReady();
+markStartupTrace('main:before-ready:complete');
+
+app.whenReady().then(() => {
+  markStartupTiming('app:when-ready');
+  packagedSmokeGuard?.installSessionBlock(session);
+  if (runtimeFlags.testMode) {
+    return mainBootstrap.onReady().catch(async error => {
+      try {
+        await reportFatalStartupFailure(error, { mainWindow: win });
+      } catch {
+        // The startup failure stays primary.
+      }
+      throw error;
+    });
+  }
+  const earlyStartupWindow = claimEarlyStartupWindow();
+  return startApplicationAfterReady({
+    createStartupWindow() {
+      if (earlyStartupWindow && !earlyStartupWindow.isDestroyed?.()) {
+        markStartupTiming('startup-window:create:complete', { windowId: earlyStartupWindow.id, early: true });
+        return earlyStartupWindow;
+      }
+      // A login start (--start-minimized) shows no splash.
+      if (shouldStartMinimized) return null;
+      const startupWindow = createSplashWindow();
+      markStartupTiming('startup-window:create:complete', { windowId: startupWindow.id, early: false });
+      return startupWindow;
+    },
+    runMainStartup: () => mainBootstrap.onReady(),
+    waitForMainWindowReady,
+    closeStartupWindow: closeEarlyStartupWindow,
+    onStartupFailure: reportFatalStartupFailure,
+    getMainWindow: () => win
+  });
+}).catch((error) => {
+  logStartupError('Application startup failed before main window could load', error);
+  // A failed startup never leaves a half-started process running.
+  app.quit();
 });
 
 // Export the window instance so other modules can access it

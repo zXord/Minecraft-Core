@@ -12,13 +12,14 @@ const {
 } = require('./mod-handler-utils.cjs');
 const { getLoggerHandlers } = require('../logger-handlers.cjs');
 const { serverErrorMonitor } = require('../error-monitoring-handlers.cjs');
-const { resolveServerLoader } = require('../../utils/server-loader.cjs');
+const { describeServerLoader } = require('../../utils/server-loader.cjs');
 const {
   assertSafeRemoteUrl,
   isPathInside,
   safeBaseName,
   safeFilePath
 } = require('../../utils/security-boundaries.cjs');
+const { markCurrentServerMutationDirty } = require('../../services/server-mutation-context.cjs');
 
 const ALLOWED_CHECKSUM_ALGORITHMS = new Set(['sha1', 'sha256', 'sha512', 'md5']);
 const ALLOWED_MOD_FILE_SUFFIXES = ['.jar', '.jar.disabled', '.zip', '.json'];
@@ -189,6 +190,10 @@ function createServerModHandlers(win) {
       }
     },
 
+    'migrate-server-mod-metadata': async (_e, serverPath) => {
+      return modFileManager.migrateServerModMetadata(serverPath);
+    },
+
     'save-disabled-mods': async (_e, serverPath, disabledMods) => {
       logger.info('Saving disabled mods list', {
         category: 'mods',
@@ -281,7 +286,7 @@ function createServerModHandlers(win) {
         });
         throw new Error('Invalid server path');
       }
-      const { loader: detectedLoader, loaderVersion: detectedLoaderVersion } = resolveServerLoader(serverPath);
+      const { loader: detectedLoader, loaderVersion: detectedLoaderVersion } = describeServerLoader(serverPath);
       const normalizedLoader = detectedLoader && detectedLoader !== 'vanilla' ? detectedLoader : null;
       const loaderForApi = normalizedLoader;
       const effectiveLoaderVersion = detectedLoaderVersion || (normalizedLoader === 'fabric' ? fabricVersion : null);
@@ -728,18 +733,28 @@ function createServerModHandlers(win) {
     // ---------------- Ignored Mod Updates -----------------
     'get-ignored-mod-updates': async (_e, serverPath) => {
       try {
-        const data = await modFileManager.getIgnoredModUpdates(serverPath);
-        return data;
+        const result = await modFileManager.getIgnoredModUpdates(serverPath);
+        if (result.unreadable === true) {
+          logger.warn('Ignored mod updates file is unreadable; it will be set aside and replaced on the next save', {
+            category: 'mods',
+            data: { handler: 'get-ignored-mod-updates', serverPath }
+          });
+          return { success: true, found: false, data: result.data, unreadable: true };
+        }
+        if (result.rootMissing === true) {
+          return { success: true, found: false, data: result.data, rootMissing: true };
+        }
+        return { success: true, found: result.found, data: result.data };
       } catch (error) {
         logger.error(`Failed to get ignored mod updates: ${error.message}`, { category: 'mods', data: { handler: 'get-ignored-mod-updates', serverPath } });
-        return {};
+        return { success: false, error: error.message };
       }
     },
-    'save-ignored-mod-updates': async (_e, serverPath, data) => {
+    'save-ignored-mod-updates': async (_e, serverPath, data, options) => {
       try {
         let parsed = data;
         if (typeof data === 'string') {
-          try { parsed = JSON.parse(data); } catch { parsed = {}; }
+          parsed = JSON.parse(data);
         }
         try {
           const loggerHandlers = getLoggerHandlers();
@@ -748,8 +763,10 @@ function createServerModHandlers(win) {
             data: { handler:'save-ignored-mod-updates', serverPath, keys: Object.keys(parsed||{}).length }
           });
   } catch { /* ignore logging errors */ }
-        await modFileManager.saveIgnoredModUpdates(serverPath, parsed || {});
-        return { success: true };
+        const changed = await modFileManager.saveIgnoredModUpdates(serverPath, parsed, {
+          replaceOnlyUnreadable: options?.replaceOnlyUnreadable === true
+        });
+        return { success: true, changed };
       } catch (error) {
         logger.error(`Failed to save ignored mod updates: ${error.message}`, { category: 'mods', data: { handler: 'save-ignored-mod-updates', serverPath } });
         return { success: false, error: error.message };
@@ -1535,6 +1552,7 @@ function createServerModHandlers(win) {
       });
 
       try {
+        markCurrentServerMutationDirty(safeFilePathForIntegrity);
         await fileIntegrityService.storeFileChecksum(safeFilePathForIntegrity, checksum, safeAlgorithm, metadata);
         
         logger.debug('File checksum stored successfully', {
@@ -1792,6 +1810,7 @@ function createServerModHandlers(win) {
           if (redownloadResult.success) {
             // Replace the corrupted file with the new download
             const fsPromises = require('fs/promises');
+            markCurrentServerMutationDirty(serverPath);
             await fsPromises.copyFile(redownloadResult.filePath, filePath);
             await fsPromises.unlink(redownloadResult.filePath); // Clean up temp file
             
@@ -2029,7 +2048,7 @@ function createServerModHandlers(win) {
           throw new Error('Minecraft version (mcVersion) is required to update a mod safely');
         }
 
-        const { loader: detectedLoader } = resolveServerLoader(serverPath);
+        const { loader: detectedLoader } = describeServerLoader(serverPath);
         const loaderForApi = detectedLoader && detectedLoader !== 'vanilla' ? detectedLoader : null;
 
         logger.debug('Resolved loader for mod update', {
@@ -2319,6 +2338,9 @@ function createServerModHandlers(win) {
 
         // Remove the old disabled files BEFORE installing new version
         let removedFiles = [];
+        if (serverDisabledExists || clientDisabledExists || legacyDisabledExists) {
+          markCurrentServerMutationDirty(serverPath);
+        }
         if (serverDisabledExists) {
           fs.unlinkSync(disabledFilePath);
           removedFiles.push('server');
@@ -2355,7 +2377,7 @@ function createServerModHandlers(win) {
           fs.unlinkSync(clientManifestPath);
         }
 
-        const { loader: detectedLoader } = resolveServerLoader(serverPath);
+        const { loader: detectedLoader } = describeServerLoader(serverPath);
         const loaderForApi = detectedLoader && detectedLoader !== 'vanilla' ? detectedLoader : null;
 
         logger.debug('Resolved loader for enable-and-update-mod', {
@@ -2533,8 +2555,19 @@ function createServerModHandlers(win) {
         
         const disabledModsSet = new Set(disabledMods);
         const disabledModsInfo = installed.filter(mod => disabledModsSet.has(mod.fileName));
+
+        if (disabledModsInfo.length === 0) {
+          logger.debug('Skipping disabled mod update check with no installed disabled mods', {
+            category: 'mods',
+            data: {
+              handler: 'check-disabled-mod-updates',
+              totalDisabledMods: disabledMods.length
+            }
+          });
+          return [];
+        }
         
-        const { loader: detectedLoader } = resolveServerLoader(serverPath);
+        const { loader: detectedLoader } = describeServerLoader(serverPath);
         const loaderForApi = detectedLoader && detectedLoader !== 'vanilla' ? detectedLoader : null;
 
         logger.debug('Processing disabled mod update checks', {
@@ -2926,13 +2959,9 @@ function createServerModHandlers(win) {
       try {
         const shadersPath = path.join(serverPath, 'client', 'shaderpacks');
         
-        // Create shaderpacks directory if it doesn't exist
+        // Listing is read-only; an absent content directory is an empty list.
         if (!fs.existsSync(shadersPath)) {
-          fs.mkdirSync(shadersPath, { recursive: true });
-          logger.info('Created shaderpacks directory', {
-            category: 'mods',
-            data: { handler: 'list-shaders', shadersPath }
-          });
+          return { shaderFiles: [], mods: [] };
         }
 
         const files = fs.readdirSync(shadersPath);
@@ -3084,13 +3113,9 @@ function createServerModHandlers(win) {
       try {
         const resourcePacksPath = path.join(serverPath, 'client', 'resourcepacks');
         
-        // Create resourcepacks directory if it doesn't exist
+        // Listing is read-only; an absent content directory is an empty list.
         if (!fs.existsSync(resourcePacksPath)) {
-          fs.mkdirSync(resourcePacksPath, { recursive: true });
-          logger.info('Created resourcepacks directory', {
-            category: 'mods',
-            data: { handler: 'list-resourcepacks', resourcePacksPath }
-          });
+          return { resourcePackFiles: [], mods: [] };
         }
 
         const files = fs.readdirSync(resourcePacksPath);
@@ -3246,6 +3271,7 @@ function createServerModHandlers(win) {
         });
         
         if (fs.existsSync(shaderPath)) {
+          markCurrentServerMutationDirty(serverPath);
           fs.unlinkSync(shaderPath);
           
           logger.info('Server shader deleted successfully', {
@@ -3302,6 +3328,7 @@ function createServerModHandlers(win) {
         });
         
         if (fs.existsSync(resourcePackPath)) {
+          markCurrentServerMutationDirty(serverPath);
           fs.unlinkSync(resourcePackPath);
           
           logger.info('Server resource pack deleted successfully', {

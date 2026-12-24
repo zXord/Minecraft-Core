@@ -1,9 +1,11 @@
 <script>
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
   
   import { SvelteSet } from 'svelte/reactivity';
   import { get } from 'svelte/store';
-  import { ChevronDown, ChevronRight, ExternalLink } from 'lucide-svelte';
+  import ChevronDown from 'lucide-svelte/icons/chevron-down';
+  import ChevronRight from 'lucide-svelte/icons/chevron-right';
+  import ExternalLink from 'lucide-svelte/icons/external-link';
   import { serverState } from '../../stores/serverState.js';
   import { settingsStore, updateVersions } from '../../stores/settingsStore.js';
   import { safeInvoke } from '../../utils/ipcUtils.js';
@@ -11,8 +13,15 @@
   import { getProjectPageAction, getProjectSource, getProjectSourceLabel, normalizeModrinthProjectDetails } from '../../utils/mods/modrinthProjectLinks.js';
   import ConfirmationDialog from '../common/ConfirmationDialog.svelte';
   import { modAvailabilityWatchStore } from '../../stores/modAvailabilityWatchStore.js';
+  import { navigate } from '../../router.js';
+  import { loaderInstallFailure } from '../../utils/server/loaderInstallResult.js';
 
   export let serverPath = '';
+  export let modpackManaged = false;
+
+  function openModpackManagement() {
+    navigate('/modpack');
+  }
 
   let mcVersions = [];
   let fabricVersions = [];
@@ -44,6 +53,8 @@
   let currentStep = 0;
   let completedUpdates = []; // Track successful mod updates
   let updateSummary = null; // Complete summary of all changes
+  let updateError = ''; // Why the last update stopped, shown next to its button
+  let updateErrorRegion;
   let showWatchPanel = false;
   let serverPathLocal = '';
   let showWatchSettings = false;
@@ -588,6 +599,7 @@
     showUpdateConfirmation = false;
     const shouldCreateRestorePoint = createRestorePointBeforeUpdate;
     updating = true;
+    updateError = '';
     updateProgress = 0;
     currentTask = 'Starting update...';
     
@@ -646,13 +658,17 @@
       currentStep++;
       currentTask = selectedLoader === 'vanilla' ? 'Preparing Vanilla server...' : `Installing ${selectedLoader} loader...`;
       updateProgress = Math.round((currentStep / totalSteps) * 100);
-      await safeInvoke('download-and-install-loader', {
+      const loaderResult = await safeInvoke('download-and-install-loader', {
         path: resolvedPath,
         mcVersion: selectedMC,
         loader: selectedLoader,
         loaderVersion: selectedFabric,
         fabricVersion: selectedFabric
       });
+      // A failed install resolves { success: false } instead of rejecting. The update stops here, as for a
+      // rejection, so Java, mods and the server settings are left alone and no success is reported.
+      const loaderFailure = loaderInstallFailure(loaderResult, selectedLoader);
+      if (loaderFailure) throw loaderFailure;
       
       // Step 4: Check and download Java if needed
       currentStep++;
@@ -791,11 +807,34 @@
     } catch (err) {
       currentTask = `Update failed: ${err.message}`;
       updateProgress = 0;
+      updateError = err.message || 'The update could not be completed.';
     }
     updating = false;
+    if (updateError) await revealUpdateFailure(updateError);
+  }
+
+  // The progress panel closes when an update ends. Why an update stopped is shown right below Update Server
+  // Version instead, scrolled into view and focused.
+  async function revealUpdateFailure(failure) {
+    await tick();
+    if (updateError !== failure || !updateErrorRegion) return;
+    // The updater shares the Settings page with other cards: leave focus where it is when the
+    // user has moved on to one of them. role="alert" still announces the failure.
+    const active = typeof document === 'undefined' ? null : document.activeElement;
+    const updater = updateErrorRegion.closest?.('.version-updater');
+    if (active && active !== document.body && updater && !updater.contains(active)) return;
+    updateErrorRegion.scrollIntoView?.({ block: 'nearest' });
+    updateErrorRegion.focus({ preventScroll: true });
   }
 </script>
 
+{#if modpackManaged}
+  <div class="managed-version-route">
+    <strong>This server version is managed by its Modpack.</strong>
+    <p>Use the Modpack tab to review exact pack versions, update or downgrade with a fresh verified safety restore point, and switch packs through a reviewed transaction.</p>
+    <button type="button" on:click={openModpackManagement}>Open Modpack version management</button>
+  </div>
+{:else}
 <div class="version-updater">  <div class="version-select">    <select bind:value={selectedMC} on:change={onMCChange}>
       <option value="" disabled selected>Select Minecraft Version</option>
       {#each mcVersions as v (v)}
@@ -1133,6 +1172,13 @@
   >
     {updating ? 'Updating...' : 'Update Server Version'}
   </button>
+  {#if updateError}
+    <section class="update-failure" bind:this={updateErrorRegion} tabindex="-1" role="alert">
+      <strong>Update did not finish</strong>
+      <p>{updateError}</p>
+      <p>Some server files may already have changed. Run the update again before you start the server.</p>
+    </section>
+  {/if}
   
   <!-- Update Progress -->
   {#if updating && (updateProgress > 0 || currentTask)}
@@ -1300,8 +1346,19 @@
     <span>Create restore point before updating</span>
   </label>
 </ConfirmationDialog>
+{/if}
 
 <style>
+  .managed-version-route {
+    display: grid;
+    gap: 0.65rem;
+    padding: 1rem;
+    border: 1px solid rgba(100, 108, 255, 0.35);
+    border-radius: 8px;
+    background: rgba(100, 108, 255, 0.08);
+  }
+  .managed-version-route p { margin: 0; color: rgba(255, 255, 255, 0.7); }
+  .managed-version-route button { justify-self: start; background: #646cff; color: white; }
   /* Remove ALL old container styling - this component is now wrapped in cards */
   .version-updater {
     background: none !important;
@@ -1649,6 +1706,19 @@
   .server-running-warning {
     color: #ff9800;
     margin-top: 0.5rem;
+  }
+  .update-failure {
+    margin: 0.75rem 0;
+    padding: 0.75rem 1rem;
+    border-left: 4px solid #fc8181;
+    border-radius: 6px;
+    background-color: rgba(252, 129, 129, 0.1);
+    color: #fc8181;
+    text-align: left;
+  }
+  .update-failure p {
+    margin: 0.35rem 0 0;
+    font-size: 0.9rem;
   }
   
   /* Completed Updates Styles */

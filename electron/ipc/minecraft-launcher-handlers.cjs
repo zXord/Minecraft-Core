@@ -13,8 +13,8 @@ const { net, session } = require('electron');
 const { readModMetadataFromJar } = require('./mod-utils/mod-file-manager.cjs');
 const modAnalysisUtils = require('./mod-utils/mod-analysis-utils.cjs');
 const { ensureServersDat } = require('../utils/servers-dat.cjs');
-const { getManagementHttpsAgent, getPinnedHttpsAgent, fetchPeerFingerprint } = require('../utils/tls-utils.cjs');
-const { getAuthErrorMessage } = require('../services/minecraft-launcher/auth-launch-utils.cjs');
+const { getPinnedHttpsAgent } = require('../utils/tls-utils.cjs');
+const { getAuthErrorMessage, resolveOfflineLaunchAuth } = require('../services/minecraft-launcher/auth-launch-utils.cjs');
 const {
   packAuthDataForDisk,
   unpackAuthDataFromDisk
@@ -26,9 +26,13 @@ const {
   safeBaseName,
   safeFilePath
 } = require('../utils/security-boundaries.cjs');
+const { markCurrentServerMutationDirty } = require('../services/server-mutation-context.cjs');
 
 // In-memory lock to prevent race conditions during state operations
 let stateLockPromise = Promise.resolve();
+// Only contexts composed in main may confer management authority. IPC objects
+// cannot acquire this association by copying fields or adding a marker.
+const registeredManagementContexts = new WeakMap();
 
 function getIpcErrorMessage(error) {
   return getAuthErrorMessage(error);
@@ -123,7 +127,7 @@ function shouldUseElectronNet(url, serverInfo) {
 }
 
 function createGetRequest(url, options, serverInfo, onResponse) {
-  if (shouldUseElectronNet(url, serverInfo) && net && session && session.defaultSession) {
+  if (!registeredManagementContexts.has(serverInfo) && shouldUseElectronNet(url, serverInfo) && net && session && session.defaultSession) {
     const request = net.request({ method: 'GET', url, session: session.defaultSession });
     const headers = options && options.headers ? options.headers : null;
     if (headers) {
@@ -197,44 +201,6 @@ function getManagementBaseUrl(serverInfo) {
   return `${protocol}://${serverInfo.serverIp}:${serverInfo.serverPort}`;
 }
 
-function getStoredManagementFingerprint(serverInfo) {
-  if (!serverInfo || !serverInfo.serverIp || !serverInfo.serverPort) return '';
-  try {
-    const instances = appStore.get('instances') || [];
-    const targetPort = String(serverInfo.serverPort);
-    const targetHost = normalizeHost(serverInfo.serverIp);
-    const match = instances.find((inst) =>
-      inst &&
-      inst.type === 'client' &&
-      normalizeHost(inst.serverIp || '') === targetHost &&
-      String(inst.serverPort || '') === targetPort
-    );
-    return typeof match?.managementCertFingerprint === 'string' ? match.managementCertFingerprint.trim() : '';
-  } catch {
-    return '';
-  }
-}
-
-function storeManagementFingerprint(serverInfo, fingerprint) {
-  if (!serverInfo || !fingerprint) return;
-  try {
-    const instances = appStore.get('instances') || [];
-    const targetPort = String(serverInfo.serverPort || '');
-    const targetHost = normalizeHost(serverInfo.serverIp);
-    const idx = instances.findIndex((inst) =>
-      inst &&
-      inst.type === 'client' &&
-      normalizeHost(inst.serverIp || '') === targetHost &&
-      String(inst.serverPort || '') === targetPort
-    );
-    if (idx === -1) return;
-    instances[idx] = { ...instances[idx], managementCertFingerprint: fingerprint };
-    appStore.set('instances', instances);
-  } catch {
-    // ignore persistence failures
-  }
-}
-
 function resolveDownloadUrl(url, serverInfo) {
   if (!url || typeof url !== 'string') return '';
   if (url.startsWith('http://') || url.startsWith('https://')) return url;
@@ -244,75 +210,29 @@ function resolveDownloadUrl(url, serverInfo) {
 }
 
 async function buildManagementRequestOptions(url, serverInfo) {
+  const registered = registeredManagementContexts.get(serverInfo);
   const options = {};
   const headers = getServerDownloadHeaders(url, serverInfo);
   if (headers) {
     options.headers = headers;
   }
-  try {
-    const resolved = resolveDownloadUrl(url, serverInfo);
-    if (resolved) {
-      const resolvedUrl = new URL(resolved);
-      const isHttps = resolvedUrl.protocol === 'https:';
-      if (isHttps) {
-        const targetHost = normalizeHost(resolvedUrl.hostname);
-        const targetPort = getUrlPort(resolvedUrl);
-        const baseHost = normalizeHost(serverInfo?.serverIp || '');
-        const basePort = serverInfo?.serverPort ? String(serverInfo.serverPort) : '';
-        const isManagementTarget = baseHost && targetHost === baseHost && (!basePort || basePort === targetPort);
-        const isManagementPath = isManagementRequestPath(resolvedUrl.pathname);
-        const shouldPin = isManagementTarget && isManagementPath;
-
-        if (shouldPin) {
-          let fingerprint =
-            (typeof serverInfo?.managementCertFingerprint === 'string'
-              ? serverInfo.managementCertFingerprint.trim()
-              : '') || getStoredManagementFingerprint(serverInfo);
-
-          if (!fingerprint) {
-            fingerprint = await fetchPeerFingerprint(resolvedUrl.hostname, targetPort);
-            if (fingerprint) {
-              storeManagementFingerprint(serverInfo, fingerprint);
-              try {
-                serverInfo.managementCertFingerprint = fingerprint;
-              } catch {
-                // ignore assignment failures
-              }
-            }
-          }
-
-          if (fingerprint) {
-            try {
-              const pinnedAgent = await getPinnedHttpsAgent(resolvedUrl.hostname, targetPort, fingerprint);
-              if (pinnedAgent) {
-                options.agent = pinnedAgent;
-                return options;
-              }
-            } catch {
-              // fall back to default agent
-            }
-          }
-
-          if (isLoopbackHost(resolvedUrl.hostname)) {
-            options.agent = await getManagementHttpsAgent();
-          }
-        }
-      }
-    }
-  } catch {
-    // ignore agent setup errors
+  if (registered) {
+    if (isSameManagementOrigin(url, serverInfo)) options.agent = registered.agent;
+    // Revalidate after all awaited preparation, immediately before dispatch.
+    await registered.context.assertCurrent();
   }
   return options;
 }
 
 function getServerDownloadHeaders(url, serverInfo) {
   const resolvedUrl = resolveDownloadUrl(url, serverInfo);
-  if (!serverInfo || !serverInfo.sessionToken || !resolvedUrl) return null;
+  const registered = registeredManagementContexts.get(serverInfo);
+  if (!registered || !resolvedUrl) return null;
   try {
     const parsed = new URL(resolvedUrl);
     const pathname = parsed.pathname || '';
     if (isSameManagementOrigin(resolvedUrl, serverInfo) && (pathname.startsWith('/api/mods/download/') || pathname.startsWith('/api/assets/download/'))) {
-      return { 'X-Session-Token': serverInfo.sessionToken };
+      return { 'X-Session-Token': registered.context.sessionToken };
     }
   } catch {
     return null;
@@ -341,6 +261,7 @@ async function saveExpectedModState(clientPath, requiredMods, optionalMods, win 
     const stateFile = path.join(stateDir, 'expected-mods.json');
     
     try {
+      markCurrentServerMutationDirty(clientPath);
       // Use async fs operations to avoid blocking event loop
       try {
         await fsPromises.access(stateDir);
@@ -414,13 +335,7 @@ async function loadExpectedModState(clientPath, win = null) {
     try {
       state = JSON.parse(data);
     } catch {
-      // TODO: Add proper logging - Corrupted state file, resetting
-      // Delete corrupted file and start fresh
-      try {
-        await fsPromises.unlink(stateFile);
-      } catch {
-        // TODO: Add proper logging - Could not delete corrupted state file
-      }
+      // Hydration is read-only; explicit clear/reconcile actions own any repair.
       return { success: true, requiredMods: new Set(), optionalMods: new Set(), acknowledgedDeps: new Set() };
     }
     
@@ -447,9 +362,7 @@ async function loadExpectedModState(clientPath, win = null) {
         acknowledgedDeps = new Set(state.acknowledgedDependencies);
       }
       
-      // Save migrated format to new schema
-      // TODO: Add proper logging - [STATE-MIGRATION] Migrating state to new schema version 1
-      await saveExpectedModState(clientPath, requiredMods, optionalMods, win, acknowledgedDeps);
+      // Return the legacy data in normalized form without rewriting during hydration.
     }
 
     return { success: true, requiredMods, optionalMods, acknowledgedDeps };
@@ -477,6 +390,7 @@ async function clearExpectedModState(clientPath) {
   
   try {
     if (fs.existsSync(stateFile)) {
+      markCurrentServerMutationDirty(clientPath);
       await fsPromises.unlink(stateFile);
 
       return { success: true, message: 'Persistent mod state cleared' };
@@ -677,6 +591,7 @@ async function writeCachedManifestChecksum(clientPath, modRecord, checksum) {
     const stats = await fsPromises.stat(modRecord.fullPath);
     const manifestDir = path.join(clientPath, 'minecraft-core-manifests');
     const manifestPath = path.join(manifestDir, `${modRecord.fileName}.json`);
+    markCurrentServerMutationDirty(clientPath);
     await fsPromises.mkdir(manifestDir, { recursive: true });
 
     let manifest = {};
@@ -991,8 +906,37 @@ async function getModrinthDownloadUrl(projectId, versionId, minecraftVersion, lo
   }
 }
 
-function createMinecraftLauncherHandlers(win) {
-  const launcher = getMinecraftLauncher();
+function createMinecraftLauncherHandlers(win, mainOptions = {}) {
+  const launcher = getMinecraftLauncher(mainOptions.beginManagedLaunch ? { beginManagedLaunch: mainOptions.beginManagedLaunch } : undefined);
+  async function acquireLegacyServerInfo(clientPath, metadata, readBudget) {
+    if (typeof mainOptions.acquireLegacyManagementContext !== 'function') throw new Error('Registered management authority is unavailable');
+    const wait = async (work, deadline = readBudget?.deadline) => {
+      if (!readBudget) return work();
+      let timer;
+      try {
+        if (Date.now() >= deadline) throw new Error('Registered management read is unavailable');
+        const result = await Promise.race([Promise.resolve().then(work), new Promise((_, reject) => {
+          timer = setTimeout(() => { readBudget.controller.abort(); reject(new Error('Registered management read is unavailable')); }, Math.max(0, deadline - Date.now()));
+        })]);
+        if (readBudget.controller.signal.aborted || Date.now() >= deadline) throw new Error('Registered management read is unavailable');
+        return result;
+      } finally { clearTimeout(timer); }
+    };
+    const context = await wait(() => mainOptions.acquireLegacyManagementContext(clientPath, readBudget ? { deadline: readBudget.deadline, signal: readBudget.controller.signal } : undefined));
+    const attemptDeadline = readBudget ? Math.min(readBudget.deadline, Date.now() + 10000) : undefined;
+    const origin = new URL(context.baseOrigin);
+    const agent = origin.protocol === 'https:'
+      ? await wait(() => getPinnedHttpsAgent(normalizeHost(origin.hostname), getUrlPort(origin), context.managementCertFingerprint), attemptDeadline)
+      : undefined;
+    if (origin.protocol === 'https:' && !agent) throw new Error('Registered management TLS pin is unavailable');
+    await wait(() => context.assertCurrent(readBudget ? { deadline: attemptDeadline, signal: readBudget.controller.signal } : undefined), attemptDeadline);
+    const info = Object.freeze({
+      minecraftVersion: metadata?.minecraftVersion, loaderType: metadata?.loaderType,
+      serverIp: origin.hostname, serverPort: getUrlPort(origin), serverProtocol: origin.protocol.slice(0, -1)
+    });
+    registeredManagementContexts.set(info, { context, agent, ...(readBudget ? { deadline: readBudget.deadline, attemptDeadline, signal: readBudget.controller.signal } : {}) });
+    return info;
+  }
   
   launcher.on('auth-success', (data) => {
     if (!win.isDestroyed()) {
@@ -1119,7 +1063,9 @@ function createMinecraftLauncherHandlers(win) {
         
         const result = await launcher.authenticateWithMicrosoft();
         if (result.success && clientPath) {
-          await launcher.saveAuthData(clientPath).catch(() => {});
+          const safeClientPath = assertKnownClientPath(clientPath);
+          markCurrentServerMutationDirty(safeClientPath);
+          await launcher.saveAuthData(safeClientPath).catch(() => {});
         }
         
         return result;
@@ -1139,7 +1085,9 @@ function createMinecraftLauncherHandlers(win) {
     
     'minecraft-save-auth': async (_e, { clientPath }) => {
       try {
-        const result = await launcher.saveAuthData(assertKnownClientPath(clientPath));
+        const safeClientPath = assertKnownClientPath(clientPath);
+        markCurrentServerMutationDirty(safeClientPath);
+        const result = await launcher.saveAuthData(safeClientPath);
         return result;
       } catch (error) {
         return { success: false, error: getIpcErrorMessage(error) };
@@ -1178,6 +1126,7 @@ function createMinecraftLauncherHandlers(win) {
           return { success: false, error: 'Selected client instance does not have reusable login data' };
         }
 
+        markCurrentServerMutationDirty(resolvedTargetPath);
         await fsPromises.mkdir(resolvedTargetPath, { recursive: true });
         const targetAuthFile = path.join(resolvedTargetPath, 'xmcl-auth.json');
         const importedAuthData = {
@@ -1204,7 +1153,9 @@ function createMinecraftLauncherHandlers(win) {
       try {
         const result = await launcher.checkAndRefreshAuth();
         if (result.success && result.refreshed && clientPath) {
-          await launcher.saveAuthData(clientPath).catch(() => {});
+          const safeClientPath = assertKnownClientPath(clientPath);
+          markCurrentServerMutationDirty(safeClientPath);
+          await launcher.saveAuthData(safeClientPath).catch(() => {});
         }
 
         return result;
@@ -1221,6 +1172,7 @@ function createMinecraftLauncherHandlers(win) {
           const safeClientPath = assertKnownClientPath(clientPath);
           const authFile = path.join(safeClientPath, 'xmcl-auth.json');
           if (fs.existsSync(authFile)) {
+            markCurrentServerMutationDirty(safeClientPath);
             fs.unlinkSync(authFile);
         }
         
@@ -1383,6 +1335,15 @@ function createMinecraftLauncherHandlers(win) {
           return { success: true, downloaded: 0, failures: [], message: 'No mods to download' };
         }
 
+        // Capture source selection once before filesystem/content work. A
+        // metadata-only Modrinth operation does not consume management auth.
+        const configManager = require('../utils/config-manager.cjs');
+        const preferences = await configManager.getInstanceConfig(clientPath, 'downloadPreferences');
+        const selectedSource = normalizeDownloadSource(downloadSourceOverride) || normalizeDownloadSource(preferences?.primarySource) || 'modrinth';
+        if (selectedSource === 'server' && allModsToDownloadFinal.some(mod => hasDownloadSource(mod, 'server'))) {
+          serverInfo = await acquireLegacyServerInfo(clientPath, serverInfo);
+        }
+
         const modsDir = path.join(clientPath, 'mods');
         const manifestDir = path.join(clientPath, 'minecraft-core-manifests');
         const manualModsAnalysis = { found: [], willUpdate: [], willDisable: [], willKeep: [] };
@@ -1433,6 +1394,7 @@ function createMinecraftLauncherHandlers(win) {
         let availableFallbackSource = null;
 
         if (!fs.existsSync(manifestDir)) {
+          markCurrentServerMutationDirty(clientPath);
           fs.mkdirSync(manifestDir, { recursive: true });
         }
 
@@ -1456,8 +1418,6 @@ function createMinecraftLauncherHandlers(win) {
             }
             
             // Get download preferences to determine source priority
-            const configManager = require('../utils/config-manager.cjs');
-            const preferences = await configManager.getInstanceConfig(clientPath, 'downloadPreferences');
             const primarySource = normalizeDownloadSource(preferences?.primarySource) || 'modrinth';
             let fallbackSource = normalizeDownloadSource(preferences?.fallbackSource) || getAlternateDownloadSource(primarySource);
             if (fallbackSource === primarySource) {
@@ -1541,174 +1501,64 @@ function createMinecraftLauncherHandlers(win) {
                 // Try download
                 const requestOptions = await buildManagementRequestOptions(downloadUrl, serverInfo);
                   await new Promise((resolve, reject) => {
-                    const file = fs.createWriteStream(modPath);
+                    let settled = false;
+                    let finishing = false;
+                    let ownsPartial = false;
+                    const streams = new Set();
+                    const responses = new Set();
                     let downloadedBytes = 0;
                     let totalBytes = 0;
                     let lastProgressUpdate = Date.now();
-                    const request = createGetRequest(downloadUrl, requestOptions, serverInfo, async (response) => {
-                    if (response.statusCode === 302 || response.statusCode === 301) {
-                      file.close();
-                      fs.unlinkSync(modPath);
-                      let redirectUrl;
-                      if (!response.headers.location) {
-                        reject(new Error(`Failed to download ${mod.fileName}: missing redirect location`));
-                        return;
-                      }
-                        let redirectOptions;
-                        try {
-                          redirectUrl = resolveDownloadRedirectUrl(response.headers.location, downloadUrl, serverInfo);
-                          redirectOptions = await buildManagementRequestOptions(redirectUrl, serverInfo);
-                        } catch (err) {
-                          reject(err);
-                          return;
-                        }
-                        const redirectRequest = createGetRequest(redirectUrl, redirectOptions, serverInfo, (redirectResponse) => {
-                        if (redirectResponse.statusCode === 200) {
-                          const file2 = fs.createWriteStream(modPath);
-                          totalBytes = parseInt(redirectResponse.headers['content-length'], 10) || 0;
-                          downloadedBytes = 0;
-                          redirectResponse.on('data', (chunk) => {
-                            downloadedBytes += chunk.length;
-                            const now = Date.now();
-                            if (now - lastProgressUpdate >= 200) {
-                              const progress = totalBytes > 0 ? Math.round((downloadedBytes / totalBytes) * 100) : 0;
-                              const speed = totalBytes > 0 ? downloadedBytes / ((now - (lastProgressUpdate - 200)) / 1000) : 0;
-                              if (win && win.webContents) {
-                                win.webContents.send('download-progress', {
-                                  id: downloadId,
-                                  name: modName,
-                                  progress: progress,
-                                  size: totalBytes,
-                                  downloaded: downloadedBytes,
-                                  speed: speed,
-                                  completed: false,
-                                  error: null,
-                                  source: sourceUsed,
-                                  statusMessage: `Downloading from ${sourceUsed === 'modrinth' ? 'Modrinth' : 'Server'}... ${progress}%`
-                                });
-                              }
-                              lastProgressUpdate = now;
-                            }
-                          });
-                          redirectResponse.pipe(file2);
-                          file2.on('finish', async () => {
-                            file2.close();
-                            if (win && win.webContents) {
-                              win.webContents.send('download-progress', {
-                                id: downloadId,
-                                name: modName,
-                                progress: 100,
-                                speed: 0,
-                                completed: true,
-                                completedTime: Date.now(),
-                                error: null,
-                                source: sourceUsed,
-                                statusMessage: `Download Complete: ${modName} downloaded successfully from ${sourceUsed === 'modrinth' ? 'Modrinth' : 'Server'}`
-                              });
-                            }
-                            if (mod.checksum) {
-                              const downloadedChecksum = utils.calculateFileChecksum(modPath);
-                              if (downloadedChecksum !== mod.checksum) {
-                                fs.unlinkSync(modPath);
-                                reject(new Error(`Checksum mismatch for ${mod.fileName}`));
-                                return;
-                              }
-                            }
-                            downloaded.push(mod.fileName);
-                            const manifestPath = safeManifestPath(manifestDir, mod.fileName);
-                            const installationDate = new Date().toISOString();
-                            const manifestData = {
-                              fileName: mod.fileName,
-                              source: sourceUsed,
-                              projectId: mod.projectId || null,
-                              versionId: mod.versionId || null,
-                              versionNumber: mod.versionNumber || null,
-                              name: mod.name || null,
-                              installedAt: installationDate,
-                              lastUpdated: installationDate
-                            };
-                            const meta = await readModMetadataFromJar(modPath).catch(() => null);
-                            if (meta) {
-                              if (!manifestData.projectId) manifestData.projectId = meta.projectId;
-                              if (!manifestData.versionNumber) manifestData.versionNumber = meta.versionNumber;
-                              if (!manifestData.name) manifestData.name = meta.name;
-                            }
-                            fs.writeFileSync(manifestPath, JSON.stringify(manifestData, null, 2));
-                            resolve();
-                          });
-                          file2.on('error', (err) => {
-                            if (win && win.webContents) {
-                              win.webContents.send('download-progress', {
-                                id: downloadId,
-                                name: modName,
-                                progress: 0,
-                                speed: 0,
-                                completed: false,
-                                error: err.message,
-                                completedTime: Date.now(),
-                                source: sourceUsed,
-                                statusMessage: `Download failed from ${sourceUsed === 'modrinth' ? 'Modrinth' : 'Server'}: ${err.message}`
-                              });
-                            }
-                            fs.unlinkSync(modPath);
-                            reject(err);
-                          });
-                        } else {
-                          reject(new Error(`Failed to download ${mod.fileName}: HTTP ${redirectResponse.statusCode}`));
-                        }
+
+                    function closeStream(stream) {
+                      if (stream.closed) return Promise.resolve();
+                      return new Promise(done => {
+                        stream.once('close', done);
+                        // destroy waits for an in-flight open before closing its fd.
+                        stream.destroy();
                       });
-                      redirectRequest.on('error', reject);
-                    } else if (response.statusCode === 200) {
-                      totalBytes = parseInt(response.headers['content-length'], 10) || 0;
-                      downloadedBytes = 0;
-                      response.on('data', (chunk) => {
-                        downloadedBytes += chunk.length;
-                        const now = Date.now();
-                        if (now - lastProgressUpdate >= 200) {
-                          const progress = totalBytes > 0 ? Math.round((downloadedBytes / totalBytes) * 100) : 0;
-                          const speed = totalBytes > 0 ? downloadedBytes / ((now - (lastProgressUpdate - 200)) / 1000) : 0;
-                          if (win && win.webContents) {
-                            win.webContents.send('download-progress', {
-                              id: downloadId,
-                              name: modName,
-                              progress: progress,
-                              size: totalBytes,
-                              downloaded: downloadedBytes,
-                              speed: speed,
-                              completed: false,
-                              error: null,
-                              source: sourceUsed,
-                              statusMessage: `Downloading from ${sourceUsed === 'modrinth' ? 'Modrinth' : 'Server'}... ${progress}%`
-                            });
-                          }
-                          lastProgressUpdate = now;
+                    }
+
+                    async function removePartial() {
+                      await Promise.all([...streams].map(closeStream));
+                      if (!ownsPartial) return;
+                      try { fs.unlinkSync(modPath); }
+                      catch (error) { if (error.code !== 'ENOENT') throw error; }
+                      ownsPartial = false;
+                    }
+
+                    function fail(error) {
+                      if (settled) return;
+                      settled = true;
+                      for (const response of responses) response.destroy();
+                      // Do not settle while a pending open can still create the file.
+                      void removePartial().then(() => reject(error), reject);
+                    }
+
+                    function trackFile(stream) {
+                      streams.add(stream);
+                      stream.once('open', () => { ownsPartial = true; });
+                      stream.on('error', fail);
+                      return stream;
+                    }
+
+                    function trackResponse(response) {
+                      responses.add(response);
+                      response.on('error', fail);
+                      response.on('aborted', () => fail(new Error(`Download response aborted for ${mod.fileName}`)));
+                      if (settled) response.destroy();
+                      return !settled;
+                    }
+
+                    async function completeDownload(stream) {
+                      if (settled || finishing) return;
+                      finishing = true;
+                      try {
+                        await closeStream(stream);
+                        if (settled) return;
+                        if (mod.checksum && utils.calculateFileChecksum(modPath) !== mod.checksum) {
+                          throw new Error(`Checksum mismatch for ${mod.fileName}`);
                         }
-                      });
-                      response.pipe(file);
-                      file.on('finish', async () => {
-                        file.close();
-                        if (win && win.webContents) {
-                          win.webContents.send('download-progress', {
-                            id: downloadId,
-                            name: modName,
-                            progress: 100,
-                            speed: 0,
-                            completed: true,
-                            completedTime: Date.now(),
-                            error: null,
-                            source: sourceUsed,
-                            statusMessage: `Download Complete: ${modName} downloaded successfully from ${sourceUsed === 'modrinth' ? 'Modrinth' : 'Server'}`
-                          });
-                        }
-                        if (mod.checksum) {
-                          const downloadedChecksum = utils.calculateFileChecksum(modPath);
-                          if (downloadedChecksum !== mod.checksum) {
-                            fs.unlinkSync(modPath);
-                            reject(new Error(`Checksum mismatch for ${mod.fileName}`));
-                            return;
-                          }
-                        }
-                        downloaded.push(mod.fileName);
                         const manifestPath = safeManifestPath(manifestDir, mod.fileName);
                         const installationDate = new Date().toISOString();
                         const manifestData = {
@@ -1722,50 +1572,95 @@ function createMinecraftLauncherHandlers(win) {
                           lastUpdated: installationDate
                         };
                         const meta = await readModMetadataFromJar(modPath).catch(() => null);
+                        if (settled) return;
                         if (meta) {
                           if (!manifestData.projectId) manifestData.projectId = meta.projectId;
                           if (!manifestData.versionNumber) manifestData.versionNumber = meta.versionNumber;
                           if (!manifestData.name) manifestData.name = meta.name;
                         }
                         fs.writeFileSync(manifestPath, JSON.stringify(manifestData, null, 2));
+                        downloaded.push(mod.fileName);
+                        settled = true;
                         resolve();
-                      });
-                      file.on('error', (err) => {
                         if (win && win.webContents) {
                           win.webContents.send('download-progress', {
-                            id: downloadId,
-                            name: modName,
-                            progress: 0,
-                            speed: 0,
-                            completed: false,
-                            error: err.message,
-                            completedTime: Date.now(),
+                            id: downloadId, name: modName, progress: 100, speed: 0,
+                            completed: true, completedTime: Date.now(), error: null,
                             source: sourceUsed,
-                            statusMessage: `Download failed from ${sourceUsed === 'modrinth' ? 'Modrinth' : 'Server'}: ${err.message}`
+                            statusMessage: `Download Complete: ${modName} downloaded successfully from ${sourceUsed === 'modrinth' ? 'Modrinth' : 'Server'}`
                           });
                         }
-                        fs.unlinkSync(modPath);
-                        reject(err);
+                      } catch (error) { fail(error); }
+                    }
+
+                    function receiveDownload(response, stream) {
+                      totalBytes = parseInt(response.headers['content-length'], 10) || 0;
+                      downloadedBytes = 0;
+                      response.on('data', chunk => {
+                        if (settled) return;
+                        downloadedBytes += chunk.length;
+                        const now = Date.now();
+                        if (now - lastProgressUpdate >= 200) {
+                          const progress = totalBytes > 0 ? Math.round((downloadedBytes / totalBytes) * 100) : 0;
+                          const speed = totalBytes > 0 ? downloadedBytes / ((now - (lastProgressUpdate - 200)) / 1000) : 0;
+                          if (win && win.webContents) {
+                            win.webContents.send('download-progress', {
+                              id: downloadId, name: modName, progress, size: totalBytes,
+                              downloaded: downloadedBytes, speed, completed: false,
+                              error: null, source: sourceUsed,
+                              statusMessage: `Downloading from ${sourceUsed === 'modrinth' ? 'Modrinth' : 'Server'}... ${progress}%`
+                            });
+                          }
+                          lastProgressUpdate = now;
+                        }
                       });
-                    } else {
-                      file.close();
-                      fs.unlinkSync(modPath);
-                      reject(new Error(`Failed to download ${mod.fileName}: HTTP ${response.statusCode}`));
+                      stream.once('finish', () => { void completeDownload(stream); });
+                      response.pipe(stream);
                     }
-                  });
-                  request.on('error', (err) => {
-                    file.close();
-                    if (fs.existsSync(modPath)) {
-                      fs.unlinkSync(modPath);
-                    }
-                    reject(err);
-                  });
+
+                    markCurrentServerMutationDirty(clientPath);
+                    const file = trackFile(fs.createWriteStream(modPath));
+                    let request;
+                    try {
+                      request = createGetRequest(downloadUrl, requestOptions, serverInfo, async response => {
+                        try {
+                          if (!trackResponse(response)) return;
+                          if (response.statusCode === 302 || response.statusCode === 301) {
+                            response.resume();
+                            await removePartial();
+                            if (settled) return;
+                            if (!response.headers.location) throw new Error(`Failed to download ${mod.fileName}: missing redirect location`);
+                            const redirectUrl = resolveDownloadRedirectUrl(response.headers.location, downloadUrl, serverInfo);
+                            const redirectOptions = await buildManagementRequestOptions(redirectUrl, serverInfo);
+                            if (settled) return;
+                            const redirectRequest = createGetRequest(redirectUrl, redirectOptions, serverInfo, redirectResponse => {
+                              try {
+                                if (!trackResponse(redirectResponse)) return;
+                                if (redirectResponse.statusCode !== 200) {
+                                  fail(new Error(`Failed to download ${mod.fileName}: HTTP ${redirectResponse.statusCode}`));
+                                  return;
+                                }
+                                markCurrentServerMutationDirty(clientPath);
+                                receiveDownload(redirectResponse, trackFile(fs.createWriteStream(modPath)));
+                              } catch (error) { fail(error); }
+                            });
+                            redirectRequest.on('error', fail);
+                          } else if (response.statusCode === 200) {
+                            receiveDownload(response, file);
+                          } else {
+                            fail(new Error(`Failed to download ${mod.fileName}: HTTP ${response.statusCode}`));
+                          }
+                        } catch (error) { fail(error); }
+                      });
+                    } catch (error) { fail(error); return; }
+                    request.on('error', fail);
                     const requestTimeout = source === 'server' ? SERVER_DOWNLOAD_TIMEOUT_MS : DEFAULT_DOWNLOAD_TIMEOUT_MS;
                     setRequestTimeout(request, requestTimeout, () => {
+                      if (settled) return;
+                      fail(new Error(`Download timeout for ${mod.fileName}`));
                       abortRequest(request);
-                      reject(new Error(`Download timeout for ${mod.fileName}`));
                     });
-                });
+                  });
                 // If we got here, download succeeded
                 break;
               } catch (err) {
@@ -1863,6 +1758,7 @@ function createMinecraftLauncherHandlers(win) {
               // (⬇️  Downloading ${mod.fileName} from: ${mod.downloadUrl})
               const requestOptions = await buildManagementRequestOptions(mod.downloadUrl, serverInfo);
               await new Promise((resolve, reject) => {
+                markCurrentServerMutationDirty(clientPath);
                 const file = fs.createWriteStream(modPath);
                 
                 let downloadedBytes = 0;
@@ -1884,6 +1780,7 @@ function createMinecraftLauncherHandlers(win) {
                     }
                     createGetRequest(redirectUrl, redirectOptions, serverInfo, (redirectResponse) => {
                       if (redirectResponse.statusCode === 200) {
+                        markCurrentServerMutationDirty(clientPath);
                         const file2 = fs.createWriteStream(modPath);
                         
                         // Set up progress tracking for redirect
@@ -2191,9 +2088,11 @@ function createMinecraftLauncherHandlers(win) {
               const manifestPath = path.join(manifestDir, `${modFile}.json`);
               if (!fs.existsSync(manifestPath) && !allowed.has(modFile)) {
                   if (!fs.existsSync(manifestDir)) {
+                    markCurrentServerMutationDirty(clientPath);
                     fs.mkdirSync(manifestDir, { recursive: true });
                   }
                   const installationDate = new Date().toISOString();
+                  markCurrentServerMutationDirty(clientPath);
                   fs.writeFileSync(manifestPath, JSON.stringify({ 
                     fileName: modFile, 
                     source: 'manual', 
@@ -2258,14 +2157,22 @@ function createMinecraftLauncherHandlers(win) {
     // Download shaders or resource packs to client from management server (serverInfo)
     'minecraft-download-assets': async (_e, { clientPath, type, requiredItems = [], serverInfo }) => {
       try {
-        if (!clientPath || !type || !serverInfo) {
+        if (!clientPath || !type) {
           return { success: false, error: 'Invalid parameters' };
         }
 
         const safeClientPath = assertKnownClientPath(clientPath);
         const subdir = normalizeAssetType(type);
+        if (requiredItems.some(item => !item.downloadUrl || !/^https?:\/\//i.test(item.downloadUrl) || isManagementRequestPath(new URL(item.downloadUrl).pathname))) {
+          serverInfo = await acquireLegacyServerInfo(safeClientPath, serverInfo);
+        } else {
+          // Ordinary external content must not inherit an IPC-supplied origin
+          // exemption, token, or TLS configuration.
+          serverInfo = null;
+        }
         const installDir = path.join(safeClientPath, subdir);
         const manifestDir = path.join(safeClientPath, 'minecraft-core-manifests');
+        markCurrentServerMutationDirty(safeClientPath);
         if (!fs.existsSync(installDir)) fs.mkdirSync(installDir, { recursive: true });
         if (!fs.existsSync(manifestDir)) fs.mkdirSync(manifestDir, { recursive: true });
 
@@ -2478,6 +2385,8 @@ function createMinecraftLauncherHandlers(win) {
     },
     
     'minecraft-launch': async (_e, options) => {
+      let managedReservation;
+      let reservationTransferred = false;
       try {        const {
           clientPath,
           minecraftVersion,
@@ -2489,13 +2398,27 @@ function createMinecraftLauncherHandlers(win) {
           serverInfo = null,
           maxMemory = null,
           useProperLauncher = true,
+          strictProperLauncher = false,
           showDebugTerminal = false
         } = options;
+        const safeClientPath = assertKnownClientPath(clientPath);
+        const offlineAuth = resolveOfflineLaunchAuth(options);
+        const authOptions = offlineAuth ? { authMode: 'offline', offlineUsername: offlineAuth.name } : {};
+        if (mainOptions.beginManagedLaunch) managedReservation = await mainOptions.beginManagedLaunch({ clientPath: safeClientPath });
+
+        if (!managedReservation?.authority && strictProperLauncher === true && useProperLauncher !== true) {
+          return {
+            success: false,
+            error: 'Strict proper launch requires the proper launcher',
+            launcherKind: null,
+            fallbackAttempted: false
+          };
+        }
 
         // CRITICAL FIX: Load authentication data for this client path before launching
         // This ensures the launcher has access to auth data even if it wasn't previously loaded
-        try {
-          const loadAuthResult = await launcher.loadAuthData(clientPath);
+        if (!offlineAuth) try {
+          const loadAuthResult = await launcher.loadAuthData(safeClientPath);
           if (!loadAuthResult.success) {
             return { 
               success: false, 
@@ -2509,22 +2432,42 @@ function createMinecraftLauncherHandlers(win) {
           };
         }
 
+        if (managedReservation?.authority) {
+          reservationTransferred = true;
+          const result = await launcher.launchMinecraftProper({ clientPath: safeClientPath, maxMemory, showDebugTerminal, ...authOptions }, managedReservation);
+          return { ...result, launcherKind: 'proper', fallbackAttempted: false };
+        }
+
         // CRITICAL FIX: Only add server to servers.dat on FIRST launch ever
         // After that, never touch servers.dat or options.txt again so user modifications are preserved
-        const serversInitializedFile = path.join(clientPath, '.servers-initialized');
+        const serversInitializedFile = path.join(safeClientPath, '.servers-initialized');
         if (!fs.existsSync(serversInitializedFile)) {
           // First time launch - add server entry
-        await ensureServersDat(
-          clientPath,
-          serverIp,
-          managementPort,
-          clientName || 'Minecraft Server',
-          serverPort,
-            false, // Don't preserve - we want to add our server on first launch
-            serverInfo?.sessionToken || null,
-            serverInfo?.serverProtocol || 'https',
-            serverInfo?.managementCertFingerprint || null
-          );
+          let prepared;
+          let managementInfo;
+          const readController = new AbortController();
+          try {
+            if (!serverPort && managementPort) {
+              managementInfo = await acquireLegacyServerInfo(safeClientPath, serverInfo, { deadline: Date.now() + 30000, controller: readController });
+              const registered = registeredManagementContexts.get(managementInfo);
+              prepared = { agent: registered.agent, assertCurrent: registered.context.assertCurrent,
+                deadline: registered.deadline, attemptDeadline: registered.attemptDeadline, signal: registered.signal };
+            }
+            markCurrentServerMutationDirty(safeClientPath);
+            const serversResult = await ensureServersDat(
+              safeClientPath,
+              managementInfo?.serverIp || serverIp,
+              managementInfo?.serverPort || managementPort,
+              clientName || 'Minecraft Server',
+              serverPort,
+              false, // Don't preserve - we want to add our server on first launch
+              prepared ? registeredManagementContexts.get(managementInfo).context.sessionToken : null,
+              managementInfo?.serverProtocol || 'https',
+              prepared ? registeredManagementContexts.get(managementInfo).context.managementCertFingerprint : null,
+              prepared
+            );
+            if (!serversResult.success) throw new Error(serversResult.error || 'Failed to prepare server list');
+          } finally { readController.abort(); }
           
           // Create flag file to indicate servers.dat has been initialized
           fs.writeFileSync(serversInitializedFile, JSON.stringify({
@@ -2535,13 +2478,19 @@ function createMinecraftLauncherHandlers(win) {
           }), 'utf8');
         }
         // If flag file exists, never touch servers.dat again - user modifications are preserved
+
+        // Launch preparation can extract natives, repair profiles, and refresh saved auth.
+        markCurrentServerMutationDirty(safeClientPath);
         
+        let properLaunchFailed = false;
         if (useProperLauncher) {
           const loaderType = serverInfo?.loaderType || serverInfo?.loader || (serverInfo?.fabric ? 'fabric' : 'vanilla');
           const loaderVersion = serverInfo?.loaderVersion || serverInfo?.fabric || null;
           
+          reservationTransferred = true;
           const properResult = await launcher.launchMinecraftProper({
-            clientPath,
+            ...authOptions,
+            clientPath: safeClientPath,
             minecraftVersion,
             serverIp,
             serverPort: parseInt(serverPort),
@@ -2551,13 +2500,23 @@ function createMinecraftLauncherHandlers(win) {
             loaderType,
             loaderVersion,
             showDebugTerminal
-          });
-          if (properResult.success || loaderType === 'forge') {
-            return properResult;
+          }, managedReservation);
+          const explicitProperResult = {
+            ...properResult,
+            launcherKind: 'proper',
+            fallbackAttempted: false
+          };
+          if (properResult.success || loaderType === 'forge' || strictProperLauncher === true) {
+            return explicitProperResult;
           }
+          properLaunchFailed = true;
         }
-          const result = await launcher.launchMinecraft({
-          clientPath,
+        // A failed proper attempt owns its reservation until pre-spawn abort or
+        // exact child close. A fallback must reacquire, never force its release.
+        reservationTransferred = true;
+        const result = await launcher.launchMinecraft({
+          ...authOptions,
+          clientPath: safeClientPath,
           minecraftVersion,
           serverIp,
           serverPort: parseInt(serverPort),
@@ -2565,10 +2524,16 @@ function createMinecraftLauncherHandlers(win) {
           serverInfo,
           maxMemory,
           showDebugTerminal
-        });
-        return result;
+        }, properLaunchFailed ? undefined : managedReservation);
+        return {
+          ...result,
+          launcherKind: 'legacy',
+          fallbackAttempted: properLaunchFailed
+        };
       } catch (error) {
         return { success: false, error: error.message };
+      } finally {
+        if (managedReservation && !reservationTransferred) await managedReservation.abortBeforeSpawn();
       }
     },
     
@@ -3423,7 +3388,9 @@ function createMinecraftLauncherHandlers(win) {
     },
     'minecraft-check-client': async (_e, { clientPath, minecraftVersion, requiredMods = [], serverInfo = null }) => {
       try {
-        const result = await launcher.checkMinecraftClient(clientPath, minecraftVersion, { requiredMods, serverInfo });
+        const result = await launcher.checkMinecraftClient(
+          assertKnownClientPath(clientPath), minecraftVersion, { requiredMods, serverInfo }
+        );
         return { success: true, ...result };
       } catch (error) {
         return { success: false, error: error.message };
@@ -3432,7 +3399,9 @@ function createMinecraftLauncherHandlers(win) {
 
     'minecraft-check-client-sync': async (_e, { clientPath, minecraftVersion, requiredMods = [], serverInfo = null }) => {
       try {
-        const result = await launcher.checkMinecraftClient(clientPath, minecraftVersion, { requiredMods, serverInfo });
+        const result = await launcher.checkMinecraftClient(
+          assertKnownClientPath(clientPath), minecraftVersion, { requiredMods, serverInfo }
+        );
         return { success: true, ...result };
       } catch (error) {
         return { success: false, error: error.message };
@@ -3441,6 +3410,7 @@ function createMinecraftLauncherHandlers(win) {
     
     'minecraft-download-client': async (_e, { clientPath, minecraftVersion, requiredMods = [], serverInfo = null }) => {
       try {
+        const safeClientPath = assertKnownClientPath(clientPath);
         const downloadOptions = { 
           requiredMods, 
           serverInfo 
@@ -3450,7 +3420,8 @@ function createMinecraftLauncherHandlers(win) {
           downloadOptions.serverIp = serverInfo.serverIp;
         }
         
-        const result = await launcher.downloadMinecraftClientSimple(clientPath, minecraftVersion, downloadOptions);
+        markCurrentServerMutationDirty(safeClientPath);
+        const result = await launcher.downloadMinecraftClientSimple(safeClientPath, minecraftVersion, downloadOptions);
         return result;
       } catch (error) {
         return { success: false, error: error.message };
@@ -3459,7 +3430,9 @@ function createMinecraftLauncherHandlers(win) {
     
     'minecraft-clear-client': async (_e, { clientPath, minecraftVersion }) => {
       try {
-        const result = await launcher.clearMinecraftClient(assertKnownClientPath(clientPath), minecraftVersion);
+        const safeClientPath = assertKnownClientPath(clientPath);
+        markCurrentServerMutationDirty(safeClientPath);
+        const result = await launcher.clearMinecraftClient(safeClientPath, minecraftVersion);
         return result;
       } catch (error) {
         return { success: false, error: error.message };
@@ -3468,7 +3441,9 @@ function createMinecraftLauncherHandlers(win) {
 
     'minecraft-clear-client-full': async (_e, { clientPath, minecraftVersion }) => {
       try {
-        const result = await launcher.clearMinecraftClientFull(assertKnownClientPath(clientPath), minecraftVersion);
+        const safeClientPath = assertKnownClientPath(clientPath);
+        markCurrentServerMutationDirty(safeClientPath);
+        const result = await launcher.clearMinecraftClientFull(safeClientPath, minecraftVersion);
         return result;
       } catch (error) {
         return { success: false, error: error.message };
@@ -3477,7 +3452,9 @@ function createMinecraftLauncherHandlers(win) {
 
     'minecraft-clear-assets': async (_e, { clientPath }) => {
       try {
-        const result = await launcher.clearAssets(assertKnownClientPath(clientPath));
+        const safeClientPath = assertKnownClientPath(clientPath);
+        markCurrentServerMutationDirty(safeClientPath);
+        const result = await launcher.clearAssets(safeClientPath);
         return result;
       } catch (error) {
         return { success: false, error: error.message };
@@ -3507,6 +3484,7 @@ function createMinecraftLauncherHandlers(win) {
         
         if (enabled) {
           if (fs.existsSync(disabledModPath)) {
+            markCurrentServerMutationDirty(safeClientPath);
             fs.renameSync(disabledModPath, modPath);
             utils.invalidateFileChecksumCache(disabledModPath);
             utils.invalidateFileChecksumCache(modPath);
@@ -3520,6 +3498,7 @@ function createMinecraftLauncherHandlers(win) {
           }
         } else {
           if (fs.existsSync(modPath)) {
+            markCurrentServerMutationDirty(safeClientPath);
             fs.renameSync(modPath, disabledModPath);
             utils.invalidateFileChecksumCache(modPath);
             utils.invalidateFileChecksumCache(disabledModPath);
@@ -3552,6 +3531,7 @@ function createMinecraftLauncherHandlers(win) {
 
         if (enabled) {
           if (fs.existsSync(disabledPath)) {
+            markCurrentServerMutationDirty(safeClientPath);
             fs.renameSync(disabledPath, filePath);
             return { success: true, action: 'enabled' };
           } else if (fs.existsSync(filePath)) {
@@ -3561,6 +3541,7 @@ function createMinecraftLauncherHandlers(win) {
           }
         } else {
           if (fs.existsSync(filePath)) {
+            markCurrentServerMutationDirty(safeClientPath);
             fs.renameSync(filePath, disabledPath);
             return { success: true, action: 'disabled' };
           } else if (fs.existsSync(disabledPath)) {
@@ -3588,6 +3569,9 @@ function createMinecraftLauncherHandlers(win) {
         const disabledPath = safeFilePath(dir, `${safeFileName}.disabled`, 'disabled asset file name', { allowedExtensions: ['.zip.disabled'] });
 
         let deleted = false;
+        if (fs.existsSync(filePath) || fs.existsSync(disabledPath)) {
+          markCurrentServerMutationDirty(safeClientPath);
+        }
         if (fs.existsSync(filePath)) { fs.unlinkSync(filePath); deleted = true; }
         if (fs.existsSync(disabledPath)) { fs.unlinkSync(disabledPath); deleted = true; }
         return deleted ? { success: true, action: 'deleted' } : { success: false, error: 'File not found' };
@@ -3609,6 +3593,9 @@ function createMinecraftLauncherHandlers(win) {
         const disabledModPath = safeFilePath(modsDir, `${safeFileName}.disabled`, 'disabled mod file name', { allowedExtensions: ['.jar.disabled'] });
 
         let deleted = false;
+        if (fs.existsSync(modPath) || fs.existsSync(disabledModPath)) {
+          markCurrentServerMutationDirty(safeClientPath);
+        }
         if (fs.existsSync(modPath)) {
           fs.unlinkSync(modPath);
           utils.invalidateFileChecksumCache(modPath);
@@ -3637,8 +3624,9 @@ function createMinecraftLauncherHandlers(win) {
           return { success: false, error: 'Client path is required' };
         }
 
-        const modsDir = path.join(clientPath, 'mods');
-        const manifestDir = path.join(clientPath, 'minecraft-core-manifests');
+        const safeClientPath = assertKnownClientPath(clientPath);
+        const modsDir = path.join(safeClientPath, 'mods');
+        const manifestDir = path.join(safeClientPath, 'minecraft-core-manifests');
 
         if (!fs.existsSync(modsDir)) {
           return { success: true, removed: [] };
@@ -3656,6 +3644,7 @@ function createMinecraftLauncherHandlers(win) {
           const base = file.replace('.disabled', '');
           if (!allowed.has(base)) {
             const filePath = path.join(modsDir, file);
+            markCurrentServerMutationDirty(safeClientPath);
             fs.unlinkSync(filePath);
             utils.invalidateFileChecksumCache(filePath);
             modAnalysisUtils.invalidateMetadataCache(filePath);
@@ -3679,8 +3668,9 @@ function createMinecraftLauncherHandlers(win) {
           return { success: false, error: 'Client path and mods to remove are required' };
         }
 
-        const modsDir = path.join(clientPath, 'mods');
-        const manifestDir = path.join(clientPath, 'minecraft-core-manifests');
+        const safeClientPath = assertKnownClientPath(clientPath);
+        const modsDir = path.join(safeClientPath, 'mods');
+        const manifestDir = path.join(safeClientPath, 'minecraft-core-manifests');
         const successfullyRemovedMods = [];
 
         if (!fs.existsSync(modsDir)) {
@@ -3700,6 +3690,7 @@ function createMinecraftLauncherHandlers(win) {
             if (targetFile) {
               const actualPath = path.join(modsDir, targetFile);
 
+              markCurrentServerMutationDirty(safeClientPath);
               fs.unlinkSync(actualPath);
               removed = true;
 

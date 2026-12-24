@@ -1,0 +1,28 @@
+This Windows alpha lets you install a personal modpack and change its mods.
+You can also create regular profiles, manage content and host a server.
+Sign in with a Microsoft account that owns Java Edition to play or join.
+
+1. Extract the ZIP and open minecraft-core.exe. This build is unsigned.
+2. Choose Play Minecraft > Install a modpack. Pick a Modrinth release,
+   a GitHub release or a local .mrpack or MultiMC ZIP. Check the name
+   and folder, choose any optional files and select Install modpack.
+3. Open Content > Mods. Use Browse or drop in a JAR to add a mod. Use
+   Library to search, disable, enable or delete mods. Edits stay in this
+   profile. You can install and edit the pack before signing in.
+4. For a regular profile, choose Play Minecraft, pick a version or keep
+   the suggested release and select Create profile. Vanilla is the default.
+   After sign-in, Install & play opens Minecraft at the main menu.
+5. To add another profile, use Core Launcher > Add profile or server.
+   Join a server is for a Core Launcher invite. Keep invites private.
+6. To host, choose Set up a server. Create a server, install a modpack or
+   open an existing server. Keep Online Mode on.
+
+New games go in %LOCALAPPDATA%\Core Launcher Alpha\Clients or Servers.
+Change picks a parent folder. Core creates a subfolder using the name you
+enter. Open existing uses a folder in place. Back up existing worlds first.
+The alpha saves settings in %APPDATA%\Core Launcher Alpha and uses manual
+updates. Existing profiles and game directories stay where they are.
+
+Report a bug at https://github.com/zXord/Minecraft-Core/issues
+Include the alpha number and steps to reproduce. Keep emails, invites,
+sign-in links, access tokens and unedited logs out of public reports.

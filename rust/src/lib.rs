@@ -1,0 +1,26 @@
+//! Core Launcher desktop services.
+pub mod archive;
+pub mod auth;
+pub mod backup;
+pub mod catalog;
+pub mod client;
+pub mod control;
+#[cfg(feature = "desktop")]
+pub mod desktop;
+pub mod diagnostics;
+pub mod install;
+pub mod job;
+pub mod management;
+pub mod mods;
+pub mod net;
+pub mod packs;
+pub mod panel;
+pub mod players;
+pub mod process;
+pub mod profile;
+pub mod properties;
+pub mod runtime;
+pub mod schedule;
+pub mod storage;
+pub mod transaction;
+pub mod update;

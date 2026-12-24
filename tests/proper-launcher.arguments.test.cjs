@@ -7,6 +7,19 @@ const {
   expandVersionArguments
 } = require('../electron/services/minecraft-launcher/proper-launcher.cjs');
 
+test('proper argument substitutions distinguish offline identity from Microsoft accounts', () => {
+  const options = { clientPath: 'fixture-client', minecraftVersion: '1.20.1', authData: {
+    authMode: 'offline', name: 'Steve', uuid: '5627dd98-e6be-3c21-b8a8-e92344183641', access_token: '0', userType: 'legacy'
+  } };
+  const replacements = buildLaunchReplacements(options);
+  for (const key of ['auth_userType', 'auth_user_type', 'user_type']) assert.equal(replacements[key], 'legacy');
+  assert.equal(replacements.auth_access_token, '0');
+  assert.equal(replacements.auth_player_name, 'Steve');
+  const microsoft = buildLaunchReplacements({ ...options, authData: { name: 'RealAccount', access_token: 'real-token' } });
+  assert.equal(microsoft.user_type, 'msa');
+  assert.equal(microsoft.auth_access_token, 'real-token');
+});
+
 test('proper launcher replacements include the Forge library directory token', () => {
   const clientPath = path.join('C:', 'Minecraft', 'Client');
   const replacements = buildLaunchReplacements({

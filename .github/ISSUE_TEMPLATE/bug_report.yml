@@ -1,0 +1,28 @@
+name: Report a bug in Core Launcher
+description: Tell zXord what went wrong and how to reproduce it.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This report is public.** Leave out email addresses, sign-in links, codes, tokens, invites and private server addresses. Check screenshots for personal details. Please keep full logs private.
+  - type: input
+    id: version
+    attributes:
+      label: Launcher and Windows versions
+      description: Find the launcher version in App settings → Updates.
+      placeholder: Core Launcher 26.12.1 on Windows 11
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do?
+      description: If this involved a mod or modpack, mention its public name, Minecraft version and loader.
+      placeholder: Open Content → Mods → Browse, search for a project and click Versions.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include a short error message if it is safe to share.
+    validations:
+      required: true

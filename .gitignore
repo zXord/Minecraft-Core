@@ -11,11 +11,17 @@ node_modules
 dist
 dist-ssr
 *.local
+playwright-report/
+test-results/
 
 # Build artifacts
+/target/
 build/*.exe
 build/*.msi
 build/*.ico
+native/**/bin/
+native/**/obj/
+.tmp/
 
 # Auto-generated build files
 electron/logger-window.html
@@ -44,3 +50,6 @@ Minecraft Core/
 
 # Personal planning and documentation
 personal/
+
+# The personal modpack walkthrough is part of the Rust test suite.
+!/rust/src/desktop/setup/walkthrough/standalone/personal/

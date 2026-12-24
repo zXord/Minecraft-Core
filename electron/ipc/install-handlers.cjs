@@ -2,8 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const {
-  downloadMinecraftServer,
-  installFabric
+  downloadMinecraftServer
 } = require('../services/download-manager.cjs');
 const { ServerJavaManager } = require('../services/server-java-manager.cjs');
 const { getLoggerHandlers } = require('./logger-handlers.cjs');
@@ -15,10 +14,35 @@ const {
   installServerLoader,
   getLoaderVersions,
   normalizeLoader: normalizeLoaderName,
-  getForgeRuntimeHealthIssues
+  getForgeRuntimeHealthIssues,
+  hasPreparedRuntimeMetadata,
+  inspectPreparedRuntime,
+  isNeoForgeDowngradeGuardJar,
+  validatePreparedRuntime
 } = require('../services/loader-install-service.cjs');
 
 const logger = getLoggerHandlers();
+
+const MODPACK_RUNTIME_CHANGED = 'Modpack runtime files changed - use Modpack Verify and Repair';
+
+// Reads the app-recorded runtime (.minecraft-core-state/runtime.json). v26.6.1 never writes that
+// record, so its servers always get null here. A record that is present but no longer validates
+// (for example after v26.6.1's Repair or Version Updater rewrote a recorded runtime file) is
+// reported as changed instead of thrown, so health can say how to recover.
+function inspectRecordedRuntime(targetPath) {
+  try {
+    return { preparedRuntime: inspectPreparedRuntime(targetPath), runtimeChanged: false };
+  } catch (error) {
+    if (error?.code !== 'RUNTIME_INCOMPLETE' && error?.code !== 'UNSUPPORTED_LOADER') throw error;
+    return { preparedRuntime: null, runtimeChanged: true };
+  }
+}
+
+function modpackRuntimeChangedError() {
+  const error = new Error(MODPACK_RUNTIME_CHANGED);
+  error.code = 'RUNTIME_INCOMPLETE';
+  return error;
+}
 
 async function ensureServerJavaReady(win, targetPath, mcVersion) {
   const serverJavaManager = new ServerJavaManager(targetPath);
@@ -118,30 +142,74 @@ async function getLoaderHealthIssues(targetPath, loader, loaderVersion = null, m
     return [...issues, ...runtimeIssues];
   }
 
+  if (loader === 'neoforge' || loader === 'quilt') {
+    // v26.6.1 checked nothing for these loaders, and the servers it labelled with them (from file
+    // names) have no runtime record. As there, only server.jar and Java are checked, so Repair never
+    // installs a loader over them. A runtime record, or a NeoForge downgrade guard jar whose record
+    // was lost, is still checked against the exact runtime.
+    if (!hasPreparedRuntimeMetadata(targetPath) &&
+        !(loader === 'neoforge' && isNeoForgeDowngradeGuardJar(path.join(targetPath, 'server.jar')))) {
+      return [];
+    }
+    if (!minecraftVersion || !loaderVersion) return [`${loader === 'neoforge' ? 'NeoForge' : 'Quilt'} runtime identity`];
+    try {
+      const manager = new ServerJavaManager(targetPath);
+      const requirements = await manager.getJavaRequirementsForMinecraft(minecraftVersion);
+      validatePreparedRuntime(targetPath, {
+        minecraftVersion,
+        loaderFamily: loader,
+        loaderVersion,
+        javaMajor: requirements.requiredJavaVersion,
+        os: 'win32',
+        architecture: 'x64'
+      });
+      return [];
+    } catch {
+      return [`${loader === 'neoforge' ? 'NeoForge' : 'Quilt'} runtime`];
+    }
+  }
+
   return [];
 }
 
 async function buildHealthReport(targetPath) {
+  const { preparedRuntime, runtimeChanged } = inspectRecordedRuntime(targetPath);
+  if (runtimeChanged) {
+    // The recorded runtime cannot be trusted, and the legacy loader and server.jar checks below
+    // would suggest repairs that rewrite recorded files. Modpack Verify and Repair is the way back,
+    // so it is the only item reported.
+    return {
+      loader: null,
+      loaderVersion: null,
+      managedRuntime: false,
+      runtimeChanged: true,
+      minecraftVersion: null,
+      missing: [MODPACK_RUNTIME_CHANGED]
+    };
+  }
   const config = readServerConfig(targetPath, getDefaultServerConfig()) || {};
-  const loader = resolveEffectiveLoader(targetPath, config);
-  const loaderVersion = resolveEffectiveLoaderVersion(targetPath, loader, config);
+  const loader = preparedRuntime?.runtime.loaderFamily || resolveEffectiveLoader(targetPath, config);
+  const loaderVersion = preparedRuntime?.runtime.loaderVersion || resolveEffectiveLoaderVersion(targetPath, loader, config);
+  const minecraftVersion = preparedRuntime?.runtime.minecraftVersion || config.version || null;
   const missing = [];
 
-  if (!fs.existsSync(path.join(targetPath, 'server.jar'))) {
+  if (!preparedRuntime && !fs.existsSync(path.join(targetPath, 'server.jar'))) {
     missing.push('server.jar');
   }
 
-  missing.push(...await getLoaderHealthIssues(targetPath, loader, loaderVersion, config.version));
+  if (!preparedRuntime) {
+    missing.push(...await getLoaderHealthIssues(targetPath, loader, loaderVersion, minecraftVersion));
+  }
 
-  if (config.version) {
+  if (minecraftVersion) {
     try {
       const serverJavaManager = new ServerJavaManager(targetPath);
-      const javaRequirements = await serverJavaManager.getJavaRequirementsForMinecraft(config.version);
+      const javaRequirements = await serverJavaManager.getJavaRequirementsForMinecraft(minecraftVersion);
       if (javaRequirements.needsDownload) {
         missing.push(
           javaRequirements.installationState === 'broken'
-            ? `Java ${javaRequirements.requiredJavaVersion} runtime is broken (for Minecraft ${config.version})`
-            : `Java ${javaRequirements.requiredJavaVersion} (for Minecraft ${config.version})`
+            ? `Java ${javaRequirements.requiredJavaVersion} runtime is broken (for Minecraft ${minecraftVersion})`
+            : `Java ${javaRequirements.requiredJavaVersion} (for Minecraft ${minecraftVersion})`
         );
       }
     } catch {
@@ -152,6 +220,9 @@ async function buildHealthReport(targetPath) {
   return {
     loader,
     loaderVersion,
+    managedRuntime: Boolean(preparedRuntime),
+    runtimeChanged: false,
+    minecraftVersion,
     missing
   };
 }
@@ -400,9 +471,11 @@ function createInstallHandlers(win) {
         }
 
         let javaPath = null;
+        let javaMajor = null;
         if (effectiveLoader !== 'vanilla') {
           const javaInfo = await ensureServerJavaReady(win, targetPath, mcVersion);
           javaPath = javaInfo.javaPath;
+          javaMajor = javaInfo.javaRequirements.requiredJavaVersion;
         }
 
         const result = await installServerLoader({
@@ -411,6 +484,7 @@ function createInstallHandlers(win) {
           loader: effectiveLoader,
           loaderVersion: effectiveLoaderVersion,
           javaPath,
+          javaMajor,
           logChannel: 'install-log',
           progressChannel: effectiveLoader === 'fabric' ? 'fabric-install-progress' : 'loader-install-progress'
         });
@@ -441,7 +515,7 @@ function createInstallHandlers(win) {
           win.webContents.send('install-error', err.message);
         }
 
-        return { success: false, error: err.message };
+        return { success: false, error: err.message, code: err.code || 'LOADER_INSTALL_FAILED' };
       }
     },
 
@@ -556,19 +630,32 @@ function createInstallHandlers(win) {
           throw new Error('Invalid Minecraft version');
         }
 
-        const effectiveLoader = resolveEffectiveLoader(targetPath, payload);
-        const effectiveLoaderVersion = resolveEffectiveLoaderVersion(targetPath, effectiveLoader, {
-          loader,
-          loaderVersion,
-          fabricVersion
-        });
         const repairedItems = [];
         const report = await buildHealthReport(targetPath);
-        const loaderIssues = await getLoaderHealthIssues(targetPath, effectiveLoader, effectiveLoaderVersion, mcVersion);
+        if (report.runtimeChanged) {
+          // Refuse the whole repair before any Java, server.jar or loader work: the v26.6.1-era
+          // installers would rewrite recorded runtime files, and Modpack Verify and Repair has to
+          // restore them first.
+          throw modpackRuntimeChangedError();
+        }
+        const effectiveLoader = report.managedRuntime
+          ? report.loader
+          : resolveEffectiveLoader(targetPath, payload);
+        const effectiveLoaderVersion = report.managedRuntime
+          ? report.loaderVersion
+          : resolveEffectiveLoaderVersion(targetPath, effectiveLoader, {
+              loader,
+              loaderVersion,
+              fabricVersion
+            });
+        const effectiveMinecraftVersion = report.managedRuntime ? report.minecraftVersion : mcVersion;
+        const loaderIssues = report.managedRuntime
+          ? []
+          : await getLoaderHealthIssues(targetPath, effectiveLoader, effectiveLoaderVersion, effectiveMinecraftVersion);
         const needsServerJar = report.missing.includes('server.jar');
 
         const serverJavaManager = new ServerJavaManager(targetPath);
-        let javaRequirements = await serverJavaManager.getJavaRequirementsForMinecraft(mcVersion);
+        let javaRequirements = await serverJavaManager.getJavaRequirementsForMinecraft(effectiveMinecraftVersion);
         const needsJava = javaRequirements.needsDownload;
 
         if (!needsJava && !needsServerJar && loaderIssues.length === 0) {
@@ -583,7 +670,7 @@ function createInstallHandlers(win) {
             win.webContents.send('repair-log', `🔧 Installing Java ${javaRequirements.requiredJavaVersion}...`);
           }
 
-          const javaReady = await ensureServerJavaReady(win, targetPath, mcVersion);
+          const javaReady = await ensureServerJavaReady(win, targetPath, effectiveMinecraftVersion);
           javaRequirements = javaReady.javaRequirements;
           repairedItems.push(`Java ${javaRequirements.requiredJavaVersion}`);
 
@@ -596,7 +683,7 @@ function createInstallHandlers(win) {
           if (win && win.webContents) {
             win.webContents.send('repair-log', '🔧 Repairing server.jar...');
           }
-          await downloadMinecraftServer(mcVersion, targetPath, 'repair-progress');
+          await downloadMinecraftServer(effectiveMinecraftVersion, targetPath, 'repair-progress');
           repairedItems.push('server.jar');
 
           if (win && win.webContents) {
@@ -613,13 +700,14 @@ function createInstallHandlers(win) {
             win.webContents.send('repair-log', `🔧 Repairing ${effectiveLoader} runtime...`);
           }
 
-          const javaReady = await ensureServerJavaReady(win, targetPath, mcVersion);
+          const javaReady = await ensureServerJavaReady(win, targetPath, effectiveMinecraftVersion);
           await installServerLoader({
             targetPath,
-            minecraftVersion: mcVersion,
+            minecraftVersion: effectiveMinecraftVersion,
             loader: effectiveLoader,
             loaderVersion: effectiveLoaderVersion,
             javaPath: javaReady.javaPath,
+            javaMajor: javaReady.javaRequirements.requiredJavaVersion,
             logChannel: 'repair-log',
             progressChannel: 'repair-progress'
           });

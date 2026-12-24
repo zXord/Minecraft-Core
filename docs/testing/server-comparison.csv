@@ -1,0 +1,58 @@
+pack,version,order,app,mode,java,max_heap,mc,loader,server_mods,files,archive_s,prep_s,boot_s,ready_s,minecraft_done_log_s,run_through_stop_s,stopped,core_benchmark_sha256
+Adrenaline,MXo2uAuA,1,mrpack-install,Standard,provided,4 GiB,1.21.1,0.20.1,19,26,0.950,4.837,26.397,31.234,3.891,32.268,true,
+Adrenaline,MXo2uAuA,2,Minecraft Core,Standard,provided,4 GiB,1.21.1,0.20.1,19,26,0.844,6.034,20.864,26.898,4.493,31.052,true,91e5a81ef556e9fc87f340c3432fc19eeb3ca777a892f0e7500f04d0219d1345
+Adrenaline,MXo2uAuA,3,ATLauncher,Standard,provided,4 GiB,1.21.1,0.20.1,19,26,0.774,17.213,20.670,37.883,4.418,38.882,true,
+Adrenaline,MXo2uAuA,4,ATLauncher,Standard,provided,4 GiB,1.21.1,0.20.1,19,26,0.738,17.212,20.865,38.077,4.447,39.206,true,
+Adrenaline,MXo2uAuA,5,mrpack-install,Standard,provided,4 GiB,1.21.1,0.20.1,19,26,0.763,4.491,24.009,28.500,3.924,29.463,true,
+Adrenaline,MXo2uAuA,6,Minecraft Core,Standard,provided,4 GiB,1.21.1,0.20.1,19,26,0.678,6.379,21.659,28.038,3.839,32.359,true,91e5a81ef556e9fc87f340c3432fc19eeb3ca777a892f0e7500f04d0219d1345
+Adrenaline,MXo2uAuA,7,Minecraft Core,Standard,provided,4 GiB,1.21.1,0.20.1,19,26,0.768,6.341,20.174,26.515,3.484,30.734,true,91e5a81ef556e9fc87f340c3432fc19eeb3ca777a892f0e7500f04d0219d1345
+Adrenaline,MXo2uAuA,8,ATLauncher,Standard,provided,4 GiB,1.21.1,0.20.1,19,26,0.704,17.247,21.115,38.362,4.510,39.386,true,
+Adrenaline,MXo2uAuA,9,mrpack-install,Standard,provided,4 GiB,1.21.1,0.20.1,19,26,0.696,4.429,26.356,30.785,3.762,31.860,true,
+Cobblemon,YQpPe5Iu,1,Minecraft Core,Tutorial included,provided,8 GiB,1.21.1,0.20.1,34,2471,3.489,14.202,37.621,51.823,6.169,57.487,true,e8f1a33b2de0063d9a0daaba5ab4c5303b1fff74869b7cadbc610aed42f90819
+Cobblemon,YQpPe5Iu,2,ATLauncher,Tutorial included,provided,8 GiB,1.21.1,0.20.1,34,2472,2.768,34.859,38.485,73.344,7.988,79.144,true,
+Cobblemon,YQpPe5Iu,3,mrpack-install,Tutorial included,provided,8 GiB,1.21.1,0.20.1,34,2472,3.024,29.710,41.065,70.775,5.051,72.740,true,
+Cobblemon,YQpPe5Iu,4,mrpack-install,Tutorial included,provided,8 GiB,1.21.1,0.20.1,34,2472,3.498,30.651,40.219,70.870,5.668,72.775,true,
+Cobblemon,YQpPe5Iu,5,Minecraft Core,Tutorial included,provided,8 GiB,1.21.1,0.20.1,34,2471,4.562,23.654,37.608,61.262,6.414,66.985,true,e8f1a33b2de0063d9a0daaba5ab4c5303b1fff74869b7cadbc610aed42f90819
+Cobblemon,YQpPe5Iu,6,ATLauncher,Tutorial included,provided,8 GiB,1.21.1,0.20.1,34,2472,3.015,34.963,32.550,67.513,5.806,73.261,true,
+Cobblemon,YQpPe5Iu,7,ATLauncher,Tutorial included,provided,8 GiB,1.21.1,0.20.1,34,2472,2.692,32.563,37.430,69.993,6.438,76.411,true,
+Cobblemon,YQpPe5Iu,8,mrpack-install,Tutorial included,provided,8 GiB,1.21.1,0.20.1,34,2472,3.258,31.432,46.305,77.737,7.270,80.101,true,
+Cobblemon,YQpPe5Iu,9,Minecraft Core,Tutorial included,provided,8 GiB,1.21.1,0.20.1,34,2471,4.153,15.167,46.460,61.627,7.180,67.852,true,e8f1a33b2de0063d9a0daaba5ab4c5303b1fff74869b7cadbc610aed42f90819
+Better MC,OdTbhRit,1,ATLauncher,Matched exclusions,provided,8 GiB,1.21.1,0.16.14,225,1090,2.110,50.550,48.142,98.692,12.224,102.088,true,
+Better MC,OdTbhRit,2,Minecraft Core,Matched exclusions,provided,8 GiB,1.21.1,0.16.14,225,1090,3.310,19.043,49.304,68.347,13.774,73.431,true,91e5a81ef556e9fc87f340c3432fc19eeb3ca777a892f0e7500f04d0219d1345
+Better MC,OdTbhRit,3,mrpack-install,Matched exclusions,provided,8 GiB,1.21.1,0.16.14,225,1090,3.036,32.032,51.257,83.289,11.905,85.262,true,
+Better MC,OdTbhRit,4,Minecraft Core,Matched exclusions,provided,8 GiB,1.21.1,0.16.14,225,1090,2.820,31.840,47.443,79.283,10.611,84.308,true,91e5a81ef556e9fc87f340c3432fc19eeb3ca777a892f0e7500f04d0219d1345
+Better MC,OdTbhRit,5,mrpack-install,Matched exclusions,provided,8 GiB,1.21.1,0.16.14,225,1090,2.233,37.575,51.444,89.019,10.459,91.206,true,
+Better MC,OdTbhRit,6,ATLauncher,Matched exclusions,provided,8 GiB,1.21.1,0.16.14,225,1090,2.338,41.635,48.914,90.549,13.014,93.819,true,
+Better MC,OdTbhRit,7,mrpack-install,Matched exclusions,provided,8 GiB,1.21.1,0.16.14,225,1090,2.018,27.185,53.976,81.161,12.890,83.497,true,
+Better MC,OdTbhRit,8,ATLauncher,Matched exclusions,provided,8 GiB,1.21.1,0.16.14,225,1090,1.661,39.164,51.684,90.848,15.935,94.039,true,
+Better MC,OdTbhRit,9,Minecraft Core,Matched exclusions,provided,8 GiB,1.21.1,0.16.14,225,1090,2.946,22.446,47.049,69.495,11.335,74.484,true,91e5a81ef556e9fc87f340c3432fc19eeb3ca777a892f0e7500f04d0219d1345
+Prominence II,yeYyzK5M,1,ATLauncher,Matched fixes and local quests,provided,8 GiB,1.20.1,0.19.5,380,7895,17.266,144.954,99.853,244.807,34.042,255.224,true,
+Prominence II,yeYyzK5M,2,mrpack-install,Matched fixes and local quests,provided,8 GiB,1.20.1,0.19.5,380,7895,7.286,105.497,106.310,211.807,38.879,216.753,true,
+Prominence II,yeYyzK5M,3,Minecraft Core,Matched fixes and local quests,provided,8 GiB,1.20.1,0.19.5,380,7895,10.954,51.186,93.652,144.838,31.541,161.494,true,fca45e18fc1134355ef45cd0033c4424c43529c82042a3fe075eec628d90ad2b
+Prominence II,yeYyzK5M,4,mrpack-install,Matched fixes and local quests,provided,8 GiB,1.20.1,0.19.5,380,7895,8.874,93.077,90.615,183.692,27.503,203.469,true,
+Prominence II,yeYyzK5M,5,Minecraft Core,Matched fixes and local quests,provided,8 GiB,1.20.1,0.19.5,380,7895,11.078,52.306,91.956,144.262,33.157,161.217,true,fca45e18fc1134355ef45cd0033c4424c43529c82042a3fe075eec628d90ad2b
+Prominence II,yeYyzK5M,6,ATLauncher,Matched fixes and local quests,provided,8 GiB,1.20.1,0.19.5,380,7895,6.979,104.559,81.038,185.597,26.028,206.032,true,
+Prominence II,yeYyzK5M,7,Minecraft Core,Matched fixes and local quests,provided,8 GiB,1.20.1,0.19.5,380,7895,10.752,45.091,84.371,129.462,31.541,148.531,true,fca45e18fc1134355ef45cd0033c4424c43529c82042a3fe075eec628d90ad2b
+Prominence II,yeYyzK5M,8,ATLauncher,Matched fixes and local quests,provided,8 GiB,1.20.1,0.19.5,380,7895,7.195,96.768,98.231,194.999,36.650,205.285,true,
+Prominence II,yeYyzK5M,9,mrpack-install,Matched fixes and local quests,provided,8 GiB,1.20.1,0.19.5,380,7895,22.160,109.954,100.792,210.746,31.636,223.289,true,
+Adrenaline + Java,MXo2uAuA,1,Minecraft Core,Java downloaded,downloaded,4 GiB,1.21.1,0.20.1,19,26,0.777,9.294,20.454,29.748,3.682,34.066,true,91e5a81ef556e9fc87f340c3432fc19eeb3ca777a892f0e7500f04d0219d1345
+Adrenaline + Java,MXo2uAuA,2,ATLauncher,Java downloaded,downloaded,4 GiB,1.21.1,0.20.1,19,26,0.906,24.351,21.097,45.448,4.018,46.592,true,
+Adrenaline + Java,MXo2uAuA,3,ATLauncher,Java downloaded,downloaded,4 GiB,1.21.1,0.20.1,19,26,0.616,22.512,20.029,42.541,3.446,43.542,true,
+Adrenaline + Java,MXo2uAuA,4,Minecraft Core,Java downloaded,downloaded,4 GiB,1.21.1,0.20.1,19,26,0.772,9.613,20.880,30.493,4.301,34.748,true,91e5a81ef556e9fc87f340c3432fc19eeb3ca777a892f0e7500f04d0219d1345
+Adrenaline + Java,MXo2uAuA,5,Minecraft Core,Java downloaded,downloaded,4 GiB,1.21.1,0.20.1,19,26,0.708,9.460,20.859,30.319,4.222,34.514,true,91e5a81ef556e9fc87f340c3432fc19eeb3ca777a892f0e7500f04d0219d1345
+Adrenaline + Java,MXo2uAuA,6,ATLauncher,Java downloaded,downloaded,4 GiB,1.21.1,0.20.1,19,26,0.720,23.524,21.082,44.606,4.140,45.607,true,
+TerraFirmaGreg,0.13.21,1,Minecraft Core,GitHub and Java,downloaded,8 GiB,1.20.1,Forge,222,4254,17.390,58.578,87.130,145.708,3.194,173.900,true,354a4a25fb38164d19367d680d441dabb23aba9ef92dc59671d833ebd5f5c547
+Adrenaline baseline,MXo2uAuA,1,ATLauncher,Earlier build,provided,4 GiB,1.21.1,0.20.1,19,26,0.663,17.133,19.726,36.859,3.552,37.753,true,
+Adrenaline baseline,MXo2uAuA,2,mrpack-install,Earlier build,provided,4 GiB,1.21.1,0.20.1,19,26,0.782,4.246,26.082,30.328,3.921,31.354,true,
+Adrenaline baseline,MXo2uAuA,3,Core before,Earlier build,provided,4 GiB,1.21.1,0.20.1,19,26,0.853,6.206,25.404,31.610,3.900,35.934,true,2d4c6c8922b440b9032756d2998c70f0735852c7d4bb139f240e7db611561f37
+Adrenaline baseline,MXo2uAuA,4,mrpack-install,Earlier build,provided,4 GiB,1.21.1,0.20.1,19,26,0.688,4.637,25.528,30.165,3.861,31.141,true,
+Adrenaline baseline,MXo2uAuA,5,Core before,Earlier build,provided,4 GiB,1.21.1,0.20.1,19,26,0.981,6.068,25.596,31.664,4.112,35.999,true,2d4c6c8922b440b9032756d2998c70f0735852c7d4bb139f240e7db611561f37
+Adrenaline baseline,MXo2uAuA,6,ATLauncher,Earlier build,provided,4 GiB,1.21.1,0.20.1,19,26,0.712,16.677,20.406,37.083,3.905,38.055,true,
+Adrenaline baseline,MXo2uAuA,7,Core before,Earlier build,provided,4 GiB,1.21.1,0.20.1,19,26,0.776,6.463,25.675,32.138,4.061,36.259,true,2d4c6c8922b440b9032756d2998c70f0735852c7d4bb139f240e7db611561f37
+Adrenaline baseline,MXo2uAuA,8,ATLauncher,Earlier build,provided,4 GiB,1.21.1,0.20.1,19,26,0.848,18.175,20.900,39.075,4.518,40.058,true,
+Adrenaline baseline,MXo2uAuA,9,mrpack-install,Earlier build,provided,4 GiB,1.21.1,0.20.1,19,26,0.701,4.544,26.061,30.605,4.439,31.575,true,
+Adrenaline paired,MXo2uAuA,1,Core direct,Diagnostic repeat,provided,4 GiB,1.21.1,0.20.1,19,26,1.245,6.580,20.421,27.001,3.343,31.225,true,d2e83c4f212d0dda74f6aaa41fbdc17df1d26aba1d8ac5af0881ffb52888133d
+Adrenaline paired,MXo2uAuA,2,Core before,Diagnostic repeat,provided,4 GiB,1.21.1,0.20.1,19,26,0.830,6.306,25.161,31.467,3.786,35.685,true,2d4c6c8922b440b9032756d2998c70f0735852c7d4bb139f240e7db611561f37
+Adrenaline paired,MXo2uAuA,3,Core direct,Diagnostic repeat,provided,4 GiB,1.21.1,0.20.1,19,26,0.869,6.363,20.347,26.710,3.887,30.841,true,d2e83c4f212d0dda74f6aaa41fbdc17df1d26aba1d8ac5af0881ffb52888133d
+Adrenaline paired,MXo2uAuA,4,Core before,Diagnostic repeat,provided,4 GiB,1.21.1,0.20.1,19,26,0.684,6.240,24.901,31.141,3.485,35.260,true,2d4c6c8922b440b9032756d2998c70f0735852c7d4bb139f240e7db611561f37
+Adrenaline paired,MXo2uAuA,5,Core direct,Diagnostic repeat,provided,4 GiB,1.21.1,0.20.1,19,26,0.783,6.222,20.638,26.860,3.717,31.208,true,d2e83c4f212d0dda74f6aaa41fbdc17df1d26aba1d8ac5af0881ffb52888133d

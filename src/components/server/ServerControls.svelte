@@ -9,8 +9,13 @@
   import { validateServerPath } from '../../utils/folderUtils.js';
   import { errorMessage } from '../../stores/modStore.js';
   import { settingsStore, loadSettings } from '../../stores/settingsStore.js';
-  import { latestVersions, refreshLatestVersions } from '../../stores/versionUpdates.js';
+  import { refreshLatestVersions } from '../../stores/versionUpdates.js';
+  import { navigate } from '../../router.js';
   import logger from '../../utils/logger.js';
+  import { getInviteDisplayState } from '../../utils/server/inviteDisplayState.js';
+  import { modpackApi } from '../../utils/modpacks/modpackApi.js';
+  import { createServerRequestScope } from '../../utils/modpacks/serverRequestScope.js';
+  import { filterRecoveryRecordsForServer } from '../../stores/modpackNotificationStore.js';
   
   // Import compareVersions function for semantic version comparison
   function compareVersions(versionA, versionB) {
@@ -65,9 +70,13 @@
   
   export let serverPath = '';
   export let currentInstance = null;
+  export let modpackManaged = null;
+  export let modpackStateGeneration = 0;
   let activeServerConfig = null;
+  let serverConfigLoading = false;
   let serverConfigRequestId = 0;
   let lastLoadedServerPath = '';
+  let lastLoadedModpackStateGeneration = 0;
   let minecraftPortConflict = null;
   let managementPortConflict = null;
   
@@ -75,14 +84,129 @@
   let port = 25565;
   let maxRam = 4;
   $: currentInstanceId = currentInstance?.type === 'server' ? currentInstance.id : null;
+  let recoveryMounted = false;
+  let recoveryStatus = 'unknown';
+  let recoveryPendingCount = 0;
+  let recoveryRequestSequence = 0;
+  let activityStatus = 'unknown';
+  let activeOperationCount = 0;
+  let activityPollTimer;
+  let activityRequestSequence = 0;
+  const activityScope = createServerRequestScope();
+  let autoStartIntentionSequence = 0;
+  let loadedRecoveryScopeKey = '';
+  let unsubscribeRecoveryProgress;
+  const terminalRecoveryJobs = new Set();
+  $: recoveryScopeKey = JSON.stringify([currentInstanceId, serverPath, modpackStateGeneration]);
+  $: if (recoveryMounted && recoveryScopeKey !== loadedRecoveryScopeKey) {
+    autoStartIntentionSequence += 1;
+    pendingAutoStart = false;
+    terminalRecoveryJobs.clear();
+    void refreshRecovery();
+  }
+  $: recoveryStartBlocked = !currentInstanceId || !serverPath || recoveryStatus !== 'ready' ||
+    activityStatus !== 'ready' || activeOperationCount > 0 || recoveryPendingCount > 0 || recoveryScopeKey !== loadedRecoveryScopeKey;
+
+  function currentRecoveryScopeKey() {
+    return JSON.stringify([currentInstance?.type === 'server' ? currentInstance.id : null, serverPath, modpackStateGeneration]);
+  }
+
+  function canStartAfterRecoveryCheck() {
+    return recoveryMounted && Boolean(currentInstanceId && serverPath) && recoveryStatus === 'ready' &&
+      activityStatus === 'ready' && activeOperationCount === 0 && recoveryPendingCount === 0 && currentRecoveryScopeKey() === loadedRecoveryScopeKey;
+  }
+
+  // A failed check is read again after each of these delays before the banner
+  // asks for Retry check: a server added a moment ago may not be registered in
+  // the main process yet. Start stays blocked until a check succeeds.
+  const RECOVERY_CHECK_RETRY_DELAYS_MS = Object.freeze([500, 1000, 2000]);
+  let recoveryRetryTimer = null;
+
+  function cancelRecoveryRetry() {
+    if (recoveryRetryTimer) clearTimeout(recoveryRetryTimer);
+    recoveryRetryTimer = null;
+  }
+
+  // Resolves 'failed' when this current read failed. A held failure stays
+  // 'loading' because the caller reads the status again.
+  async function refreshActivity({ holdFailure = false } = {}) {
+    const sequence = ++activityRequestSequence;
+    const scopeKey = currentRecoveryScopeKey();
+    const serverId = currentInstanceId;
+    if (activityScope.activate(serverId || '').changed) activeOperationCount = 0;
+    const token = activityScope.begin();
+    if (activityPollTimer) clearTimeout(activityPollTimer);
+    activityStatus = serverId && serverPath ? 'loading' : 'unknown';
+    if (!recoveryMounted || !serverId || !serverPath) return 'skipped';
+    const isCurrent = () => recoveryMounted && activityScope.isCurrent(token, currentInstanceId || '') && sequence === activityRequestSequence && scopeKey === currentRecoveryScopeKey();
+    let outcome = 'stale';
+    try {
+      const result = await modpackApi.getActiveJobs(serverId);
+      if (!isCurrent()) return outcome;
+      if (result?.serverId !== serverId || !Array.isArray(result.items)) throw new Error('Operation status unavailable');
+      const previouslyOwned = activeOperationCount > 0;
+      activeOperationCount = result.items.length;
+      activityStatus = 'ready';
+      outcome = 'ready';
+      if (previouslyOwned && activeOperationCount === 0) void refreshRecovery();
+    } catch {
+      if (isCurrent()) {
+        outcome = 'failed';
+        if (!holdFailure) activityStatus = 'error';
+      }
+    } finally {
+      if (isCurrent() && activeOperationCount > 0 && !(holdFailure && outcome === 'failed')) {
+        activityPollTimer = setTimeout(refreshActivity, 1200);
+      }
+    }
+    return outcome;
+  }
+
+  async function refreshRecovery(retryAttempt = 0) {
+    const sequence = ++recoveryRequestSequence;
+    cancelRecoveryRetry();
+    const scopeKey = currentRecoveryScopeKey();
+    const serverId = currentInstanceId;
+    loadedRecoveryScopeKey = scopeKey;
+    recoveryPendingCount = 0;
+    recoveryStatus = serverId && serverPath ? 'loading' : 'unknown';
+    if (!recoveryMounted || !serverId || !serverPath) return;
+    const isCurrent = () => recoveryMounted && sequence === recoveryRequestSequence && scopeKey === currentRecoveryScopeKey();
+    const retryDelay = RECOVERY_CHECK_RETRY_DELAYS_MS[retryAttempt];
+    const holdFailure = retryDelay !== undefined;
+    let recoveryFailed = false;
+    const activeRead = refreshActivity({ holdFailure });
+    const recoveryRead = modpackApi.listRecovery().then(result => {
+      if (!isCurrent()) return;
+      const records = Array.isArray(result) ? result : result?.items;
+      if (!Array.isArray(records)) throw new Error('Recovery list unavailable');
+      recoveryPendingCount = filterRecoveryRecordsForServer(records, serverId).length;
+      recoveryStatus = 'ready';
+    }).catch(() => {
+      if (!isCurrent()) return;
+      recoveryFailed = true;
+      if (!holdFailure) recoveryStatus = 'error';
+    });
+    const [activityOutcome] = await Promise.all([activeRead, recoveryRead]);
+    if (!holdFailure || !isCurrent() || (activityOutcome !== 'failed' && !recoveryFailed)) return;
+    recoveryRetryTimer = setTimeout(() => {
+      recoveryRetryTimer = null;
+      if (isCurrent()) void refreshRecovery(retryAttempt + 1);
+    }, retryDelay);
+  }
   const ACTIVE_SERVER_STATUSES = new Set(['Starting', 'Running', 'Stopping']);
   const TRANSITIONAL_SERVER_STATUSES = new Set(['Starting', 'Stopping']);
+  // Whether the backend reports a Minecraft process for this server. A modpack server
+  // stays 'Starting' until its crash protection arms, which can take minutes.
+  let serverProcessLive = false;
   $: status = $serverState.status;
   $: isServerRunning = status === 'Running';
   $: isServerStarting = status === 'Starting';
   $: isServerStopping = status === 'Stopping';
   $: isServerBusy = TRANSITIONAL_SERVER_STATUSES.has(status);
   $: isServerActive = ACTIVE_SERVER_STATUSES.has(status);
+  $: canKillServer = status === 'Running' || status === 'Stopping' ||
+    ((status === 'Starting' || status === 'Error') && serverProcessLive);
   $: playerNames = $playerState.onlinePlayers;
 
   let statusCheckInterval;
@@ -202,10 +326,12 @@
     managementPortConflict = nextManagementConflict;
   }
 
-  // Reactive config loading when server path changes
+  // Refresh installed runtime after lifecycle changes, even when the path stays the same.
   $: {
-    if (serverPath && serverPath !== lastLoadedServerPath) {
+    if (serverPath && (serverPath !== lastLoadedServerPath || modpackStateGeneration !== lastLoadedModpackStateGeneration)) {
       lastLoadedServerPath = serverPath;
+      lastLoadedModpackStateGeneration = modpackStateGeneration;
+      activeServerConfig = null;
       updateChecked = false;
       clearAllPortConflicts();
       void loadServerConfig(serverPath);
@@ -219,6 +345,7 @@
 
   async function loadServerConfig(path) {
     const requestId = ++serverConfigRequestId;
+    serverConfigLoading = true;
     try {
       const configResult = await window.electron.invoke('read-config', path);
 
@@ -238,22 +365,50 @@
         activeServerConfig = null;
       }
       return null;
+    } finally {
+      if (requestId === serverConfigRequestId && path === serverPath) serverConfigLoading = false;
     }
   }
   // Server status tracking - use reactive statements only for display, not for overriding loaded values
 
   // Management server state
   let managementServerStatus = 'unknown'; // stopped, starting, running, stopping, unknown
+  let managementStartError = '';
+  let managementMessageScope = '';
+  let managementMinecraftStatusScope = '';
+  let serverStatusSequence = 0;
+  let serverStatusReading = false;
+  $: if (managementMessageScope !== recoveryScopeKey) {
+    managementMessageScope = recoveryScopeKey;
+    managementStartError = '';
+    managementMinecraftStatusScope = '';
+    serverStatusSequence += 1;
+    serverStatusReading = false;
+    if (recoveryMounted) {
+      applyManagementStatus('unknown');
+      void refreshManagementStartupStatus(recoveryScopeKey);
+    }
+  }
+  $: managementStartOrderingBlocked = modpackManaged === true &&
+    (managementMinecraftStatusScope !== recoveryScopeKey || status !== 'Stopped');
+  $: managementStartupStatusUnavailable = managementMinecraftStatusScope !== recoveryScopeKey ||
+    !['Starting', 'Running', 'Stopping', 'Stopped'].includes(status);
   let managementPort = 8080;
   let managementSettingsLoaded = false;
   let connectedClients = 0;
   let inviteLink = '';
+  let inviteConfigured;
   let inviteHostInput = '';
   let inviteWarning = '';
   let inviteError = '';
   let inviteCopied = false;
   let inviteStatus = 'idle';
   let lastInviteKey = '';
+  $: inviteDisplayState = getInviteDisplayState({
+    configured: inviteConfigured,
+    inviteLink,
+    status: inviteStatus
+  });
   const MANAGEMENT_STATUS_VALUES = new Set(['running', 'stopped', 'starting', 'stopping', 'unknown', 'error']);
   let managementStatusSyncLock = false;
 
@@ -271,6 +426,7 @@
     if (managementServerStatus !== normalized) {
       managementServerStatus = normalized;
     }
+    if (normalized === 'running') managementStartError = '';
     if (currentStoreStatus !== normalized) {
       managementStatusSyncLock = true;
       setManagementServerStatus(normalized);
@@ -297,8 +453,9 @@
       lastInviteKey = inviteKey;
       loadInviteInfo();
     }
-  } else if (!serverPath && (inviteLink || inviteHostInput)) {
+  } else if (!serverPath && (inviteLink || inviteHostInput || inviteConfigured !== undefined)) {
     inviteLink = '';
+    inviteConfigured = undefined;
     inviteHostInput = '';
     inviteWarning = '';
     inviteError = '';
@@ -373,10 +530,26 @@
     }
   }
 
+  function applyServerProcessLive(value) {
+    if (value && typeof value === 'object' && typeof value.isRunning === 'boolean') {
+      serverProcessLive = value.isRunning;
+    }
+  }
+
   function applyServerStatus(nextStatus, options = {}) {
+    // Every event/local transition supersedes pending reads, but only backend status confirms ownership.
+    serverStatusSequence += 1;
+    serverStatusReading = false;
+    managementMinecraftStatusScope = '';
     const normalizedStatus = normalizeServerStatus(nextStatus);
     if (!normalizedStatus) {
       return;
+    }
+    if (options.backendConfirmed === true) managementMinecraftStatusScope = currentRecoveryScopeKey();
+    if (normalizedStatus === 'Stopped') {
+      serverProcessLive = false;
+    } else if (options.backendConfirmed === true) {
+      applyServerProcessLive(nextStatus);
     }
 
     serverState.update(state => ({
@@ -579,16 +752,28 @@
   }
   
   // Version update tracking
+  let latestVersionInfo = null;
+  let versionCheckRequestId = 0;
+  let versionCheckScope = '';
+  let updateChecked = false;
+  $: nextVersionCheckScope = JSON.stringify([serverPath, currentInstanceId, modpackManaged, modpackStateGeneration]);
+  $: if (versionCheckScope !== nextVersionCheckScope) {
+    versionCheckScope = nextVersionCheckScope;
+    versionCheckRequestId += 1;
+    latestVersionInfo = null;
+    updateChecked = false;
+    if (modpackManaged === false && serverPath) void checkVersionUpdates();
+  }
   $: currentVersionContext = getVersionContext(activeServerConfig);
   $: currentMcVersion = currentVersionContext.mcVersion;
   $: currentLoaderType = currentVersionContext.loader;
   $: currentLoaderVersion = currentVersionContext.loaderVersion;
-  $: latestMcVersion = $latestVersions.mc;
-  $: latestLoaderVersionForCurrentMc = $latestVersions.loaderVersion || $latestVersions.fabric;
-  $: latestLoaderTargetMc = $latestVersions.targetMc || latestMcVersion || currentMcVersion;
+  $: latestMcVersion = latestVersionInfo?.mc;
+  $: latestLoaderVersionForCurrentMc = latestVersionInfo?.loaderVersion || latestVersionInfo?.fabric;
+  $: latestLoaderTargetMc = latestVersionInfo?.targetMc || latestMcVersion || currentMcVersion;
   $: mcUpdateAvailable = currentMcVersion && latestMcVersion && compareVersions(latestMcVersion, currentMcVersion) > 0;
   $: latestLoaderVersion = mcUpdateAvailable
-    ? ($latestVersions.targetLoaderVersion || $latestVersions.targetFabric || latestLoaderVersionForCurrentMc)
+    ? (latestVersionInfo?.targetLoaderVersion || latestVersionInfo?.targetFabric || latestLoaderVersionForCurrentMc)
     : latestLoaderVersionForCurrentMc;
   $: loaderUpdateLabel = formatLoaderName(currentLoaderType);
   $: loaderUpdateAvailable = currentLoaderType !== 'vanilla' && currentLoaderVersion && latestLoaderVersion && compareVersions(latestLoaderVersion, currentLoaderVersion) > 0;
@@ -597,16 +782,25 @@
     && !!currentMcVersion
     && latestLoaderTargetMc !== currentMcVersion;
 
-  let updateChecked = false;
   $: upToDate = updateChecked && !mcUpdateAvailable && !loaderUpdateAvailable && latestMcVersion && (currentLoaderType === 'vanilla' || latestLoaderVersion);
 
   async function getActiveVersionContext() {
     const config = serverPath ? await loadServerConfig(serverPath) : activeServerConfig;
-    return getVersionContext(config || activeServerConfig);
+    return config ? getVersionContext(config) : null;
   }
 
   async function checkVersionUpdates() {
+    if (modpackManaged !== false || !serverPath) return;
+    const requestId = ++versionCheckRequestId;
+    const requestedServerPath = serverPath;
+    const requestedInstanceId = currentInstanceId;
+    const isCurrent = () => requestId === versionCheckRequestId
+      && modpackManaged === false && serverPath === requestedServerPath
+      && currentInstanceId === requestedInstanceId;
+    updateChecked = false;
+    latestVersionInfo = null;
     const versionContext = await getActiveVersionContext();
+    if (!isCurrent() || !versionContext?.mcVersion) return;
 
     logger.info('Checking for version updates', {
       category: 'ui',
@@ -620,7 +814,10 @@
       });
     
     try {
-      await refreshLatestVersions(versionContext.mcVersion, versionContext.loader);
+      const latest = await refreshLatestVersions(versionContext.mcVersion, versionContext.loader);
+      if (!isCurrent()) return;
+      latestVersionInfo = latest;
+      updateChecked = latest !== null;
       
       logger.info('Version update check completed', {
         category: 'ui',
@@ -629,10 +826,10 @@
           function: 'checkVersionUpdates',
           mcUpdateAvailable,
           loaderUpdateAvailable,
-          latestMcVersion: $latestVersions.mc,
-          latestLoaderVersion: $latestVersions.targetLoaderVersion || $latestVersions.targetFabric || $latestVersions.loaderVersion || $latestVersions.fabric,
-          latestLoaderTargetMc: $latestVersions.targetMc || $latestVersions.mc,
-          latestLoaderType: $latestVersions.loader
+          latestMcVersion: latest?.mc,
+          latestLoaderVersion: latest?.targetLoaderVersion || latest?.targetFabric || latest?.loaderVersion || latest?.fabric,
+          latestLoaderTargetMc: latest?.targetMc || latest?.mc,
+          latestLoaderType: latest?.loader
         }
       });
     } catch (error) {
@@ -645,8 +842,6 @@
         }
       });
     }
-    
-    updateChecked = true;
   }
   
   // Helper function to enable input fields
@@ -698,15 +893,23 @@
 
   // Function to check server status
   async function checkServerStatus() {
+    const requestedScope = currentRecoveryScopeKey();
+    const sequence = ++serverStatusSequence;
+    serverStatusReading = true;
+    managementMinecraftStatusScope = '';
+    const isCurrent = () => recoveryMounted && requestedScope === currentRecoveryScopeKey() && sequence === serverStatusSequence;
     try {
       const statusResult = await window.electron.invoke('get-server-status', {
         instanceId: currentInstanceId,
         targetPath: serverPath
       });
+      if (!isCurrent()) return;
       if (statusResult) {
+        if (statusResult.instanceId && statusResult.instanceId !== currentInstanceId) return;
         const normalizedStatus = normalizeServerStatus(statusResult);
         if (normalizedStatus) {
-          applyServerStatus(normalizedStatus, { clearPlayers: normalizedStatus === 'Stopped' });
+          applyServerStatus(normalizedStatus, { clearPlayers: normalizedStatus === 'Stopped', backendConfirmed: true });
+          applyServerProcessLive(statusResult);
         }
         
         if (normalizedStatus === 'Running' && statusResult.playersInfo?.names) {
@@ -716,10 +919,29 @@
         }
       }
     } catch (err) {
+      if (!isCurrent()) return;
       if (!isServerBusy) {
         applyServerStatus('Stopped');
       }
+      // The Minecraft display fallback is not authoritative stopped evidence for management writes.
+      managementMinecraftStatusScope = '';
+    } finally {
+      if (isCurrent()) serverStatusReading = false;
     }
+  }
+
+  async function refreshManagementStartupStatus(scopeKey) {
+    void checkServerStatus();
+    try {
+      const result = await window.electron.invoke('get-management-server-status', {
+        instanceId: currentInstanceId,
+        serverPath
+      });
+      if (!recoveryMounted || scopeKey !== currentRecoveryScopeKey()) return;
+      if (result?.success && result.status) {
+        applyManagementStatus(result.status.isRunning ? 'running' : 'stopped');
+      }
+    } catch { /* Unknown management status remains available for a stopped-server retry. */ }
   }
 
   // Function to check management server status and update client count
@@ -745,10 +967,13 @@
     inviteCopied = false;
     if (!serverPath) {
       inviteLink = '';
+      inviteConfigured = undefined;
       inviteHostInput = '';
       return;
     }
     inviteStatus = 'loading';
+    inviteLink = '';
+    inviteConfigured = undefined;
     try {
       const result = await window.electron.invoke('get-management-invite-info', {
         instanceId: currentInstanceId,
@@ -757,6 +982,11 @@
       });
       if (result && result.success) {
         inviteLink = result.inviteLink || '';
+        inviteConfigured = getInviteDisplayState({
+          configured: result.configured,
+          requiresSetup: result.requiresSetup,
+          inviteLink
+        }).configured;
         inviteHostInput = result.configuredHost || '';
         inviteWarning = result.usesPublicHost
           ? 'Public IPs can change. Use a static domain for a stable invite link.'
@@ -833,7 +1063,10 @@
       inviteError = 'Failed to copy invite link';
     }
   }
-  async function startServer() {
+  async function startServer(options = {}) {
+    const intention = options?.autoStartIntention;
+    const isCurrent = () => !intention || autoStartIntentionIsCurrent(intention);
+    if (!isCurrent() || !canStartAfterRecoveryCheck()) return;
     logger.info('Starting Minecraft server', {
       category: 'ui',
       data: {
@@ -854,17 +1087,20 @@
         maxRam: maxRam,
         managementPort: managementPort
       });
+      if (!isCurrent()) return;
 
       if (result && result.success) {
         clearPortConflict('minecraft');
         errorMessage.set('');
         await checkServerStatus();
+        if (!isCurrent()) return;
         return;
       }
 
       if (result?.code === 'ALREADY_RUNNING') {
         errorMessage.set('');
         await checkServerStatus();
+        if (!isCurrent()) return;
         return;
       }
 
@@ -881,8 +1117,10 @@
       if (result?.repairable) {
         maintenanceExpanded = true;
         await checkHealth();
+        if (!isCurrent()) return;
       }
     } catch (error) {
+      if (!isCurrent()) return;
       logger.error('Failed to start server', {
         category: 'ui',
         data: {
@@ -908,11 +1146,25 @@
     
     try {
       applyServerStatus('Stopping', { clearPlayers: false });
-      await window.electron.invoke('stop-server', {
+      const stopResult = await window.electron.invoke('stop-server', {
         instanceId: currentInstanceId,
         targetPath: serverPath
       });
       await checkServerStatus();
+      if (stopResult?.success !== true) {
+        const message = stopResult?.error || 'The server did not finish stopping. Try again or use Kill.';
+        logger.error('Failed to stop server', {
+          category: 'ui',
+          data: {
+            component: 'ServerControls',
+            function: 'stopServer',
+            errorMessage: message
+          }
+        });
+        errorMessage.set(message);
+        setTimeout(() => errorMessage.set(''), 7000);
+        return;
+      }
       logger.debug('Server stop command sent successfully', {
         category: 'ui',
         data: {
@@ -921,7 +1173,7 @@
         }
       });
     } catch (error) {
-      applyServerStatus('Running', { clearPlayers: false });
+      await checkServerStatus();
       logger.error('Failed to stop server', {
         category: 'ui',
         data: {
@@ -987,6 +1239,24 @@
   }
 
   onMount(() => {
+    recoveryMounted = true;
+    const mountRecoveryScope = currentRecoveryScopeKey();
+    unsubscribeRecoveryProgress = modpackApi.onJobProgress(event => {
+      if (!recoveryMounted || !currentInstanceId || event?.serverId !== currentInstanceId ||
+          !event?.jobId) return;
+      const identity = `${event.jobId}:${event.sequence ?? event.phase}`;
+      if (terminalRecoveryJobs.has(identity)) return;
+      terminalRecoveryJobs.add(identity);
+      if (terminalRecoveryJobs.size > 100) terminalRecoveryJobs.delete(terminalRecoveryJobs.values().next().value);
+      void refreshRecovery();
+    });
+    const unsubscribeStateChanged = modpackApi.onStateChanged(event => {
+      if (recoveryMounted && (event?.serverId === currentInstanceId || event?.instanceId === currentInstanceId)) void refreshRecovery();
+    });
+    const unsubscribeProgress = unsubscribeRecoveryProgress;
+    unsubscribeRecoveryProgress = () => { unsubscribeProgress(); unsubscribeStateChanged(); };
+    const initialRecoveryRead = refreshRecovery();
+    const initialRecoverySequence = recoveryRequestSequence;
     logger.info('ServerControls component mounted', {
       category: 'ui',
       data: {
@@ -1052,20 +1322,13 @@
         // Initial status check
         await checkServerStatus();
 
-        // Fetch latest version info for update notification
-        const versionContext = await getActiveVersionContext();
-        await refreshLatestVersions(
-          versionContext.mcVersion,
-          versionContext.loader
-        );
-        updateChecked = true;
-        
         // Load management server status on mount (but don't override saved port setting)
         try {
           const result = await window.electron.invoke('get-management-server-status', {
             instanceId: currentInstanceId,
             serverPath
           });
+          if (!recoveryMounted || currentRecoveryScopeKey() !== mountRecoveryScope) return;
           if (result.success && result.status) {
             applyManagementStatus(result.status.isRunning ? 'running' : 'stopped');
             if (result.status.isRunning) {
@@ -1082,7 +1345,9 @@
         await refreshMaintenanceContext();
         
         // Handle auto-start servers if enabled (only on actual app startup, not tab switches)
-        if (!window.appStartupCompleted) {
+        await initialRecoveryRead;
+        if (recoveryMounted && currentRecoveryScopeKey() === mountRecoveryScope &&
+            recoveryRequestSequence === initialRecoverySequence && !window.appStartupCompleted) {
           await runAutoStartOnce();
         }
       } catch (err) {
@@ -1097,7 +1362,7 @@
       if (status?.instanceId && currentInstanceId && status.instanceId !== currentInstanceId) {
         return;
       }
-      applyServerStatus(status);
+      applyServerStatus(status, { backendConfirmed: true });
     };
 
     // Listen for metrics updates
@@ -1146,6 +1411,15 @@
   });
 
   onDestroy(() => {
+    autoStartIntentionSequence += 1;
+    recoveryMounted = false;
+    recoveryRequestSequence += 1;
+    activityRequestSequence += 1;
+    if (activityPollTimer) clearTimeout(activityPollTimer);
+    cancelRecoveryRetry();
+    pendingAutoStart = false;
+    unsubscribeRecoveryProgress?.();
+    versionCheckRequestId += 1;
     // Clean up event listeners and intervals
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     if (statusCheckInterval) {
@@ -1233,7 +1507,18 @@
     }
   }
   
+  function autoStartIntentionIsCurrent(intention) {
+    return recoveryMounted && !window.appStartupCompleted &&
+      intention.sequence === autoStartIntentionSequence &&
+      intention.scopeKey === currentRecoveryScopeKey() &&
+      intention.recoverySequence === recoveryRequestSequence && canStartAfterRecoveryCheck();
+  }
+
   async function runAutoStartOnce() {
+    if (!canStartAfterRecoveryCheck()) {
+      pendingAutoStart = false;
+      return;
+    }
     if (autoStartInProgress || window.appStartupCompleted) {
       return;
     }
@@ -1243,8 +1528,16 @@
     }
     autoStartInProgress = true;
     pendingAutoStart = false;
+    const intention = Object.freeze({
+      sequence: autoStartIntentionSequence,
+      scopeKey: currentRecoveryScopeKey(),
+      recoverySequence: recoveryRequestSequence,
+      startManagement: autoStartManagement,
+      startMinecraft: autoStartMinecraft
+    });
     try {
-      await handleAutoStart();
+      await handleAutoStart(intention);
+      if (!autoStartIntentionIsCurrent(intention)) return;
       window.appStartupCompleted = true;
     } finally {
       autoStartInProgress = false;
@@ -1252,25 +1545,30 @@
   }
 
   // Handle auto-start functionality
-  async function handleAutoStart() {
+  async function handleAutoStart(intention) {
+    if (!autoStartIntentionIsCurrent(intention)) return;
     if (!validateServerPath(serverPath)) {
       return;
     }
     
     // Auto-start management server first if enabled
-    if (autoStartManagement && managementServerStatus !== 'running' && managementServerStatus !== 'starting') {
+    if (intention.startManagement && managementServerStatus !== 'running' && managementServerStatus !== 'starting') {
       try {
-        await startManagementServer();
+        if (!autoStartIntentionIsCurrent(intention)) return;
+        await startManagementServer({ autoStartIntention: intention });
       } catch (error) {
       }
+      if (!autoStartIntentionIsCurrent(intention)) return;
     }
     
     // Auto-start Minecraft server if enabled
-    if (autoStartMinecraft && status === 'Stopped') {
+    if (intention.startMinecraft && status === 'Stopped') {
       try {
-        await startServer();
+        if (!autoStartIntentionIsCurrent(intention)) return;
+        await startServer({ autoStartIntention: intention });
       } catch (error) {
       }
+      if (!autoStartIntentionIsCurrent(intention)) return;
     }
   }
   // Show context menu for player
@@ -1280,7 +1578,14 @@
   }
   
   // Management server functions
-  async function startManagementServer() {
+  async function startManagementServer(options = {}) {
+    const intention = options?.autoStartIntention;
+    const requestedScope = currentRecoveryScopeKey();
+    const isCurrent = () => recoveryMounted && requestedScope === currentRecoveryScopeKey() &&
+      (!intention || autoStartIntentionIsCurrent(intention));
+    if (!isCurrent() || !canStartAfterRecoveryCheck()) return;
+    // Metadata/TLS preparation remains a stopped-only backend writer; never bypass admission.
+    if (modpackManaged === true && (managementMinecraftStatusScope !== requestedScope || get(serverState).status !== 'Stopped')) return;
     if (!validateServerPath(serverPath)) {
       logger.warn('Cannot start management server - invalid server path', {
         category: 'ui',
@@ -1303,6 +1608,7 @@
       }
     });
     
+    managementStartError = '';
     applyManagementStatus('starting');
     try {
       const result = await window.electron.invoke('start-management-server', {
@@ -1310,11 +1616,13 @@
         port: coercePort(managementPort) || managementPort,
         serverPath: serverPath
       });
+      if (!isCurrent()) return;
       
       if (result.success) {
         clearPortConflict('management');
         applyManagementStatus('running');
         await loadInviteInfo();
+        if (!isCurrent()) return;
         logger.info('Management server started successfully', {
           category: 'ui',
           data: {
@@ -1338,10 +1646,10 @@
             error: result.error
           }
         });
-        errorMessage.set(`Failed to start management server: ${result.error}`);
-        setTimeout(() => errorMessage.set(''), 5000);
+        managementStartError = `Failed to start management server: ${result.error || 'Unknown error. Please retry.'}`;
       }
     } catch (error) {
+      if (!isCurrent()) return;
       applyManagementStatus('stopped');
       logger.error('Error starting management server', {
         category: 'ui',
@@ -1351,8 +1659,7 @@
           errorMessage: error.message
         }
       });
-      errorMessage.set(`Error starting management server: ${error.message}`);
-      setTimeout(() => errorMessage.set(''), 5000);
+      managementStartError = `Error starting management server: ${error.message || 'Unknown error. Please retry.'}`;
     }
   }
 
@@ -1429,27 +1736,62 @@
   <div class="compact-header">
     <h3>Minecraft Server Control Panel</h3>
     <div class="header-actions">
-      <button class="check-updates-button" on:click={checkVersionUpdates}>Check Updates</button>
-      {#if mcUpdateAvailable || loaderUpdateAvailable}
+      {#if modpackManaged === true}
         <span class="update-notice">
-          {#if mcUpdateAvailable}
-            MC {currentMcVersion} → {latestMcVersion}
+          {#if serverConfigLoading}
+            Loading installed runtime…
+          {:else if activeServerConfig?.version}
+            MC {activeServerConfig.version} • {formatLoaderName(resolveConfigLoader(activeServerConfig))}
+            {activeServerConfig.loaderVersion || activeServerConfig.fabric || ''}
+          {:else}
+            Installed runtime unavailable
           {/if}
-          {#if loaderUpdateAvailable}
-            {#if mcUpdateAvailable}<span class="update-separator"> • </span>{/if}
-            {loaderUpdateLabel} {currentLoaderVersion} → {latestLoaderVersion}
-            {#if loaderTargetsDifferentMc}
-              <span class="update-context">(for MC {latestLoaderTargetMc})</span>
-            {/if}
-          {/if}
+          <span class="update-context">Managed by modpack</span>
         </span>
-      {:else if upToDate}
-        <span class="update-notice up-to-date">All versions are up to date</span>
+        <button class="check-updates-button" on:click={() => navigate('/modpack')}>Modpack versions</button>
+      {:else if modpackManaged === false}
+        <button class="check-updates-button" on:click={checkVersionUpdates}>Check Updates</button>
+        {#if mcUpdateAvailable || loaderUpdateAvailable}
+          <span class="update-notice">
+            {#if mcUpdateAvailable}
+              MC {currentMcVersion} → {latestMcVersion}
+            {/if}
+            {#if loaderUpdateAvailable}
+              {#if mcUpdateAvailable}<span class="update-separator"> • </span>{/if}
+              {loaderUpdateLabel} {currentLoaderVersion} → {latestLoaderVersion}
+              {#if loaderTargetsDifferentMc}
+                <span class="update-context">(for MC {latestLoaderTargetMc})</span>
+              {/if}
+            {/if}
+          </span>
+        {:else if upToDate}
+          <span class="update-notice up-to-date">All versions are up to date</span>
+        {/if}
+      {:else}
+        <span class="update-notice">Version status unavailable</span>
       {/if}
     </div>
   </div>
 
   <!-- MINECRAFT SERVER SECTION -->
+  {#if currentInstanceId && serverPath && recoveryStartBlocked}
+    <div class="server-warning-banner" role="status" aria-label="Server recovery status">
+      {#if activityStatus === 'ready' && activeOperationCount > 0}
+        <p>Operation in progress. Starts remain blocked until the owned operation settles.</p>
+      {:else if activityStatus === 'error'}
+        <p>Operation status unavailable</p>
+        <button on:click={() => refreshRecovery()}>Retry check</button>
+      {:else if recoveryStatus === 'ready' && recoveryPendingCount > 0}
+        <p>Recovery is pending for this server. Review Modpack recovery before starting.</p>
+      {:else if recoveryStatus === 'error'}
+        <p>Recovery status could not be checked</p>
+        <button on:click={() => refreshRecovery()}>Retry check</button>
+      {:else}
+        <p>Checking recovery status…</p>
+      {/if}
+      <button type="button" on:click={() => navigate('/modpack')}>{activeOperationCount > 0 || activityStatus === 'error' ? 'View operation' : 'Review Modpack'}</button>
+    </div>
+  {/if}
   <div class="minecraft-server-section">
     <div class="minecraft-header">
       <h4>Minecraft Server</h4>
@@ -1532,7 +1874,7 @@
       <button 
         class="btn-compact start-button" 
         on:click={startServer}
-        disabled={isServerActive || !serverPath}
+        disabled={isServerActive || !serverPath || recoveryStartBlocked}
       >
         {isServerStarting ? 'Starting...' : 'Start'}
       </button>
@@ -1546,7 +1888,7 @@
       <button 
         class="btn-compact kill-button" 
         on:click={killServer}
-        disabled={status !== 'Running' && status !== 'Stopping'}
+        disabled={!canKillServer}
       >
         Kill
       </button>
@@ -1661,7 +2003,7 @@
           <button 
             class="btn-compact start-button" 
             on:click={startManagementServer}
-            disabled={managementServerStatus === 'running' || managementServerStatus === 'starting' || !serverPath}
+            disabled={managementServerStatus === 'running' || managementServerStatus === 'starting' || managementServerStatus === 'stopping' || !serverPath || recoveryStartBlocked || managementStartOrderingBlocked}
           >
             {managementServerStatus === 'starting' ? 'Starting...' : 'Start'}
           </button>
@@ -1675,6 +2017,21 @@
         </div>
       </div>
       
+      {#if managementStartOrderingBlocked && managementServerStatus !== 'running' && managementServerStatus !== 'starting'}
+        <div class="management-help-compact" role="status" aria-label="Management startup order">
+          <span>
+            {#if managementStartupStatusUnavailable}Minecraft status is unavailable. Refresh status to confirm Minecraft is stopped before starting management. {/if}
+            Stop Minecraft, start the management server, then restart Minecraft. Management startup prepares server metadata and requires Minecraft to be stopped.
+          </span>
+          {#if managementStartupStatusUnavailable}
+            <button class="btn-compact" type="button" on:click={() => checkServerStatus()} disabled={serverStatusReading}>Refresh status</button>
+          {/if}
+        </div>
+      {/if}
+      {#if managementStartError}
+        <div class="invite-error" role="alert">{managementStartError}</div>
+      {/if}
+
       <!-- Help text - compact -->
       {#if !helpTextDismissed}
         <div class="management-help-compact">
@@ -1693,13 +2050,13 @@
               type="text"
               readonly
               value={inviteLink}
-              placeholder="Loading invite link..."
+              placeholder={inviteDisplayState.placeholder}
             />
             <button class="btn-compact" type="button" on:click={copyInviteLink} disabled={!inviteLink}>
               {inviteCopied ? 'Copied' : 'Copy'}
             </button>
             <button class="btn-compact" type="button" on:click={regenerateInviteSecret} disabled={inviteStatus === 'saving'}>
-              Regenerate
+              {inviteDisplayState.actionLabel}
             </button>
           </div>
           {#if inviteWarning}

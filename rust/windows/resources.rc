@@ -1,0 +1,30 @@
+1 ICON "icon.ico"
+1 24 "application.manifest"
+
+1 VERSIONINFO
+ FILEVERSION @NUMBERS@
+ PRODUCTVERSION @NUMBERS@
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x02L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904b0"
+  BEGIN
+   VALUE "CompanyName", "Core Launcher\0"
+   VALUE "FileDescription", "Core Launcher - Preview\0"
+   VALUE "FileVersion", "@VERSION@\0"
+   VALUE "InternalName", "minecraft-core\0"
+   VALUE "OriginalFilename", "minecraft-core.exe\0"
+   VALUE "ProductName", "Core Launcher\0"
+   VALUE "ProductVersion", "@VERSION@\0"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x0409, 1200
+ END
+END

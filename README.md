@@ -1,98 +1,44 @@
-# Minecraft Core
+<p align="center"><img src="icon.png" width="112" alt="" /></p>
 
-A comprehensive Minecraft Server and Client Management Application built with Electron and Svelte.
+# Core Launcher
 
-<img src="icon.png" alt="Minecraft Core" width="200" />
+Play Minecraft Java Edition, install a modpack or run a server for friends on Windows.
 
-## 🚀 Features
+**[Download for Windows x64](https://github.com/zXord/Minecraft-Core/releases/download/v26.12.1/Core-Launcher-Setup-26.12.1.exe)** · [What’s new in 26.12.1](https://github.com/zXord/Minecraft-Core/releases/tag/v26.12.1) · [User guide](docs/rust-preview.md) · [Report a bug](https://github.com/zXord/Minecraft-Core/issues/new?template=bug_report.yml)
 
-### 🖥️ Server Management
-- **Complete Server Control** - Start, stop, restart your Minecraft server with one click
-- **Real-time Console** - Monitor server logs and execute commands directly
-- **Performance Metrics** - Track CPU, RAM, and disk usage in real-time
-- **Auto-restart System** - Configurable crash detection and automatic server restarts
-- **Server Properties Editor** - Easy-to-use interface for modifying server settings
-- **Java Management** - Automatic Java detection and version management
-- **Port Configuration** - Flexible port and RAM allocation settings
+## Get started
 
-### 👤 Client Management
-- **Minecraft Client Setup** - Automated client installation and configuration
-- **Server Connection** - Easy setup for connecting to your managed servers
-- **Profile Management** - Multiple client instance support
-- **Authentication** - Microsoft account integration for legitimate gameplay
+Download **Core-Launcher-Setup-26.12.1.exe** and choose **Install**. The installer is unsigned, so Windows may show an unknown publisher warning. You only need the installer. The other release files are for automatic updates.
 
-### 📦 Mod Management
-- **Universal Mod Support** - Compatible with Forge, Fabric, and Quilt mods
-- **Automatic Installation** - One-click mod installation from popular repositories
-- **Dependency Resolution** - Automatic handling of mod dependencies
-- **Compatibility Checking** - Real-time mod compatibility validation
-- **Manual Mod Support** - Drag-and-drop installation for custom mods
-- **Server-Client Sync** - Ensure client and server mods are synchronized
+| Choose | What you can do |
+| --- | --- |
+| **Play Minecraft** | Start a personal game, install and edit a modpack, or open Multiplayer in Minecraft. No server address required. |
+| **Join a server** | Paste a Core Launcher invite, review the host’s files and install the matching versions. |
+| **Set up a server** | Create a server, open one you already have or install a server pack. Manage players, the console and backups. |
 
-### 💾 Backup System
-- **Automated Backups** - Schedule regular world and configuration backups
-- **Manual Backups** - Create instant backups before major changes
-- **Backup Management** - Easy restore and cleanup of old backups
-- **Compression** - Efficient storage with automatic compression
+To play or join, sign in with a Microsoft account that owns Java Edition. You can manage a server without signing in as a player.
 
-### 🔧 Advanced Features
-- **Multi-Instance Support** - Manage multiple server and client instances
-- **System Tray Integration** - Run minimized in system tray
-- **Auto-Updates** - Built-in application update system
-- **Player Management** - Monitor connected players and their activity
-- **Settings Persistence** - All configurations saved automatically
-- **Cross-Platform** - Windows support with planned Linux/macOS compatibility
+## Upgrading from Minecraft Core
 
-## 🚀 Installation
+1. Back up your worlds and stop running games and servers.
+2. In Minecraft Core 26.6.1, select **Check for Updates** in App Settings. Alternatively, close the old app and run the installer above.
+3. Choose **Replace**. Setup keeps your game folders in place. Open **Core Launcher** from Start and sign in again.
+4. Use **Open existing** for a client or **Open existing server** for a server. Update both sides of an invitation and ask the host for a new invite if needed.
 
-### Pre-built Releases
-1. Download the latest release from the [Releases](https://github.com/zXord/Minecraft-Core/releases) page
-2. Run the `Minecraft-Core-Setup-${version}.exe` installer
-3. Follow the installation wizard
-4. Launch Minecraft Core from your desktop or start menu
+Core Launcher keeps a separate profile list, account store and settings. [Installation, upgrades and removal](docs/windows-releases.md#install-update-and-uninstall) explains what happens to your files.
 
-## 🏗️ Project Structure
+## Mods and worlds
 
-This project follows a structured organization to maintain clarity and ease of development. For a detailed explanation of the directory layout and file organization, see [docs/PROJECT_STRUCTURE.md](docs/PROJECT_STRUCTURE.md).
+- [Install a personal modpack](docs/rust-preview.md#personal-modpacks) from Modrinth, GitHub Releases or a local archive. Use **Content → Mods** to add, disable, update or remove mods.
+- [Invite players](docs/rust-preview.md#invite-players) and [choose where shared files come from](docs/rust-preview.md#control-player-downloads). Your players can see the download source and speed.
+- Open **Profile settings → Game files** to change Minecraft versions or switch between releases of a personal modpack. **Versions in the same profile share your worlds.** Back up saves before downgrading or changing mods. Use a separate profile for separate worlds.
 
-Key directories:
-- `src/` - Frontend Svelte application
-- `electron/` - Electron main process code
-- `scripts/` - Build and utility scripts
-- `config/` - Configuration files
-- `shared/` - Code shared between renderer and main processes
-- `build-resources/` - Source files for building installers
-- `docs/` - Project documentation
+## Support
 
-## 🛠️ Development Setup
+[Contact zXord through the public issue form](https://github.com/zXord/Minecraft-Core/issues/new?template=bug_report.yml). Include your Windows and launcher versions, what you tried and the error message. Keep invites, account details, private server addresses and full logs out of public reports.
 
-To run the project locally:
+## Development
 
-1. Install Node.js 22.12 or newer
-2. Install dependencies with `npm install`
-3. Start the development app with `npm run dev`
-4. Run tests with `npm test`
-5. Build production assets with `npm run build`
+The Windows desktop, game launcher, services and browser panel are built in Rust. The Electron and Svelte sources are retained for reference and upgrade tests.
 
-## 🐛 Bug Reports
-
-Found a bug? Please open an issue with:
-- Operating system and version
-- Steps to reproduce
-- Expected vs actual behavior
-- Screenshots if applicable
-
-## 💡 Feature Requests
-
-Have an idea? We'd love to hear it! Open an issue with:
-- Clear description of the feature
-- Use case or problem it solves
-- Any implementation ideas
-
-
-## 📊 Stats
-
-![GitHub stars](https://img.shields.io/github/stars/zXord/Minecraft-Core)
-![GitHub forks](https://img.shields.io/github/forks/zXord/Minecraft-Core)
-![GitHub issues](https://img.shields.io/github/issues/zXord/Minecraft-Core)
-![GitHub license](https://img.shields.io/github/license/zXord/Minecraft-Core)
+[Build from source](docs/rust-preview.md#build) · [Run the tests](docs/rust-preview.md#verify) · [Project structure](docs/PROJECT_STRUCTURE.md) · [Release workflow](docs/windows-releases.md#github-actions)

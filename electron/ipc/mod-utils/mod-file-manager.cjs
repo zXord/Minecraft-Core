@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { app } = require('electron'); // Required for app.getPath('userData')
 const AdmZip = require('adm-zip');
 const { safeBaseName, safeFilePath } = require('../../utils/security-boundaries.cjs');
+const { markCurrentServerMutationDirty } = require('../../services/server-mutation-context.cjs');
 
 // Simple store implementation to persist mod categories
 const configDir = path.join(app.getPath('userData'), 'config');
@@ -13,11 +14,6 @@ const configFile = path.join(configDir, 'mod-categories.json');
 const UNASSIGNED_MODS_DIRNAME = 'mods_unassigned';
 const UNASSIGNED_MANIFEST_DIRNAME = 'minecraft-core-manifests-unassigned';
 const MOD_METADATA_SIGNATURE_VERSION = 1;
-
-// Create config directory if it doesn't exist
-if (!fsSync.existsSync(configDir)) {
-  fsSync.mkdirSync(configDir, { recursive: true });
-}
 
 // Simple store object to manage mod categories
 const modCategoriesStore = {  get: () => {
@@ -33,6 +29,7 @@ const modCategoriesStore = {  get: () => {
   },
   set: (data) => {
     try {
+      fsSync.mkdirSync(configDir, { recursive: true });
       fsSync.writeFileSync(configFile, JSON.stringify(data, null, 2), 'utf8');
       return true;
     } catch {
@@ -260,7 +257,7 @@ function mergeManifestWithJarMetadata(manifest, meta) {
   };
 }
 
-async function refreshManifestMetadataIfNeeded(manifest, manifestPath, possibleJarPaths) {
+async function refreshManifestMetadataIfNeeded(manifest, manifestPath, possibleJarPaths, { persist = false } = {}) {
   if (!manifest) {
     return null;
   }
@@ -295,7 +292,7 @@ async function refreshManifestMetadataIfNeeded(manifest, manifestPath, possibleJ
     changed = true;
   }
 
-  if (changed) {
+  if (changed && persist) {
     try {
       await fs.writeFile(manifestPath, JSON.stringify(nextManifest, null, 2), 'utf8');
     } catch {
@@ -324,13 +321,7 @@ async function listMods(serverPath) {
   const clientModsDir = path.join(clientPath, 'mods');
   const unassignedModsDir = path.join(serverPath, UNASSIGNED_MODS_DIRNAME);
   
-  await fs.mkdir(serverModsDir, { recursive: true });
-  await fs.mkdir(clientModsDir, { recursive: true }).catch(() => {
-    // Ignore client mods directory creation errors
-  });
-  await fs.mkdir(unassignedModsDir, { recursive: true });
-  
-  const serverFiles = await fs.readdir(serverModsDir);
+  const serverFiles = await fs.readdir(serverModsDir).catch(() => []);
   const serverModFiles = serverFiles.filter(file => file.toLowerCase().endsWith('.jar') && !file.endsWith('.disabled'));  const serverDisabledModFiles = serverFiles.filter(file => file.toLowerCase().endsWith('.jar.disabled'))
     .map(file => file.replace('.disabled', '')); // Remove .disabled extension for display
   
@@ -409,7 +400,7 @@ async function listMods(serverPath) {
   };
 }
 
-async function getInstalledModInfo(serverPath) {
+async function getInstalledModInfo(serverPath, { persistMetadata = false } = {}) {
   
   if (!serverPath) {
     throw new Error('Server path is required');
@@ -419,10 +410,13 @@ async function getInstalledModInfo(serverPath) {
   const modsDir = path.join(serverPath, 'mods');
   const clientModsDir = path.join(clientPath, 'mods');
   const unassignedModsDir = path.join(serverPath, UNASSIGNED_MODS_DIRNAME);
-  await fs.mkdir(modsDir, { recursive: true });
-  await fs.mkdir(clientModsDir, { recursive: true });
-  await fs.mkdir(unassignedModsDir, { recursive: true });
-    const enabledFiles = await fs.readdir(modsDir);
+  if (persistMetadata) {
+    markCurrentServerMutationDirty(serverPath);
+    await fs.mkdir(modsDir, { recursive: true });
+    await fs.mkdir(clientModsDir, { recursive: true });
+    await fs.mkdir(unassignedModsDir, { recursive: true });
+  }
+  const enabledFiles = await fs.readdir(modsDir).catch(() => []);
   const enabledMods = enabledFiles.filter(file => file.toLowerCase().endsWith('.jar') && !file.endsWith('.disabled'));
   
   // Get disabled mods (with .disabled extension)
@@ -469,9 +463,11 @@ async function getInstalledModInfo(serverPath) {
   let modInfo = [];
   
   try {
-    await fs.mkdir(serverManifestDir, { recursive: true });
-    await fs.mkdir(clientManifestDir, { recursive: true });
-    await fs.mkdir(unassignedManifestDir, { recursive: true });
+    if (persistMetadata) {
+      await fs.mkdir(serverManifestDir, { recursive: true });
+      await fs.mkdir(clientManifestDir, { recursive: true });
+      await fs.mkdir(unassignedManifestDir, { recursive: true });
+    }
     
     for (const modFile of allModFiles) {
       const serverManifestPath = path.join(serverManifestDir, `${modFile}.json`);
@@ -506,7 +502,7 @@ async function getInstalledModInfo(serverPath) {
           path.join(clientModsDir, modFile + '.disabled'),
           path.join(unassignedModsDir, modFile),
           path.join(unassignedModsDir, modFile + '.disabled')
-        ]);
+        ], { persist: persistMetadata });
 
         // Ensure fileName property is always set
         manifest.fileName = modFile;
@@ -534,7 +530,7 @@ async function getInstalledModInfo(serverPath) {
 }
 
 // Get installed mod info for a standalone client path
-async function getClientInstalledModInfo(clientPath) {
+async function getClientInstalledModInfo(clientPath, { persistMetadata = false } = {}) {
 
   if (!clientPath) {
     throw new Error('Client path is required');
@@ -543,8 +539,11 @@ async function getClientInstalledModInfo(clientPath) {
   const modsDir = path.join(clientPath, 'mods');
   const manifestDir = path.join(clientPath, 'minecraft-core-manifests');
   
-  await fs.mkdir(modsDir, { recursive: true });
-  await fs.mkdir(manifestDir, { recursive: true });
+  if (persistMetadata) {
+    markCurrentServerMutationDirty(clientPath);
+    await fs.mkdir(modsDir, { recursive: true });
+    await fs.mkdir(manifestDir, { recursive: true });
+  }
 
   const files = await fs.readdir(modsDir).catch(() => []);
   const modFiles = files
@@ -566,7 +565,7 @@ async function getClientInstalledModInfo(clientPath) {
         manifest = await refreshManifestMetadataIfNeeded(manifest, manifestPath, [
           path.join(modsDir, file),
           path.join(modsDir, file + '.disabled')
-        ]);
+        ], { persist: persistMetadata });
       }
 
       // Ensure fileName property is always set
@@ -612,10 +611,12 @@ async function getClientInstalledModInfo(clientPath) {
         modData.metadataSignatureVersion = MOD_METADATA_SIGNATURE_VERSION;
       }
 
-      try {
-        await fs.writeFile(manifestPath, JSON.stringify(modData, null, 2), 'utf8');
-      } catch {
-        // Ignore cache write failures; callers can still use the parsed metadata.
+      if (persistMetadata) {
+        try {
+          await fs.writeFile(manifestPath, JSON.stringify(modData, null, 2), 'utf8');
+        } catch {
+          // Ignore cache write failures; callers can still use the parsed metadata.
+        }
       }
 
       modInfo.push(modData);
@@ -623,6 +624,14 @@ async function getClientInstalledModInfo(clientPath) {
   }
 
   return modInfo;
+}
+
+async function migrateServerModMetadata(serverPath) {
+  return getInstalledModInfo(serverPath, { persistMetadata: true });
+}
+
+async function migrateClientModMetadata(clientPath) {
+  return getClientInstalledModInfo(clientPath, { persistMetadata: true });
 }
 
 async function saveDisabledMods(serverPath, disabledMods) {
@@ -634,6 +643,7 @@ async function saveDisabledMods(serverPath, disabledMods) {
     throw new Error('Disabled mods must be an array');
   }
   
+  markCurrentServerMutationDirty(serverPath);
   const configDirMgr = path.join(serverPath, 'minecraft-core-configs');
   await fs.mkdir(configDirMgr, { recursive: true });
   
@@ -687,11 +697,8 @@ async function getDisabledMods(serverPath) {
     throw new Error('Server path is required');
   }
   
-  const modsDir = path.join(serverPath, 'mods');
-  await fs.mkdir(modsDir, { recursive: true });
-  
   const configDirMgr = path.join(serverPath, 'minecraft-core-configs');
-  await fs.mkdir(configDirMgr, { recursive: true });
+  const modsDir = path.join(serverPath, 'mods');
   
   const disabledModsPath = path.join(configDirMgr, 'disabled-mods.json');
   let disabledMods = [];
@@ -729,14 +736,7 @@ async function getDisabledMods(serverPath) {
     }
   }
   
-  // Update the config file with the current state
-  try {
-    await fs.writeFile(disabledModsPath, JSON.stringify(disabledMods, null, 2));
-  } catch {
-    // Ignore config file write errors
-  }
-  
-  // Migration: Check old mods_disabled folder for any remaining files
+  // Include legacy disabled files in the read result without migrating them.
   try {
     const oldDisabledModsDir = path.join(serverPath, 'mods_disabled');
     const oldDisabledFiles = await fs.readdir(oldDisabledModsDir);
@@ -748,10 +748,6 @@ async function getDisabledMods(serverPath) {
       }
     }
     
-    if (oldDisabledModFileNames.length > 0) {
-      // Update config with any found old disabled mods
-      await fs.writeFile(disabledModsPath, JSON.stringify(disabledMods, null, 2));
-    }
   } catch {
     // Old folder doesn't exist or can't be read, which is fine
   }
@@ -761,31 +757,196 @@ async function getDisabledMods(serverPath) {
 
 // ---------------- Ignored Mod Updates Persistence -----------------
 // Structure: { [fileName]: { ids: string[], vers: string[] } }
-async function getIgnoredModUpdates(serverPath) {
-  if (!serverPath) throw new Error('Server path is required');
-  const configDirMgr = path.join(serverPath, 'minecraft-core-configs');
-  await fs.mkdir(configDirMgr, { recursive: true });
-  const ignoredPath = path.join(configDirMgr, 'ignored-mod-updates.json');
+function canonicalJsonValue(value, seen = new Set()) {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (!value || typeof value !== 'object' || seen.has(value)) {
+    throw new Error('Ignored updates data must contain plain JSON values');
+  }
+
+  seen.add(value);
   try {
-    const raw = await fs.readFile(ignoredPath, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return {};
-    return parsed;
-  } catch {
-    return {};
+    if (Array.isArray(value)) return value.map(item => canonicalJsonValue(item, seen));
+    if (Object.getPrototypeOf(value) !== Object.prototype || Object.getOwnPropertySymbols(value).length > 0) {
+      throw new Error('Ignored updates data must contain plain JSON objects');
+    }
+    const normalized = {};
+    for (const key of Object.keys(value).sort((left, right) => left.localeCompare(right, 'en-US'))) {
+      normalized[key] = canonicalJsonValue(value[key], seen);
+    }
+    return normalized;
+  } finally {
+    seen.delete(value);
   }
 }
 
-async function saveIgnoredModUpdates(serverPath, data) {
-  if (!serverPath) throw new Error('Server path is required');
-  if (!data || typeof data !== 'object') throw new Error('Ignored updates data must be an object');
-  const configDirMgr = path.join(serverPath, 'minecraft-core-configs');
-  await fs.mkdir(configDirMgr, { recursive: true });
-  const ignoredPath = path.join(configDirMgr, 'ignored-mod-updates.json');
+function canonicalIgnoredUpdates(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('Ignored updates data must be an object');
+  }
+  const value = canonicalJsonValue(data);
+  return {
+    compact: JSON.stringify(value),
+    formatted: JSON.stringify(value, null, 2)
+  };
+}
+
+const IGNORED_UPDATES_RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+// Waits between rename attempts, shared by every rename of one save. The save
+// holds the server's mutation reservation, and Start is refused meanwhile.
+const IGNORED_UPDATES_RENAME_RETRY_DELAYS_MS = Object.freeze([25, 50, 75]);
+
+// The stored object, or null when the bytes are not a usable ignored-updates
+// object (empty, truncated, NUL-filled or non-object JSON). A leading UTF-8 BOM
+// from a hand edit is not damage.
+function parseIgnoredUpdatesText(raw) {
+  const text = typeof raw === 'string' && raw.charCodeAt(0) === 0xFEFF ? raw.slice(1) : raw;
+  let parsed;
   try {
-    await fs.writeFile(ignoredPath, JSON.stringify(data, null, 2));
+    parsed = JSON.parse(text);
   } catch {
-    // Silent failure; caller can decide to log if needed
+    return null;
+  }
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+}
+
+// Read-only check of the server folder itself: null when it is a folder, or the
+// error saying it is missing or not a folder. Other inspection failures throw.
+async function ignoredUpdatesServerFolderProblem(serverPath) {
+  let stats;
+  try {
+    stats = await fs.stat(serverPath);
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return error;
+    throw error;
+  }
+  if (stats.isDirectory()) return null;
+  return Object.assign(new Error(`ENOTDIR: not a directory, stat '${serverPath}'`), {
+    code: 'ENOTDIR',
+    syscall: 'stat',
+    path: serverPath
+  });
+}
+
+async function renameIgnoredUpdatesFile(source, target, retryDelays) {
+  while (true) {
+    try {
+      await fs.rename(source, target);
+      return;
+    } catch (error) {
+      // Windows: antivirus, indexers or sync clients briefly hold the file.
+      if (!IGNORED_UPDATES_RENAME_RETRY_CODES.has(error?.code) || retryDelays.length === 0) throw error;
+      await new Promise(resolve => setTimeout(resolve, retryDelays.shift()));
+    }
+  }
+}
+
+// Writes and flushes the new content beside the target, which is then replaced
+// by a rename: readers see the old or the new file, never a torn one.
+async function writeIgnoredUpdatesTemporaryFile(ignoredPath, text) {
+  const temporaryPath = path.join(
+    path.dirname(ignoredPath),
+    `.${path.basename(ignoredPath)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
+  );
+  const handle = await fs.open(temporaryPath, 'wx');
+  let handleOpen = true;
+  try {
+    await handle.writeFile(text, 'utf8');
+    await handle.sync();
+    handleOpen = false;
+    await handle.close();
+  } catch (error) {
+    if (handleOpen) {
+      try { await handle.close(); } catch { /* keep the write failure */ }
+    }
+    try { await fs.unlink(temporaryPath); } catch { /* keep the write failure */ }
+    throw error;
+  }
+  return temporaryPath;
+}
+
+// Read-only, because the read channel runs outside any server reservation.
+async function getIgnoredModUpdates(serverPath) {
+  if (!serverPath) throw new Error('Server path is required');
+  const configDirMgr = path.join(serverPath, 'minecraft-core-configs');
+  const ignoredPath = path.join(configDirMgr, 'ignored-mod-updates.json');
+  let raw;
+  try {
+    raw = await fs.readFile(ignoredPath, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+      // A missing server folder is not "no ignored updates": the renderer must
+      // not let an empty state built on it replace the folder's real file later.
+      if (await ignoredUpdatesServerFolderProblem(serverPath)) return { found: false, data: {}, rootMissing: true };
+      if (error.code === 'ENOENT') return { found: false, data: {} };
+    }
+    // Other I/O failures (locked, denied, not a file) stay failures: the renderer
+    // journals edits and retries on the next activation.
+    throw error;
+  }
+  const parsed = parseIgnoredUpdatesText(raw);
+  // v26.6.1 read unusable content as {}. Keep that, but say so: the renderer
+  // saves its merged state once, and the saver sets the old bytes aside.
+  if (parsed === null) return { found: false, data: {}, unreadable: true };
+  return { found: true, data: parsed };
+}
+
+// options.replaceOnlyUnreadable: the snapshot was built on a file that could not
+// be read or on a missing server folder, so it may only replace a missing or
+// unreadable file, never one that reads as different valid data.
+async function saveIgnoredModUpdates(serverPath, data, options = null) {
+  if (!serverPath) throw new Error('Server path is required');
+  const canonical = canonicalIgnoredUpdates(data);
+  const configDirMgr = path.join(serverPath, 'minecraft-core-configs');
+  const ignoredPath = path.join(configDirMgr, 'ignored-mod-updates.json');
+  // Never create a missing or moved server folder. Throwing instead of reporting
+  // "unchanged" keeps the renderer's journal until the folder is back.
+  const folderProblem = await ignoredUpdatesServerFolderProblem(serverPath);
+  if (folderProblem) throw folderProblem;
+  let raw = null;
+  try {
+    raw = await fs.readFile(ignoredPath, 'utf8');
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+    if (canonical.compact === '{}') return false;
+  }
+  const existing = raw === null ? null : parseIgnoredUpdatesText(raw);
+  if (existing !== null) {
+    try {
+      if (canonicalIgnoredUpdates(existing).compact === canonical.compact) return false;
+    } catch { /* not comparable: replaced below */ }
+    if (options?.replaceOnlyUnreadable === true) {
+      const changed = new Error('The ignored updates file is readable again and must be reloaded before saving');
+      changed.code = 'IGNORED_UPDATES_CHANGED';
+      throw changed;
+    }
+  }
+
+  markCurrentServerMutationDirty(serverPath);
+  // Only the config folder is created, inside a server folder that exists.
+  try {
+    await fs.mkdir(configDirMgr);
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
+  }
+  const retryDelays = [...IGNORED_UPDATES_RENAME_RETRY_DELAYS_MS];
+  const temporaryPath = await writeIgnoredUpdatesTemporaryFile(ignoredPath, canonical.formatted);
+  try {
+    // Unusable bytes (for example a file torn by an older non-atomic save) are
+    // set aside rather than overwritten. Blank content (whitespace, NUL or a lone
+    // byte order mark, which \s matches) holds nothing to keep.
+    if (raw !== null && existing === null && raw.replace(/[\s\0]/g, '') !== '') {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      await renameIgnoredUpdatesFile(
+        ignoredPath,
+        `${ignoredPath}.unreadable-${stamp}-${crypto.randomBytes(3).toString('hex')}`,
+        retryDelays
+      );
+    }
+    await renameIgnoredUpdatesFile(temporaryPath, ignoredPath, retryDelays);
+  } catch (error) {
+    try { await fs.unlink(temporaryPath); } catch { /* keep the publish failure */ }
+    throw error;
   }
   return true;
 }
@@ -813,6 +974,7 @@ async function addMod(serverPath, modPath) {
   const fileName = safeBaseName(path.basename(modPath), 'mod file name', { allowedExtensions: ['.jar'] });
   const targetPath = safeFilePath(modsDir, fileName, 'mod file name', { allowedExtensions: ['.jar'] });
   
+  markCurrentServerMutationDirty(serverPath);
   await fs.mkdir(modsDir, { recursive: true });
   
   try {
@@ -862,6 +1024,7 @@ async function deleteMod(serverPath, modName) {
   
   for (const modPath of possiblePaths) {    try {
       await fs.access(modPath);  // Check if file exists
+      markCurrentServerMutationDirty(serverPath);
       await fs.unlink(modPath);  // Delete the file
       deletedFromPaths.push(modPath);
       // Don't break - continue checking other locations
@@ -884,6 +1047,7 @@ async function deleteMod(serverPath, modName) {
   for (const manifestPath of manifestPaths) {
     try {
       await fs.access(manifestPath);
+      markCurrentServerMutationDirty(serverPath);
       await fs.unlink(manifestPath);    } catch (error) {
       // Silently ignore manifest deletion errors as they're not critical
       if (error.code !== 'ENOENT') {
@@ -951,6 +1115,7 @@ async function directAddMod({ serverPath, fileName, buffer }) {
   fileName = safeBaseName(fileName, 'file name', { allowedExtensions: ['.jar'] });
   const modsDir = path.join(serverPath, UNASSIGNED_MODS_DIRNAME);
   const targetPath = safeFilePath(modsDir, fileName, 'file name', { allowedExtensions: ['.jar'] });
+    markCurrentServerMutationDirty(serverPath);
     await fs.mkdir(modsDir, { recursive: true });
   await fs.writeFile(targetPath, new Uint8Array(buffer));
   
@@ -977,6 +1142,7 @@ async function moveModFile({ fileName, newCategory, serverPath }) {
   const unassignedModsDir = path.join(serverPath, UNASSIGNED_MODS_DIRNAME);
   const unassignedManifestDir = path.join(serverPath, UNASSIGNED_MANIFEST_DIRNAME);
 
+  markCurrentServerMutationDirty(serverPath);
   await fs.mkdir(serverModsDir, { recursive: true });
   await fs.mkdir(clientModsDir, { recursive: true }).catch(err => {
     throw new Error(`Could not create client mods directory: ${err.message}`);
@@ -1165,6 +1331,8 @@ module.exports = {
   listMods,
   getInstalledModInfo,
   getClientInstalledModInfo,
+  migrateServerModMetadata,
+  migrateClientModMetadata,
   saveDisabledMods,
   getDisabledMods,
   addMod,

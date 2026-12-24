@@ -1,0 +1,117 @@
+[package]
+name = "minecraft-core"
+version = "26.12.1"
+edition = "2024"
+rust-version = "1.93"
+publish = false
+default-run = "minecraft-core"
+
+[features]
+default = ["desktop"]
+distribution = [
+    "desktop",
+    "windows/Data_Xml_Dom",
+    "windows/UI_Notifications",
+    "windows/Win32_System_WinRT",
+    "windows/Win32_System_Com_StructuredStorage",
+    "windows/Win32_System_Variant",
+    "windows/Win32_UI_Shell_PropertiesSystem",
+    "windows/Win32_Storage_EnhancedStorage",
+    "windows/Win32_Storage_FileSystem",
+]
+desktop = [
+    "dep:windows",
+    "dep:egui",
+    "dep:egui-winit",
+    "dep:softbuffer",
+    "dep:egui_software_backend",
+    "dep:bytemuck",
+    "dep:tray-icon",
+    "dep:rfd",
+    "dep:image",
+]
+
+[[bin]]
+name = "minecraft-core"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+dunce = "1"
+flate2 = "1"
+getrandom = "0.4"
+fastnbt = "2"
+hex = "0.4"
+percent-encoding = "2"
+regex = "1"
+rars = { version = "0.13.4", default-features = false }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+subtle = "2"
+socket2 = "0.6"
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+tempfile = "3"
+toml = "0.9"
+url = "2"
+unicode-normalization = "0.1"
+md-5 = "0.10"
+uuid = { version = "1", features = ["v3", "v4", "serde"] }
+walkdir = "2"
+zip = { version = "6", default-features = false, features = ["deflate"] }
+axum = "0.8"
+futures-util = "0.3"
+hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "json",
+    "rustls-tls-native-roots-no-provider",
+    "gzip",
+    "stream",
+] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time", "sync", "fs", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+egui = { version = "0.33", features = ["accesskit"], optional = true }
+egui-winit = { version = "0.33", features = ["accesskit"], optional = true }
+softbuffer = { version = "0.4", optional = true }
+egui_software_backend = { version = "0.0.2", default-features = false, features = ["std"], optional = true }
+bytemuck = { version = "1", optional = true }
+image = { version = "0.25", default-features = false, features = ["png","jpeg","webp"], optional = true }
+rfd = { version = "0.15", optional = true }
+tray-icon = { version = "0.21", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", optional = true, features = [
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_JobObjects",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Registry",
+] }
+
+[dev-dependencies]
+webbrowser = "1"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus"] }

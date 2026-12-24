@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { JavaManager } = require('./minecraft-launcher/java-manager.cjs');
+const { markCurrentServerMutationDirty } = require('./server-mutation-context.cjs');
 const utils = require('./minecraft-launcher/utils.cjs');
 
 /**
@@ -10,12 +11,26 @@ const utils = require('./minecraft-launcher/utils.cjs');
  * Uses server-specific Java directory (serverPath/java/) for each server
  */
 class ServerJavaManager extends JavaManager {
-  constructor(serverPath = null) {
+  constructor(serverPath = null, options = {}) {
+    const { onMutation = markCurrentServerMutationDirty } = options;
     // Initialize with no client path to use global directory as fallback
-    super(null);
-    
+    super(null, options);
+
+    this.onMutation = typeof onMutation === 'function' ? onMutation : markCurrentServerMutationDirty;
+
     // Set server-specific Java directory
     this.setServerPath(serverPath);
+  }
+
+  beforeFilesystemMutation(targetPath) {
+    if (!this.serverPath || typeof this.onMutation !== 'function') return false;
+    const marked = this.onMutation(this.serverPath, targetPath);
+    if (marked !== true) {
+      const error = new Error('Server Java filesystem mutation requires an active server mutation lease');
+      error.code = 'INVALID_REQUEST';
+      throw error;
+    }
+    return true;
   }
   
   /**
@@ -34,10 +49,8 @@ class ServerJavaManager extends JavaManager {
       this.javaBaseDir = path.join(os.homedir(), '.minecraft-core', 'server-java');
     }
     
-    // Ensure Java directory exists
-    if (!fs.existsSync(this.javaBaseDir)) {
-      fs.mkdirSync(this.javaBaseDir, { recursive: true });
-    }
+    // The directory is created lazily by the first write so read-only checks
+    // remain read-only and do not advance the server content revision.
   }
   
   /**
@@ -67,12 +80,12 @@ class ServerJavaManager extends JavaManager {
    * @param {Function} progressCallback - Progress callback function
    * @returns {Promise<{success: boolean, javaPath?: string, error?: string}>}
    */
-  async ensureJavaForMinecraft(minecraftVersion, progressCallback) {
+  async ensureJavaForMinecraft(minecraftVersion, progressCallback, options = {}) {
     const javaRequirement = await utils.resolveRequiredJavaVersion(minecraftVersion);
     const requiredJavaVersion = javaRequirement.requiredJavaVersion;
     
     try {
-      const result = await this.ensureJava(requiredJavaVersion, progressCallback);
+      const result = await this.ensureJava(requiredJavaVersion, progressCallback, options);
       return {
         ...result,
         requiredJavaVersion,

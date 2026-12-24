@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 2,
+  "architecture": "x64",
+  "runtimeIdentifier": "win-x64",
+  "targetFramework": "net8.0-windows",
+  "sdkVersion": "10.0.204",
+  "runtimeMode": "in-memory-single-file",
+  "files": {
+    "ArchiveWorker.exe": {
+      "size": 67764851,
+      "sha256": "279e3beb4c2b7e9425b7768be27764661eb53ff6e8d7b6da8823c3bfaff58083"
+    }
+  }
+}

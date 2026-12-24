@@ -3,7 +3,15 @@ const appStore = require('../utils/app-store.cjs');
 const { safeSend } = require('../utils/safe-send.cjs');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('node:crypto');
+const yauzl = require('yauzl');
 const { getLoggerHandlers } = require('./logger-handlers.cjs');
+const { inspectFolderEvidence } = require('../services/modpacks/instance-ownership.cjs');
+const { createModpackStateObserver } = require('../services/modpacks/state/modpack-state-repository.cjs');
+const { ModpackError } = require('../services/modpacks/errors.cjs');
+const { canonicalCoordinatorSelector } = require('../services/coordinator-identity.cjs');
+const { getServerMutationCoordinator } = require('../services/server-mutation-context.cjs');
+const { runInWriteLane } = require('../services/server-mutation-policy.cjs');
 const {
   DEFAULT_BACKUP_AUTOMATION,
   getDefaultServerConfig,
@@ -134,18 +142,17 @@ class BackupSizeTracker {
 
       const backupDir = path.join(serverPath, 'backups');
 
-      // Check if backup directory exists, create if needed
+      // Size reads are observational; backup creation owns directory setup.
       try {
         if (!fs.existsSync(backupDir)) {
-          logger.info('Backup directory does not exist, creating it', {
+          logger.debug('Backup directory does not exist', {
             category: 'backup',
             data: { backupDir }
           });
-          fs.mkdirSync(backupDir, { recursive: true });
           return { totalSize: 0, backupCount: 0, cached: false };
         }
       } catch (dirError) {
-        logger.error('Failed to access or create backup directory', {
+        logger.error('Failed to access backup directory', {
           category: 'backup',
           data: {
             backupDir,
@@ -299,17 +306,17 @@ class BackupSizeTracker {
         this.watchers.delete(serverPath);
       }
 
-      // Ensure backup directory exists
+      // Watch setup is observational; an explicit backup creation owns mkdir.
       try {
         if (!fs.existsSync(backupDir)) {
-          fs.mkdirSync(backupDir, { recursive: true });
-          logger.info('Created backup directory for watcher', {
+          logger.debug('Backup directory is not available for watching', {
             category: 'backup',
             data: { backupDir }
           });
+          return false;
         }
       } catch (dirError) {
-        throw new Error(`Cannot create backup directory: ${dirError.message}`);
+        throw new Error(`Cannot access backup directory: ${dirError.message}`);
       }
 
       // Create watcher with error handling
@@ -600,6 +607,41 @@ function findTrackedServerPath(candidatePath, { existingOnly = false } = {}) {
   return match;
 }
 
+function automatedBackupTarget(serverPath, expected = null) {
+  const instances = appStore.get('instances') || [];
+  const instance = instances.find(candidate => candidate?.type === 'server' &&
+    normalizeServerPath(candidate.path) === normalizeServerPath(serverPath) &&
+    (!expected || candidate.id === expected.serverRegistrationId));
+  if (!instance) throw new ModpackError('INVALID_REQUEST', 'The server mutation request is invalid');
+  const selector = canonicalCoordinatorSelector({
+    instances, selector: { instanceId: instance.id, serverPath }, coordinator: getServerMutationCoordinator()
+  });
+  if (!selector.instanceId || (expected && (selector.instanceId !== expected.selector.instanceId ||
+      normalizeServerPath(selector.serverPath) !== normalizeServerPath(expected.selector.serverPath)))) {
+    throw new ModpackError('INVALID_REQUEST', 'The server mutation request is invalid');
+  }
+  // A shared folder can already be bound to its client registration. Keep that
+  // canonical lease identity distinct from the concrete server that armed us.
+  return Object.freeze({ selector, serverRegistrationId: instance.id });
+}
+
+function runAutomatedBackupMutation(target, work) {
+  const coordinator = getServerMutationCoordinator();
+  const { serverPath } = target.selector;
+  const { selector } = automatedBackupTarget(serverPath, target);
+  // A timer inherits the configure/startup call's async context, whose ordinary
+  // lease has since ended. Acquire fresh authority; the coordinator still
+  // rejects foreign or lifecycle/recovery authority and pending recovery.
+  return coordinator.runMutation(selector, {
+    operation: 'automated-backup', operationId: `automated-backup-${crypto.randomUUID()}`,
+    revisionMode: 'auto', quiesce: null, ordinary: true
+  }, lease => runInWriteLane(coordinator, 'backups-meta', lease.serverPath, () => {
+    // Registration may change while admission or the shared settings lane waits.
+    automatedBackupTarget(serverPath, target);
+    return work();
+  }));
+}
+
 function getPreferredTrackedServerPath(preferredPath = '', { existingOnly = false } = {}) {
   const preferredMatch = findTrackedServerPath(preferredPath, { existingOnly });
   if (preferredMatch) {
@@ -663,7 +705,98 @@ function saveBackupSettings(serverPath, settings) {
   return merged;
 }
 
-function createBackupHandlers() {
+// A full restore extracts everything the archive holds, so on a modpack-managed
+// server it would silently roll back .minecraft-core-state and the managed pack
+// files (owner decision Q11). Those restores are refused before anything is
+// written; world restores stay allowed. Servers without lifecycle evidence, which
+// is every v26.6.1 server, skip this check and restore exactly as before.
+const MANAGED_BACKUP_RESTORE_BLOCKED = 'MANAGED_BACKUP_RESTORE_BLOCKED';
+const MANAGED_BACKUP_RESTORE_MESSAGE = 'Full backup restore is disabled while this server is managed by a modpack, because it would also roll back the modpack\'s files and records. Use Modpack > Restore-point rollback to return to an earlier pack state, or review Detach in Modpack first to restore this backup. World backups can still be restored.';
+const UNCHECKED_BACKUP_RESTORE_MESSAGE = 'Full backup restore is paused because this server\'s modpack ownership could not be checked, and the restore could roll back the modpack\'s files and records. Open Modpack to review it: use Restore-point rollback, or review Detach first to restore this backup. World backups can still be restored.';
+// The folders a world backup holds and a world restore replaces (backup-service getWorldDirs).
+const WORLD_RESTORE_FOLDERS = new Set(['world', 'world_nether', 'world_the_end']);
+// Set when the IPC handlers are registered. The browser panel restores through
+// restoreServerBackup in this process and must read the same modpack state.
+let registeredStateRepositoryGetter = null;
+
+// Applies the name normalisation AdmZip uses when it extracts. The raw name is
+// read as latin1: separators and dots are ASCII, so every name decoder agrees on
+// the folder an entry lands in.
+function isWorldFolderEntry(rawName) {
+  const normalized = path.posix.normalize(`/${rawName.toString('latin1').split('\\').join('/')}`);
+  return WORLD_RESTORE_FOLDERS.has(normalized.slice(1).split('/')[0]);
+}
+
+// Reads only the central directory, so a large backup is not loaded twice.
+function backupHoldsOnlyWorldFolders(zipPath) {
+  return new Promise(resolve => {
+    yauzl.open(zipPath, { lazyEntries: true, autoClose: false, decodeStrings: false }, (openError, zipFile) => {
+      if (openError || !zipFile) {
+        resolve(false);
+        return;
+      }
+      let settled = false;
+      const settle = worldOnly => {
+        if (settled) return;
+        settled = true;
+        zipFile.close();
+        resolve(worldOnly);
+      };
+      zipFile.on('error', () => settle(false));
+      zipFile.on('entry', entry => {
+        if (isWorldFolderEntry(entry.fileName)) zipFile.readEntry();
+        else settle(false);
+      });
+      zipFile.once('end', () => settle(true));
+      zipFile.readEntry();
+    });
+  });
+}
+
+function modpackRestoreRefusal(message) {
+  return { success: false, error: message, code: MANAGED_BACKUP_RESTORE_BLOCKED };
+}
+
+// Read-only. Returns a refusal when the restore would replace files outside the
+// world folders of a server whose modpack is attached (Tier B) or whose modpack
+// state cannot be read; otherwise null.
+async function checkModpackServerRestore({ serverPath, name }, getModpackStateRepository) {
+  if (typeof serverPath !== 'string' || typeof name !== 'string') return null;
+  if (inspectFolderEvidence(serverPath, { kinds: ['server'] }).state === 'unmanaged') return null;
+  const backupDir = path.resolve(backupService.getBackupDir(serverPath));
+  const zipPath = path.resolve(backupDir, name);
+  // restoreBackup refuses other names, and missing archives, without changing anything.
+  if (path.dirname(zipPath) !== backupDir || !fs.existsSync(zipPath)) return null;
+  if (await backupHoldsOnlyWorldFolders(zipPath)) return null;
+  let current;
+  try {
+    const repository = typeof getModpackStateRepository === 'function' ? getModpackStateRepository() : null;
+    current = await createModpackStateObserver({ repository }).read(serverPath);
+  } catch {
+    return modpackRestoreRefusal(UNCHECKED_BACKUP_RESTORE_MESSAGE);
+  }
+  if (current === null || current?.state?.modpackManaged === false) return null;
+  return modpackRestoreRefusal(current?.state?.modpackManaged === true
+    ? MANAGED_BACKUP_RESTORE_MESSAGE
+    : UNCHECKED_BACKUP_RESTORE_MESSAGE);
+}
+
+// The one entry point for restoring a server backup, used by IPC and the browser panel.
+async function restoreServerBackup(request, { getModpackStateRepository = registeredStateRepositoryGetter } = {}) {
+  const { serverPath, name } = request || {};
+  const refusal = await checkModpackServerRestore({ serverPath, name }, getModpackStateRepository);
+  if (refusal) {
+    logger.warn('Backup restore refused to protect modpack state', {
+      category: 'backup',
+      data: { serverPath, backupName: name, code: refusal.code }
+    });
+    return refusal;
+  }
+  return backupService.restoreBackup(request);
+}
+
+function createBackupHandlers({ getModpackStateRepository = null } = {}) {
+  registeredStateRepositoryGetter = getModpackStateRepository;
   logger.info('Backup handlers initialized', {
     category: 'backup',
     data: { handler: 'createBackupHandlers' }
@@ -1025,7 +1158,7 @@ function createBackupHandlers() {
           }
         });
 
-        const result = await backupService.restoreBackup({ serverPath, name, serverStatus });
+        const result = await restoreServerBackup({ serverPath, name, serverStatus }, { getModpackStateRepository });
         const duration = Date.now() - startTime;
 
         logger.warn('Backup restore completed', {
@@ -2938,6 +3071,8 @@ function startAutomatedBackups(settings, serverPath) {
     return;
   }
 
+  const target = automatedBackupTarget(serverPath);
+
   // Clear any existing timeout
   if (autoBackupTimeoutId) {
     logger.debug('Clearing existing backup scheduler timeout', {
@@ -2952,7 +3087,10 @@ function startAutomatedBackups(settings, serverPath) {
   }
 
   // Calculate when the next backup should run
-  function scheduleNextBackup() {
+  function scheduleNextBackup(completedTimer = null) {
+    // A queued configure call or shutdown can replace/clear the current handle
+    // while this backup finalizes. Only its own current timer may arm a successor.
+    if (completedTimer !== null && autoBackupTimeoutId !== completedTimer) return;
     const now = new Date();
     // Always use the latest settings from the store (in case they changed since the last run)
     const currentSettings = getBackupSettings(serverPath || '') || settings;
@@ -3038,90 +3176,85 @@ function startAutomatedBackups(settings, serverPath) {
     });
 
     // Schedule the backup to run at the exact time
-    autoBackupTimeoutId = setTimeout(async () => {
+    const scheduledTimer = setTimeout(async () => {
       try {
-        const currentSettings = getBackupSettings(serverPath || '') || settings;
+        const completed = await runAutomatedBackupMutation(target, async () => {
+          const currentSettings = getBackupSettings(serverPath || '') || settings;
 
-        logger.info('Executing scheduled backup', {
-          category: 'backup',
-          data: {
-            function: 'scheduleNextBackup',
-            trigger: 'auto',
-            type: currentSettings.type,
-            serverPath,
-            scheduledTime: new Date().toISOString()
-          }
-        });
-
-        // Double-check that backups are still enabled
-        if (!currentSettings.enabled) {
-          logger.warn('Scheduled backup cancelled - backups disabled', {
+          logger.info('Executing scheduled backup', {
             category: 'backup',
             data: {
               function: 'scheduleNextBackup',
-              enabled: currentSettings.enabled,
-              serverPath
+              trigger: 'auto',
+              type: currentSettings.type,
+              serverPath,
+              scheduledTime: new Date().toISOString()
             }
           });
-          return;
-        }
 
-        const now = new Date();
-        const startTime = Date.now();
+          // Double-check that backups are still enabled
+          if (!currentSettings.enabled) {
+            logger.warn('Scheduled backup cancelled - backups disabled', {
+              category: 'backup',
+              data: {
+                function: 'scheduleNextBackup',
+                enabled: currentSettings.enabled,
+                serverPath
+              }
+            });
+            return;
+          }
 
-        const result = await backupService.safeCreateBackup({
-          serverPath,
-          type: currentSettings.type || 'world',
-          trigger: 'auto'
+          const now = new Date();
+          const startTime = Date.now();
+
+          const result = await backupService.safeCreateBackup({
+            serverPath,
+            type: currentSettings.type || 'world',
+            trigger: 'auto'
+          });
+
+          const duration = Date.now() - startTime;
+
+          // Update last run time
+          const updatedSettings = { ...currentSettings, lastRun: now.toISOString() };
+          saveBackupSettings(serverPath, updatedSettings);
+
+          // Apply retention policy
+          if (currentSettings.retentionCount) {
+            logger.debug('Applying retention policy for scheduled backup', {
+              category: 'backup',
+              data: {
+                function: 'scheduleNextBackup',
+                retentionCount: currentSettings.retentionCount,
+                serverPath
+              }
+            });
+            await backupService.cleanupAutomaticBackups(serverPath, currentSettings.retentionCount);
+          }
+
+          return { result, duration, type: currentSettings.type, now };
         });
+        if (!completed) return; // Disabled while waiting for admission.
 
-        const duration = Date.now() - startTime;
-
-        // Update last run time
-        const updatedSettings = { ...currentSettings, lastRun: now.toISOString() };
-        saveBackupSettings(serverPath, updatedSettings);
-
+        // Final revision publication must settle before reporting success or
+        // arming the next timer; failure below also schedules exactly once.
         logger.info('Scheduled backup completed successfully', {
           category: 'performance',
           data: {
-            function: 'scheduleNextBackup',
-            duration,
-            backupName: result?.name,
-            backupSize: result?.size,
-            type: currentSettings.type,
-            trigger: 'auto',
-            serverPath
+            function: 'scheduleNextBackup', duration: completed.duration,
+            backupName: completed.result?.name, backupSize: completed.result?.size,
+            type: completed.type, trigger: 'auto', serverPath
           }
         });
-
-        // Apply retention policy
-        if (currentSettings.retentionCount) {
-          logger.debug('Applying retention policy for scheduled backup', {
-            category: 'backup',
-            data: {
-              function: 'scheduleNextBackup',
-              retentionCount: currentSettings.retentionCount,
-              serverPath
-            }
-          });
-          await backupService.cleanupAutomaticBackups(serverPath, currentSettings.retentionCount);
-        }
-
         safeSend('backup-notification', {
           success: true,
-          message: `✅ ${currentSettings.type === 'full' ? 'Full' : 'World-only'} auto-backup created at ${now.toLocaleString()}`
+          message: `✅ ${completed.type === 'full' ? 'Full' : 'World-only'} auto-backup created at ${completed.now.toLocaleString()}`
         });
-
-        // Schedule the next backup
         logger.debug('Scheduling next automated backup after successful completion', {
-          category: 'backup',
-          data: {
-            function: 'scheduleNextBackup',
-            serverPath
-          }
+          category: 'backup', data: { function: 'scheduleNextBackup', serverPath }
         });
-        scheduleNextBackup();
-
+        scheduleNextBackup(scheduledTimer);
       } catch (err) {
         logger.error(`Scheduled backup failed: ${err.message}`, {
           category: 'backup',
@@ -3148,9 +3281,10 @@ function startAutomatedBackups(settings, serverPath) {
             previousAttemptFailed: true
           }
         });
-        scheduleNextBackup();
+        scheduleNextBackup(scheduledTimer);
       }
     }, msUntilNextRun);
+    autoBackupTimeoutId = scheduledTimer;
   }
 
   // Start the scheduling
@@ -3285,59 +3419,62 @@ function loadBackupManager() {
         }
       });
 
+      const target = automatedBackupTarget(serverPath);
+
       // Run the backup with a delay to ensure app is fully loaded
       setTimeout(async () => {
         const startTime = Date.now();
 
         try {
-          logger.info('Executing app-launch backup', {
-            category: 'backup',
-            data: {
-              function: 'loadBackupManager',
-              trigger: 'app-launch',
-              type: settings.type,
-              serverPath
-            }
-          });
-
-          const result = await backupService.safeCreateBackup({
-            serverPath,
-            type: settings.type || 'world',
-            trigger: 'app-launch'
-          });
-
-          const duration = Date.now() - startTime;
-
-          // Update last run time
-          const updatedSettings = { ...settings, lastRun: new Date().toISOString() };
-          saveBackupSettings(serverPath, updatedSettings);
-
-          logger.info('App-launch backup completed successfully', {
-            category: 'performance',
-            data: {
-              function: 'loadBackupManager',
-              duration,
-              backupName: result?.name,
-              backupSize: result?.size,
-              type: settings.type,
-              trigger: 'app-launch'
-            }
-          });
-
-          // Apply retention policy
-          if (settings.retentionCount) {
-            logger.debug('Applying retention policy for app-launch backup', {
+          const completed = await runAutomatedBackupMutation(target, async () => {
+            const currentSettings = getBackupSettings(serverPath);
+            if (!currentSettings.runOnLaunch) return;
+            logger.info('Executing app-launch backup', {
               category: 'backup',
               data: {
                 function: 'loadBackupManager',
-                retentionCount: settings.retentionCount,
+                trigger: 'app-launch',
+                type: currentSettings.type,
                 serverPath
               }
             });
-            await backupService.cleanupAutomaticBackups(serverPath, settings.retentionCount);
-          }
 
-          // Send notification
+            const result = await backupService.safeCreateBackup({
+              serverPath,
+              type: currentSettings.type || 'world',
+              trigger: 'app-launch'
+            });
+
+            const duration = Date.now() - startTime;
+
+            // Update last run time
+            const updatedSettings = { ...currentSettings, lastRun: new Date().toISOString() };
+            saveBackupSettings(serverPath, updatedSettings);
+
+            // Apply retention policy
+            if (currentSettings.retentionCount) {
+              logger.debug('Applying retention policy for app-launch backup', {
+                category: 'backup',
+                data: {
+                  function: 'loadBackupManager',
+                  retentionCount: currentSettings.retentionCount,
+                  serverPath
+                }
+              });
+              await backupService.cleanupAutomaticBackups(serverPath, currentSettings.retentionCount);
+            }
+
+            return { result, duration, type: currentSettings.type };
+          });
+          if (!completed) return; // runOnLaunch was disabled during the delay.
+          logger.info('App-launch backup completed successfully', {
+            category: 'performance',
+            data: {
+              function: 'loadBackupManager', duration: completed.duration,
+              backupName: completed.result?.name, backupSize: completed.result?.size,
+              type: completed.type, trigger: 'app-launch'
+            }
+          });
           safeSend('backup-notification', {
             success: true,
             message: `✅ Auto-backup on application launch completed at ${new Date().toLocaleTimeString()}`
@@ -3453,5 +3590,6 @@ module.exports = {
   createBackupHandlers,
   loadBackupManager,
   clearBackupIntervals,
+  restoreServerBackup,
   backupSizeTracker // Export for testing and integration purposes
 };

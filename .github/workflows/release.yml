@@ -1,104 +1,257 @@
-name: Build and Release
+name: Build and release Core Launcher for Windows
 
 on:
-  push:
-    branches: [ main ]
-    paths:
-      - 'package.json'
-      - '.github/workflows/release.yml'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: build and run every release gate on this ref, then stop before publishing'
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: minecraft-core-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   check-version:
     runs-on: ubuntu-latest
     outputs:
-      version_changed: ${{ steps.check.outputs.changed }}
-      version: ${{ steps.check.outputs.version }}
+      version: ${{ steps.plan.outputs.version }}
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
-      
-      - name: Check if version changed
-        id: check
-        run: |
-          set -euo pipefail
+          persist-credentials: false
 
-          CURRENT_VERSION=$(node -p "require('./package.json').version")
-          echo "version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
-          
-          # If manually triggered, always build
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "changed=true" >> $GITHUB_OUTPUT
-            echo "Manual trigger - building version $CURRENT_VERSION"
-          else
-            # Build if the current package version has not been released yet.
-            if ! git ls-remote --exit-code --tags origin "refs/tags/v$CURRENT_VERSION" >/dev/null 2>&1; then
-              echo "changed=true" >> $GITHUB_OUTPUT
-              echo "Release tag v$CURRENT_VERSION does not exist yet"
-              exit 0
-            fi
-
-            # For push events, check for version changes
-            PREVIOUS_VERSION=$(git show HEAD~1:package.json | node -p "JSON.parse(require('fs').readFileSync('/dev/stdin', 'utf8')).version")
-            
-            echo "Current version: $CURRENT_VERSION"
-            echo "Previous version: $PREVIOUS_VERSION"
-            
-            if [ "$CURRENT_VERSION" != "$PREVIOUS_VERSION" ]; then
-              echo "changed=true" >> $GITHUB_OUTPUT
-              echo "Version changed from $PREVIOUS_VERSION to $CURRENT_VERSION"
-            else
-              echo "changed=false" >> $GITHUB_OUTPUT
-              echo "No version change detected"
-            fi
-          fi
-
-  build-and-release:
-    needs: check-version
-    if: needs.check-version.outputs.version_changed == 'true'
-    runs-on: windows-latest
-    
-    steps:
-      - uses: actions/checkout@v4
-      
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24.19.0'
+
+      # Windows machines without symlink privileges skip the linked-file case.
+      - name: Test the release plan and artifact checks on Linux
+        run: node --test tests/release-workflow.test.cjs
+
+      - name: Decide whether this run builds and publishes
+        id: plan
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: node scripts/release-plan.cjs plan
+
+  build:
+    needs: check-version
+    if: needs.check-version.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      MINECRAFT_CORE_MS_CLIENT_ID: ${{ vars.MINECRAFT_CORE_MS_CLIENT_ID }}
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.19.0'
           cache: 'npm'
-      
-      - name: Install dependencies
-        run: npm ci
-      
-      - name: Build Vite app
-        run: npm run build
-      
-      - name: Build Electron app
-        run: npm run dist
+
+      - name: Use the long form of the runner temp directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Hosted Windows images expose TEMP and TMP as the 8.3 alias C:\Users\RUNNER~1\...; the exact-path
+          # checks in release staging reject redirected paths. Keep the directory and use its full name.
+          $long = (& node -p "require('node:fs').realpathSync.native(process.env.TEMP)").Trim()
+          if ($LASTEXITCODE -ne 0 -or $long.Contains('~') -or -not [IO.Path]::IsPathRooted($long)) {
+            throw "Could not resolve a long-form temporary directory (got '$long')."
+          }
+          "TEMP=$long" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMP=$long" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "TEMP and TMP: $long"
+
+      - name: Use the npm that wrote package-lock.json
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm install -g npm@12.0.2
+          if ($LASTEXITCODE -ne 0) { throw 'Installing npm 12.0.2 failed.' }
+          $npmVersion = (npm --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or $npmVersion -ne '12.0.2') { throw "Expected npm 12.0.2, found '$npmVersion'." }
+
+      - name: Prepare Windows x64 Rust and the resource compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') { throw 'Require Windows x64' }
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          'RUSTUP_TOOLCHAIN=1.100.1-x86_64-pc-windows-msvc' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $kits = Join-Path (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10 'bin'
+          $rc = Get-ChildItem -Path "$kits\10.*\x64\rc.exe" -File | Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (!$rc) { throw 'Windows resource compiler missing' }
+          "RC=$($rc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install release tools without app postinstall scripts
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Test release planning, staging and publication safeguards
+        timeout-minutes: 10
+        run: node --test tests/release-workflow.test.cjs tests/modpacks/packaged-release-gates.test.cjs
+
+      - name: Check the launcher, tray and installer artwork
+        timeout-minutes: 5
+        run: node --test tests/generate-icon.test.cjs
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lint Rust
+        timeout-minutes: 25
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Test the native application
+        timeout-minutes: 40
+        run: cargo test --workspace --locked --all-features
+
+      - name: Test the optimized distribution and updater
+        timeout-minutes: 50
+        run: cargo test --workspace --locked --release --all-features --lib --test updates
+
+      - name: Build and inspect the Windows Rust installer
+        timeout-minutes: 30
+        shell: pwsh
+        run: ./scripts/build-rust-installer.ps1 -OutputDirectory "$env:RUNNER_TEMP\installer"
+
+      - name: Verify the embedded files and create the update feed
+        timeout-minutes: 5
+        shell: pwsh
+        run: node scripts/stage-rust-release.cjs "$env:RUNNER_TEMP\installer" dist
+
+      - name: Test the Electron upgrade against the exact release
+        timeout-minutes: 5
+        run: node scripts/test-update-bridge.cjs dist
+
+      - name: Test the Rust updater with the exact installer over loopback HTTPS
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $env:MC_QA_RELEASE_FILE = (Resolve-Path -LiteralPath 'dist/Core-Launcher-Setup-${{ needs.check-version.outputs.version }}.exe').Path
+          $result = cargo test --release --locked --all-features --lib net::tests::updates::distribution_transfers_staged_installer -- --exact --ignored --nocapture
+          $result
+          if ($LASTEXITCODE -or !($result -match 'test result: ok\. 1 passed')) { throw 'Release transfer test did not pass' }
+
+      - name: Verify exact release artifacts
+        run: node scripts/verify-release-artifacts.cjs dist ${{ needs.check-version.outputs.version }}
+
+      - name: Test Windows installation, shortcuts, replacement and removal
+        shell: pwsh
+        timeout-minutes: 12
+        run: ./scripts/test-hosted-installer.ps1
+
+      - name: Keep the verified release files
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-files-v${{ needs.check-version.outputs.version }}
+          path: |
+            dist/Core-Launcher-Setup-${{ needs.check-version.outputs.version }}.exe
+            dist/Core-Launcher-Setup-${{ needs.check-version.outputs.version }}.exe.blockmap
+            dist/latest.yml
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: true
+
+  stage:
+    needs: [ check-version, build ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.19.0'
+
+      - name: Fetch the verified release files
+        uses: actions/download-artifact@v8
+        with:
+          name: release-files-v${{ needs.check-version.outputs.version }}
+          path: dist
+
+      - name: Re-verify the staged release files
+        run: node scripts/verify-release-artifacts.cjs dist ${{ needs.check-version.outputs.version }}
+
+  publish:
+    needs: [ check-version, build, stage ]
+    if: needs.check-version.outputs.publish == 'true' && github.event_name == 'workflow_dispatch' && !inputs.dry_run && github.ref == 'refs/heads/main' && github.repository == 'zXord/Minecraft-Core'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.19.0'
+
+      - name: Fetch the verified release files
+        uses: actions/download-artifact@v8
+        with:
+          name: release-files-v${{ needs.check-version.outputs.version }}
+          path: dist
+
+      - name: Re-verify the release files before publication
+        run: node scripts/verify-release-artifacts.cjs dist ${{ needs.check-version.outputs.version }}
+
+      - name: Discard unpublished drafts from an earlier attempt
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
+        run: node scripts/release-plan.cjs discard-stale-drafts
+
+      - name: Create the draft release
+        id: draft
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.check-version.outputs.version }}
-          name: Minecraft Core v${{ needs.check-version.outputs.version }}
-          draft: false
+          name: Core Launcher v${{ needs.check-version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          draft: true
           prerelease: false
-          generate_release_notes: true
+          generate_release_notes: false
+          body_path: docs/releases/${{ needs.check-version.outputs.version }}.md
+          fail_on_unmatched_files: true
+          overwrite_files: false
+          token: ${{ secrets.GITHUB_TOKEN }}
           files: |
-            dist/*.exe
-            dist/*.blockmap
+            dist/Core-Launcher-Setup-${{ needs.check-version.outputs.version }}.exe
+            dist/Core-Launcher-Setup-${{ needs.check-version.outputs.version }}.exe.blockmap
             dist/latest.yml
-          body: |
-            ### Download
-            - **Windows**: Download the `.exe` file below
-            - **Auto-Updates**: Existing users will be notified of this update automatically
-            
-            ### Installation
-            1. Download the `.exe` file
-            2. Run the installer
-            3. Follow the setup wizard
+
+      - name: Verify the draft and publish it
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.draft.outputs.id }}
+        run: node scripts/release-plan.cjs verify-and-publish
+
+      - name: Check the public Rust and Electron update feeds
+        run: node scripts/release-plan.cjs confirm-feed

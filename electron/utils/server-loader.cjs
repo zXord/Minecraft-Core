@@ -45,6 +45,12 @@ const normalizeLoader = (value) => {
   return loaderAliasMap[normalized] || normalized;
 };
 
+function runtimeIncomplete() {
+  const error = new Error('The prepared server runtime is incomplete.');
+  error.code = 'RUNTIME_INCOMPLETE';
+  return error;
+}
+
 const loaderVersionKeys = ['loaderVersion', 'loader_version', 'loader-version'];
 const loaderTypeKeys = ['loader', 'loaderType', 'loader_type', 'modLoader', 'serverLoader'];
 const loaderByVersionKey = {
@@ -87,12 +93,31 @@ function readServerConfig(serverPath) {
   }
 }
 
-function detectLoaderFromFiles(serverPath) {
+function detectExactPreparedRuntime(serverPath) {
+  try {
+    const { inspectPreparedRuntime } = require('../services/loader-install-service.cjs');
+    const validation = inspectPreparedRuntime(serverPath);
+    if (!validation) return null;
+    return {
+      loader: validation.runtime.loaderFamily,
+      loaderVersion: validation.runtime.loaderVersion,
+      detectedFrom: 'runtime-metadata'
+    };
+  } catch (error) {
+    if (error?.code === 'RUNTIME_INCOMPLETE') throw error;
+    throw runtimeIncomplete();
+  }
+}
+
+function detectLoaderFromFiles(serverPath, preparedRuntime = undefined) {
   if (!serverPath || !fs.existsSync(serverPath)) {
     return { loader: null, loaderVersion: null, detectedFrom: 'none' };
   }
 
   try {
+    const exactRuntime = preparedRuntime === undefined ? detectExactPreparedRuntime(serverPath) : preparedRuntime;
+    if (exactRuntime) return exactRuntime;
+
     const entries = fs.readdirSync(serverPath, { withFileTypes: true });
     const fileNames = entries.map(entry => entry.name.toLowerCase());
     const fileSet = new Set(fileNames);
@@ -103,33 +128,13 @@ function detectLoaderFromFiles(serverPath) {
       return { loader: 'fabric', loaderVersion: null, detectedFrom: hasFabricLauncher ? 'fabric-launcher' : 'fabric-directory' };
     }
 
-    const neoforgeEntry = fileNames.find(name => name.includes('neoforge'));
-    if (neoforgeEntry) {
-      const versionMatch = neoforgeEntry.match(/neoforge[.-]?([\d.]+)/);
-      return {
-        loader: 'neoforge',
-        loaderVersion: versionMatch ? versionMatch[1] : null,
-        detectedFrom: 'neoforge-jar'
-      };
-    }
-
-    const forgeEntry = fileNames.find(name => name.includes('forge'));
+    const forgeEntry = fileNames.find(name => name.includes('forge') && !name.includes('neoforge'));
     if (forgeEntry) {
       const versionMatch = forgeEntry.match(/forge[.-]?([\d.]+)/);
       return {
         loader: 'forge',
         loaderVersion: versionMatch ? versionMatch[1] : null,
         detectedFrom: 'forge-jar'
-      };
-    }
-
-    const quiltEntry = fileNames.find(name => name.includes('quilt')); // Check for Quilt server jars
-    if (quiltEntry) {
-      const versionMatch = quiltEntry.match(/quilt[.-]?([\d.]+)/);
-      return {
-        loader: 'quilt',
-        loaderVersion: versionMatch ? versionMatch[1] : null,
-        detectedFrom: 'quilt-jar'
       };
     }
 
@@ -173,6 +178,7 @@ function detectLoaderFromFiles(serverPath) {
       };
     }
   } catch (error) {
+    if (error?.code === 'RUNTIME_INCOMPLETE') throw error;
     getLogger().warn('Failed to inspect server files for loader detection', {
       category: 'mods',
       data: {
@@ -188,6 +194,60 @@ function detectLoaderFromFiles(serverPath) {
   return { loader: null, loaderVersion: null, detectedFrom: 'none' };
 }
 
+function applyConfigLoader(result, config) {
+  for (const key of loaderTypeKeys) {
+    if (config[key]) {
+      result.loader = normalizeLoader(config[key]);
+      result.source = `config:${key}`;
+      break;
+    }
+  }
+
+  if (!result.loader) {
+    for (const [candidateLoader, versionKeys] of Object.entries(loaderByVersionKey)) {
+      for (const versionKey of versionKeys) {
+        if (config[versionKey]) {
+          result.loader = candidateLoader;
+          result.source = `config:${versionKey}`;
+          result.loaderVersion = String(config[versionKey]).trim();
+          break;
+        }
+      }
+      if (result.loader) {
+        break;
+      }
+    }
+  }
+
+  if (!result.loaderVersion) {
+    for (const versionKey of loaderVersionKeys) {
+      if (config[versionKey]) {
+        result.loaderVersion = String(config[versionKey]).trim();
+        if (!result.loader) {
+          // Attempt to derive loader type from version value when not explicitly set
+          result.loader = normalizeLoader(config[versionKey]);
+          result.source = `config:${versionKey}`;
+        }
+        break;
+      }
+    }
+  }
+
+  if (result.loader && !result.loaderVersion) {
+    const normalizedLoader = result.loader.toLowerCase();
+    const versionKeys = loaderByVersionKey[normalizedLoader];
+    if (versionKeys) {
+      for (const versionKey of versionKeys) {
+        if (config[versionKey]) {
+          result.loaderVersion = String(config[versionKey]).trim();
+          break;
+        }
+      }
+    }
+  }
+  return result;
+}
+
 function resolveServerLoader(serverPath) {
   const loggerInstance = getLogger();
   const result = {
@@ -196,62 +256,19 @@ function resolveServerLoader(serverPath) {
     source: 'unknown'
   };
 
-  const config = readServerConfig(serverPath);
+  const preparedRuntime = serverPath ? detectExactPreparedRuntime(serverPath) : null;
+  if (preparedRuntime) {
+    result.loader = preparedRuntime.loader;
+    result.loaderVersion = preparedRuntime.loaderVersion;
+    result.source = preparedRuntime.detectedFrom;
+  }
+  const config = preparedRuntime ? null : readServerConfig(serverPath);
   if (config) {
-    for (const key of loaderTypeKeys) {
-      if (config[key]) {
-        result.loader = normalizeLoader(config[key]);
-        result.source = `config:${key}`;
-        break;
-      }
-    }
-
-    if (!result.loader) {
-      for (const [candidateLoader, versionKeys] of Object.entries(loaderByVersionKey)) {
-        for (const versionKey of versionKeys) {
-          if (config[versionKey]) {
-            result.loader = candidateLoader;
-            result.source = `config:${versionKey}`;
-            result.loaderVersion = String(config[versionKey]).trim();
-            break;
-          }
-        }
-        if (result.loader) {
-          break;
-        }
-      }
-    }
-
-    if (!result.loaderVersion) {
-      for (const versionKey of loaderVersionKeys) {
-        if (config[versionKey]) {
-          result.loaderVersion = String(config[versionKey]).trim();
-          if (!result.loader) {
-            // Attempt to derive loader type from version value when not explicitly set
-            result.loader = normalizeLoader(config[versionKey]);
-            result.source = `config:${versionKey}`;
-          }
-          break;
-        }
-      }
-    }
-
-    if (result.loader && !result.loaderVersion) {
-      const normalizedLoader = result.loader.toLowerCase();
-      const versionKeys = loaderByVersionKey[normalizedLoader];
-      if (versionKeys) {
-        for (const versionKey of versionKeys) {
-          if (config[versionKey]) {
-            result.loaderVersion = String(config[versionKey]).trim();
-            break;
-          }
-        }
-      }
-    }
+    applyConfigLoader(result, config);
   }
 
   if (!result.loader) {
-    const detected = detectLoaderFromFiles(serverPath);
+    const detected = detectLoaderFromFiles(serverPath, preparedRuntime);
     if (detected.loader) {
       result.loader = detected.loader;
       result.loaderVersion = detected.loaderVersion || result.loaderVersion;
@@ -279,7 +296,27 @@ function resolveServerLoader(serverPath) {
   return result;
 }
 
+// Never throws. Informational callers get resolveServerLoader's answer, or, when app-recorded runtime
+// metadata cannot be validated, the loader named in .minecraft-core.json with runtimeIncomplete:true.
+// File heuristics are skipped then, so a drifted runtime is never re-described from loose jars.
+// Launch paths keep using resolveServerLoader, which stays strict.
+function describeServerLoader(serverPath) {
+  try {
+    return { ...resolveServerLoader(serverPath), runtimeIncomplete: false };
+  } catch {
+    const result = { loader: null, loaderVersion: null, source: 'runtime-incomplete' };
+    try {
+      const config = readServerConfig(serverPath);
+      if (config && typeof config === 'object') applyConfigLoader(result, config);
+    } catch {
+      // An unreadable config leaves the loader undescribed.
+    }
+    return { ...result, runtimeIncomplete: true };
+  }
+}
+
 module.exports = {
+  describeServerLoader,
   resolveServerLoader,
   normalizeLoaderName: normalizeLoader
 };

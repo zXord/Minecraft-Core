@@ -2,6 +2,27 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 let ipcChannelsLogged = false;
 const listenerMap = new Map();
+const MODPACK_INVOKE_CHANNELS = Object.freeze([
+  'management-session:acquire',
+  'client-packs:get-companion', 'client-packs:list-companion-assets', 'client-packs:inspect-companion',
+  'client-packs:accept-companion', 'client-packs:get-state', 'client-packs:preview', 'client-packs:install',
+  'client-packs:cancel', 'client-packs:verify', 'client-packs:recover',
+  'modpacks:search-catalog', 'modpacks:get-project', 'modpacks:list-versions', 'modpacks:list-github-releases',
+  'modpacks:list-github-assets', 'modpacks:select-local-archive', 'modpacks:reserve-server-destination',
+  'modpacks:release-server-destination', 'modpacks:inspect', 'modpacks:cancel-inspection', 'modpacks:preflight',
+  'modpacks:preflight-management', 'modpacks:start-operation', 'modpacks:cancel-job', 'modpacks:get-job', 'modpacks:get-active-jobs', 'modpacks:get-state',
+  'modpacks:reconcile-new-server-launch', 'modpacks:list-new-server-launches',
+  'modpacks:list-history', 'modpacks:list-rollback-options', 'modpacks:list-recovery', 'modpacks:recover', 'modpacks:list-notifications',
+  'modpacks:ack-notification', 'modpacks:check-updates', 'modpacks:update-tracking', 'modpacks:verify',
+  'modpacks:perform-safe-action'
+]);
+// Startup health for the degraded-mode banner, and its Restart and log actions.
+const STARTUP_INVOKE_CHANNELS = Object.freeze(['startup:get-health', 'startup:relaunch', 'startup:open-logs']);
+const MODPACK_EVENT_CHANNELS = Object.freeze([
+  'client-packs:progress',
+  'modpacks:job-progress', 'modpacks:job-log', 'modpacks:state-changed', 'modpacks:notification',
+  'modpacks:inspection-progress', 'modpacks:preflight-progress'
+]);
 
 // Expose protected methods that allow the renderer process to use
 // the ipcRenderer without exposing the entire object
@@ -11,6 +32,8 @@ contextBridge.exposeInMainWorld('electron', {
   
     
     const validChannels = [
+      ...MODPACK_INVOKE_CHANNELS,
+      ...STARTUP_INVOKE_CHANNELS,
       'select-mod-files',
       'handle-dropped-files', 
       'get-dropped-file-paths',
@@ -291,6 +314,7 @@ contextBridge.exposeInMainWorld('electron', {
   },
   on: (channel, listener) => {
     const validChannels = [
+      ...MODPACK_EVENT_CHANNELS,
       'server-log', 
       'server-status', 
       'metrics-update', 
@@ -369,6 +393,7 @@ contextBridge.exposeInMainWorld('electron', {
   },
   removeListener: (channel, listener) => {
     const validChannels = [
+      ...MODPACK_EVENT_CHANNELS,
       'server-log', 
       'server-status', 
       'metrics-update', 
@@ -446,6 +471,7 @@ contextBridge.exposeInMainWorld('electron', {
   },
   removeAllListeners: (channel) => {
     const validChannels = [
+      ...MODPACK_EVENT_CHANNELS,
       'server-log', 
       'server-status', 
       'metrics-update', 

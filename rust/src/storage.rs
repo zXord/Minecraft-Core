@@ -1,0 +1,354 @@
+//! All relative paths (including names received from hosts and archives) pass
+//! through this boundary. Never use a manifest field as an absolute write path.
+mod settings;
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Serialize, de::DeserializeOwned};
+pub(crate) use settings::Settings;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, Metadata, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+use unicode_normalization::is_nfc;
+
+pub const JSON_LIMIT: u64 = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Root(PathBuf);
+
+pub fn simple_name(name: &str) -> Result<&str> {
+    let invalid = name.is_empty()
+        || name.trim() != name
+        || name.ends_with('.')
+        || name
+            .chars()
+            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+        || name.encode_utf16().count() > 255
+        || !is_nfc(name);
+    ensure!(!invalid, "Invalid filename {name:?}");
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    ensure!(
+        !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+        ),
+        "Reserved filename"
+    );
+    for device in ["COM", "LPT"] {
+        if let Some(digit) = stem.strip_prefix(device) {
+            ensure!(
+                !(digit.chars().count() == 1 && "0123456789¹²³".contains(digit)),
+                "Reserved device"
+            );
+        }
+    }
+    Ok(name)
+}
+
+pub fn relative(name: &str) -> Result<&str> {
+    ensure!(
+        name.len() <= 4096 && name.encode_utf16().count() <= 1024 && name.split('/').count() <= 64,
+        "Path too long"
+    );
+    for component in name.split('/') {
+        simple_name(component)?;
+    }
+    Ok(name)
+}
+
+pub fn portable(path: &Path) -> Result<String> {
+    let s = path
+        .to_str()
+        .context("Filename is not Unicode")?
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    relative(&s)?;
+    Ok(s)
+}
+
+pub fn linked(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn unique_file(path: &Path) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let file = File::open(path)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file remains open and info is a writable structure for this call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(info.nNumberOfLinks == 1)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(path.metadata()?.nlink() == 1)
+    }
+}
+
+pub fn optional_meta(path: &Path) -> Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(!linked(&meta), "Linked path is unsafe: {}", path.display());
+            Ok(Some(meta))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("Cannot inspect {}", path.display())),
+    }
+}
+
+impl Root {
+    pub fn open(dir: &Path) -> Result<Self> {
+        ensure!(dir.is_absolute(), "Select an absolute folder");
+        let root =
+            dunce::canonicalize(dir).with_context(|| format!("Cannot open {}", dir.display()))?;
+        ensure!(
+            root.parent().is_some() && root.is_dir(),
+            "Select a subfolder"
+        );
+        Ok(Self(root))
+    }
+    pub fn create(dir: &Path) -> Result<Self> {
+        ensure!(
+            dir.is_absolute() && dir.parent().is_some(),
+            "Select a subfolder"
+        );
+        fs::create_dir_all(dir)?;
+        Self::open(dir)
+    }
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+    pub fn child(&self, name: &str) -> Result<PathBuf> {
+        relative(name)?;
+        let mut path = self.0.clone();
+        let mut parts = name.split('/').peekable();
+        while let Some(part) = parts.next() {
+            path.push(part);
+            if let Some(meta) = optional_meta(&path)? {
+                if meta.is_file() {
+                    ensure!(
+                        parts.peek().is_none() && unique_file(&path)?,
+                        "Expected a single regular file at {}",
+                        path.display()
+                    );
+                } else {
+                    ensure!(meta.is_dir(), "Unsupported file type");
+                }
+            }
+        }
+        Ok(path)
+    }
+    pub fn dir(&self, name: &str) -> Result<Self> {
+        let path = self.child(name)?;
+        fs::create_dir_all(&path)?;
+        let actual = Self::open(&self.child(name)?)?;
+        ensure!(
+            actual.path().starts_with(self.path()),
+            "Folder escaped its parent"
+        );
+        Ok(actual)
+    }
+    pub fn guard(&self, name: &str) -> Result<File> {
+        let path = self.child(name)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .create(true)
+            .open(&path)?;
+        file.try_lock()
+            .map_err(|_| anyhow::anyhow!("{} is already in use", self.path().display()))?;
+        Ok(file)
+    }
+}
+
+pub fn bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let file = File::open(path).with_context(|| format!("Cannot read {}", path.display()))?;
+    ensure!(
+        file.metadata()?.len() <= limit,
+        "File too large: {}",
+        path.display()
+    );
+    file.take(limit + 1).read_to_end(&mut data)?;
+    ensure!(data.len() as u64 <= limit, "File grew beyond limit");
+    Ok(data)
+}
+
+pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let data = bytes(path, JSON_LIMIT)?;
+    serde_json::from_slice(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data))
+        .with_context(|| format!("Invalid JSON in {}", path.display()))
+}
+
+pub fn read_or_default<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    if optional_meta(path)?.is_none() {
+        Ok(T::default())
+    } else {
+        read_json(path)
+    }
+}
+
+pub fn atomic(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    atomic_if(path, |file| {
+        write(file)?;
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+/// Returning false discards the partial file without publishing it. A cache
+/// miss can then fall back to the provider without masking a real I/O error.
+pub(crate) fn atomic_if(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<bool>,
+) -> Result<bool> {
+    if let Some(meta) = optional_meta(path)? {
+        ensure!(
+            meta.is_file() && !meta.permissions().readonly() && unique_file(path)?,
+            "Cannot overwrite {}",
+            path.display()
+        );
+    }
+    let dir = path.parent().context("No parent directory")?;
+    let mut temp = NamedTempFile::new_in(dir)?;
+    if !write(temp.as_file_mut())? {
+        return Ok(false);
+    }
+    temp.as_file_mut().flush()?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("Cannot save {}", path.display()))?;
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(true)
+}
+
+pub fn write_bytes(path: &Path, data: &[u8]) -> Result<()> {
+    atomic(path, |f| Ok(f.write_all(data)?))
+}
+
+pub fn write_json(path: &Path, data: &impl Serialize) -> Result<()> {
+    let encoded = encode_json(data)?;
+    write_bytes(path, &encoded)
+}
+
+fn encode_json(data: &impl Serialize) -> Result<Vec<u8>> {
+    let encoded = serde_json::to_vec_pretty(data)?;
+    ensure!(
+        encoded.len() as u64 <= JSON_LIMIT,
+        "JSON exceeds size limit"
+    );
+    Ok(encoded)
+}
+
+/// The stamp belongs to the bytes we published, even when another app
+/// replaces the file immediately after the atomic rename.
+pub(crate) fn write_settings(path: &Path, data: &impl Serialize) -> Result<String> {
+    let encoded = encode_json(data)?;
+    write_bytes(path, &encoded)?;
+    Ok(hex::encode(Sha256::digest(&encoded)))
+}
+
+pub fn sha256(path: &Path) -> Result<String> {
+    let mut digest = Sha256::new();
+    io::copy(&mut File::open(path)?, &mut digest)?;
+    Ok(hex::encode(digest.finalize()))
+}
+
+pub fn fingerprint(path: &Path) -> Result<Option<String>> {
+    match optional_meta(path)? {
+        None => Ok(None),
+        Some(m) if m.is_file() => Ok(Some(sha256(path)?)),
+        Some(_) => bail!("Expected a file at {}", path.display()),
+    }
+}
+
+/// Accept Windows shell paths that only differ in capitalization, and only
+/// when both names really resolve to the same entry. NTFS can be case sensitive.
+#[cfg(feature = "desktop")]
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let normalized = |s: &str| s.replace('/', "\\").to_lowercase();
+    cfg!(windows)
+        && a.to_str()
+            .zip(b.to_str())
+            .is_some_and(|(left, right)| normalized(left) == normalized(right))
+        && matches!(
+              (dunce::canonicalize(a), dunce::canonicalize(b)),
+              (Ok(left), Ok(right)) if left == right
+        )
+}
+
+pub fn overlaps(a: &Path, b: &Path) -> bool {
+    let key = |p: &Path| {
+        let path = dunce::canonicalize(p).unwrap_or_else(|_| p.into());
+        if cfg!(windows) {
+            PathBuf::from(path.to_string_lossy().to_lowercase())
+        } else {
+            path
+        }
+    };
+    let (a, b) = (key(a), key(b));
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+/// Some older instances contain truncated optional JSON files. Only recover
+/// malformed syntax. A well-formed document with an unknown schema could
+/// carry important newer settings, and must not be replaced with defaults.
+pub(crate) fn legacy_settings<T: DeserializeOwned + Default>(path: &Path) -> Result<(T, bool)> {
+    Settings::open(path)?.legacy()
+}
+
+pub(crate) fn preserve_unreadable(root: &Root, name: &str, expected: Option<&str>) -> Result<()> {
+    let file = root.child(name)?;
+    let raw = bytes(&file, JSON_LIMIT)?;
+    let hash = hex::encode(Sha256::digest(&raw));
+    ensure!(
+        Some(hash.as_str()) == expected,
+        "{name} changed while recovering settings"
+    );
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let path = root.child(&format!("{name}.unreadable-{}", &hash[..12]))?;
+    if !path.try_exists()? {
+        let mut temp = NamedTempFile::new_in(path.parent().context("Missing parent")?)?;
+        temp.write_all(&raw)?;
+        temp.as_file().sync_all()?;
+        if let Err(e) = temp.persist_noclobber(&path)
+            && e.error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(e.error.into());
+        }
+    }
+    ensure!(
+        bytes(&path, JSON_LIMIT)? == raw,
+        "Cannot preserve the original {name}. The recovery filename is in use."
+    );
+    Ok(())
+}

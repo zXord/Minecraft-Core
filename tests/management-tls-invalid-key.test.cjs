@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -10,6 +11,7 @@ async function withTlsTest(fn) {
   const tlsUtilsPath = path.resolve(__dirname, '../electron/utils/tls-utils.cjs');
   const secureStorePath = path.resolve(__dirname, '../electron/utils/secure-store.cjs');
   const configManagerPath = path.resolve(__dirname, '../electron/utils/config-manager.cjs');
+  const durableFsPath = path.resolve(__dirname, '../electron/utils/durable-fs.cjs');
   const originalLoad = Module._load;
   const tlsStore = {};
 
@@ -73,6 +75,14 @@ async function withTlsTest(fn) {
   delete require.cache[configManagerPath];
 
   try {
+    require(durableFsPath).configureDurableFs({
+      allowedRoots: [root],
+      durableClient: {
+        moveWriteThrough: fs.renameSync,
+        replaceFileWriteThrough: fs.renameSync,
+        flushDirectory() {}
+      }
+    });
     return await fn({ root, tlsUtilsPath });
   } finally {
     delete require.cache[tlsUtilsPath];
@@ -111,5 +121,24 @@ test('management TLS regenerates when stored encrypted private key cannot be dec
     assert.equal(updatedConfig.managementTls.keyEncrypted, true);
     assert.match(updatedConfig.managementTls.key, /^enc:/);
     assert.notEqual(updatedConfig.managementTls.key, 'enc:not-a-decryptable-private-key');
+  });
+});
+
+test('reading absent management TLS does not generate or persist certificate material', async () => {
+  await withTlsTest(async ({ root, tlsUtilsPath }) => {
+    const serverPath = path.join(root, 'server');
+    const configPath = path.join(serverPath, '.minecraft-core.json');
+    await fsp.mkdir(serverPath, { recursive: true });
+    const original = `${JSON.stringify({ contentRevision: 4, managementTls: null }, null, 2)}\n`;
+    await fsp.writeFile(configPath, original);
+    const oldTime = new Date('2020-01-02T03:04:05.000Z');
+    await fsp.utimes(configPath, oldTime, oldTime);
+
+    const { getExistingManagementTlsConfig } = require(tlsUtilsPath);
+    const existing = getExistingManagementTlsConfig(serverPath);
+
+    assert.equal(existing, null);
+    assert.equal(await fsp.readFile(configPath, 'utf8'), original);
+    assert.equal((await fsp.stat(configPath)).mtimeMs, oldTime.getTime());
   });
 });
