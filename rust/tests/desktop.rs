@@ -259,12 +259,14 @@ fn all_existing_server_and_client_tabs_render_and_switch_in_a_narrow_window() ->
     w.absent("Shared file downloads");
     w.click("Remove client…");
     w.expect("Back to files");
-    w.click("Also move files to a recovery folder");
-    w.expect("Review move");
+    w.expect("Also permanently delete game files");
+    w.expect("Only folders created by Core can be deleted.");
+    w.click("Also permanently delete game files");
+    w.absent("Review deletion");
     w.press(egui::Key::Escape);
     w.expect("Files & downloads");
     w.click("Remove client…");
-    w.expect("Your files will stay where they are.");
+    w.expect("Only folders created by Core can be deleted.");
     w.click("Remove client");
     w.expect("Remove this client?");
     w.click("Cancel");

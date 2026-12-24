@@ -29,6 +29,109 @@ fn choose(w: &mut Window, current: &str, next: &str) {
 }
 
 #[test]
+fn mod_support_keeps_the_profile_and_single_save_directory_for_both_loaders() -> Result<()> {
+    for (loader, build) in [("fabric", "0.16.12"), ("forge", "52.0.1")] {
+        let tmp = tempfile::tempdir()?;
+        let mut w = profile(&Root::open(tmp.path())?, "1.21.1")?;
+        let old = w.app.root()?;
+        let id = w.app.id();
+        let bytes = level(&old, 19133, "1.21.1")?;
+        let saves = FolderId::read(&old.child("saves")?)?;
+        w.dock("Content");
+        w.click("Add mod support");
+        w.expect("Fabric");
+        w.expect("Forge");
+        w.press(egui::Key::Escape);
+        w.expect("No resource packs installed");
+        if loader == "forge" {
+            w.click("Profile settings");
+            w.click("Game files");
+            w.click("Add mod support");
+            w.click("Back to files");
+        }
+        w.click("Add mod support");
+        w.app.setup.loader = loader.into();
+        w.app.setup.version = build.into();
+        w.app.setup.loaders = vec![build.into()];
+        w.settle();
+        let action = if loader == "forge" {
+            "Enable Forge"
+        } else {
+            "Enable Fabric"
+        };
+        w.click(action);
+        w.expect("Use your worlds with mods?");
+        w.click("Cancel");
+        assert!(w.app.root()? == old && !old.child(".core-versions")?.exists());
+        w.click(action);
+        w.click("Enable mods");
+        w.expect("Mods");
+        w.expect("Shaders");
+        w.expect("Resource Packs");
+        no_host(&w);
+        w.click("Shaders");
+        w.expect("Shader packs need a compatible shader mod. Install one from the Mods tab.");
+        let root = w.app.root()?;
+        assert_eq!(w.app.id(), id);
+        assert_eq!(w.app.profile.data.instances.len(), 1);
+        assert_eq!(
+            w.app.friend.config.local_runtime(w.app.selected()?)?,
+            Runtime::new("1.21.1", loader, build)?
+        );
+        assert_eq!(FolderId::read(&root.child("saves")?)?, saves);
+        assert_eq!(fs::read(root.child("saves/Home/level.dat")?)?, bytes);
+        assert!(!old.child("saves")?.exists());
+        w.click("Profile settings");
+        w.click("Game files");
+        // Keep this test offline. The live picker test exercises the catalogs.
+        w.app.profile_tab = crate::desktop::ProfileTab::Versions;
+        w.app
+            .setup
+            .use_runtime(&Runtime::new("1.21.1", loader, build)?);
+        w.app.setup.releases = vec!["1.21.1".to_owned()];
+        w.app.setup.loaders = vec![build.to_owned()];
+        w.settle();
+        w.click("Switch back");
+        w.click("Switch version");
+        assert!(w.app.root()? == old);
+        assert_eq!(FolderId::read(&old.child("saves")?)?, saves);
+        assert_eq!(fs::read(old.child("saves/Home/level.dat")?)?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Uses the public Fabric and Forge catalogs to select compatible builds"]
+fn public_mod_support_picker() -> Result<()> {
+    for loader in ["Fabric", "Forge"] {
+        let tmp = tempfile::tempdir()?;
+        let mut w = profile(&Root::open(tmp.path())?, "1.21.1")?;
+        w.dock("Content");
+        w.click("Add mod support");
+        w.click(loader);
+        let started = Instant::now();
+        while w.app.busy() && started.elapsed().as_secs() < 60 {
+            w.settle();
+        }
+        let version = w.app.setup.version.clone();
+        assert!(!version.is_empty() && w.app.setup.loaders.contains(&version));
+        println!("{loader} {version} for Minecraft 1.21.1");
+        w.click(&format!("Enable {loader}"));
+        w.expect("Mods");
+        w.expect("Shaders");
+        assert_eq!(
+            w.app
+                .friend
+                .config
+                .local_runtime(w.app.selected()?)?
+                .loader_version,
+            version
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn version_switch_guides_an_old_world_through_164_without_changing_it() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let mut w = profile(&Root::open(tmp.path())?, "1.0")?;

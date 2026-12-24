@@ -46,7 +46,9 @@ const ALLOWED: &[&str] = &[
     "launchermeta.mojang.com",
     "resources.download.minecraft.net",
     "libraries.minecraft.net",
-    "api.adoptium.net",
+    "api.azul.com",
+    "cdn.azul.com",
+    "api.bell-sw.com",
     "meta.fabricmc.net",
     "maven.fabricmc.net",
     "meta.quiltmc.org",
@@ -140,6 +142,17 @@ impl Artifact {
         let mut b = self.sha256.as_ref().map(|_| Sha256::new());
         let mut c = self.sha512.as_ref().map(|_| Sha512::new());
         let mut size = 0u64;
+        // Zulu's catalog reports an approximate length. Cap the actual
+        // stream even when the server omits a Content-Length header.
+        let max_size = if self
+            .urls
+            .iter()
+            .any(|url| url.starts_with("https://cdn.azul.com/zulu/bin/"))
+        {
+            256 << 20
+        } else {
+            MAX_ARTIFACT
+        };
         let mut buf = vec![0; 128 * 1024];
         loop {
             job.check()?;
@@ -148,7 +161,7 @@ impl Artifact {
                 break;
             }
             size += used as u64;
-            if size > self.size.unwrap_or(MAX_ARTIFACT) {
+            if size > self.size.unwrap_or(max_size).min(max_size) {
                 return Ok(false);
             }
             let bytes = &buf[..used];

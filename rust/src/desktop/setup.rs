@@ -48,6 +48,7 @@ pub(super) struct Wizard {
     pub version: String,
     pub releases: Vec<String>,
     pub loaders: Vec<String>,
+    pub(super) mod_support_from: Option<Page>,
     pub invite: String,
     pub(super) player: Option<crate::auth::Account>,
     suggested_player: Option<(String, String)>,
@@ -85,6 +86,7 @@ impl Default for Wizard {
             version: String::new(),
             releases: vec![],
             loaders: vec![],
+            mod_support_from: None,
             invite: String::new(),
             player: None,
             suggested_player: None,
@@ -393,6 +395,9 @@ impl Desktop {
                     return Ok(());
                 }
                 app.setup.loaders = list;
+                if app.setup.mod_support_from.is_some() {
+                    app.setup.version = app.setup.loaders.first().cloned().unwrap_or_default();
+                }
                 if app.setup.loaders.is_empty() {
                     app.notify("No builds are available for this Minecraft version.");
                 }

@@ -112,6 +112,36 @@ pub fn parse_forge_versions(xml: &str, loader: &str, mc: &str) -> Result<Vec<Str
     Ok(results)
 }
 
+fn loader_builds(data: &Value) -> Result<Vec<String>> {
+    let mut rows = data
+        .as_array()
+        .context("Invalid loader metadata")?
+        .iter()
+        .filter_map(|v| {
+            let loader = &v["loader"];
+            let name = segment(loader["version"].as_str()?).ok()?;
+            Some((loader["stable"] != true, name.to_owned()))
+        })
+        .collect::<Vec<_>>();
+    // Keep provider order within each group. A preview must not become
+    // the default choice when the catalog also lists a stable build.
+    rows.sort_by_key(|(preview, _)| *preview);
+    Ok(rows.into_iter().map(|(_, version)| version).collect())
+}
+
+#[test]
+fn loader_picker_prefers_stable_and_keeps_other_builds_selectable() -> Result<()> {
+    let rows = json!([
+        {"loader":{"version":"2.0-beta", "stable":false}},
+        {"loader":{"version":"1.4", "stable":true}},
+        {"loader":{"version":"../invalid", "stable":true}},
+        {"loader":{"version":"1.3", "stable":true}},
+        {"loader":{"version":"1.0"}}
+    ]);
+    assert_eq!(loader_builds(&rows)?, ["1.4", "1.3", "2.0-beta", "1.0"]);
+    Ok(())
+}
+
 pub fn loaders(web: &Web, loader: &str, mc: &str) -> Result<Vec<String>> {
     segment(mc)?;
     match loader {
@@ -123,17 +153,7 @@ pub fn loaders(web: &Web, loader: &str, mc: &str) -> Result<Vec<String>> {
                 "https://meta.quiltmc.org/v3"
             };
             let data = web.json(&format!("{meta}/versions/loader/{mc}"))?;
-            Ok(data
-                .as_array()
-                .context("Invalid loader metadata")?
-                .iter()
-                .filter_map(|v| {
-                    v["loader"]["version"]
-                        .as_str()
-                        .and_then(|s| segment(s).ok())
-                        .map(String::from)
-                })
-                .collect())
+            loader_builds(&data)
         }
         "forge" => parse_forge_versions(
             &web.text(

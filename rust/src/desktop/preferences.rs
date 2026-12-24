@@ -6,6 +6,8 @@ use crate::{
 use std::path::PathBuf;
 mod logger;
 
+const DELETE_FILES: &str = "Also permanently delete game files";
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(super) enum SettingsTab {
     #[default]
@@ -260,12 +262,16 @@ impl Desktop {
         path_label(ui, path, &name, 14., MUTED);
         ui.interact(path, ui.id().with("remove-path"), egui::Sense::hover())
             .on_hover_text(name);
+        let owned = item.has_receipt() && !item.blocked;
+        if !enabled || !owned {
+            self.preferences.delete_files = false;
+        }
         check(
             ui,
-            at(a.left(), a.top() + 61., 430., 30.),
+            at(a.left(), a.top() + 61., a.width().min(350.), 30.),
             &mut self.preferences.delete_files,
-            "Also move files to a recovery folder",
-            enabled,
+            DELETE_FILES,
+            enabled && owned,
             16.,
         );
         let hint = if !enabled {
@@ -274,22 +280,33 @@ impl Desktop {
             } else {
                 format!("Stop the {kind} and its services first.")
             }
-        } else if self.preferences.delete_files
-            && item.saved_versions().is_ok_and(|saved| !saved.is_empty())
-        {
-            "Includes all versions and saved worlds.".into()
+        } else if !owned {
+            "Only folders created by Core can be deleted.".into()
         } else if self.preferences.delete_files {
-            "The entire folder will be moved.".into()
+            "Includes all worlds, versions and backups here.".into()
         } else {
             "Your files will stay where they are.".into()
         };
-        left(ui, a.left_bottom() - vec2(0., 20.), hint, regular(15.), DIM);
+        let warning = at(a.left(), a.bottom() - 42., a.width() - 192., 42.);
+        paragraph(
+            ui,
+            warning,
+            &hint,
+            regular(15.),
+            if self.preferences.delete_files {
+                WARN
+            } else {
+                DIM
+            },
+            20.,
+            false,
+        );
         if ActionStyle::Stop.button(
             ui,
             at(a.right() - 182., a.bottom() - 42., 182., 42.),
             None,
             if self.preferences.delete_files {
-                "Review move"
+                "Review deletion"
             } else if item.is_standalone() {
                 "Remove profile"
             } else if item.kind == Kind::Client {
@@ -304,74 +321,109 @@ impl Desktop {
         }
     }
     pub(super) fn remove_instance(&mut self, item: &Instance) {
-        let id = item.id.clone();
-        let files = self.preferences.delete_files;
-        let reviewed = if files {
-            match self.profile.removal_set(&id) {
-                Ok(affected) => affected,
-                Err(e) => {
-                    self.error(e);
-                    return;
-                }
-            }
+        if std::mem::take(&mut self.preferences.delete_files) {
+            let result = self.review_file_deletion(item);
+            self.handle(result);
         } else {
-            Vec::new()
-        };
-        let text = if reviewed.len() > 1 {
-            let names = reviewed
-                .iter()
-                .map(|entry| format!("• {}  ({})", entry.name, entry.path.display()))
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!(
-                "This folder contains registered servers. Remove all of these instances from the sidebar and move their files together to a recovery folder?\n\n{names}"
-            )
-        } else if files && item.saved_versions().is_ok_and(|saved| !saved.is_empty()) {
-            format!(
-                "Move all versions and saved worlds for {} to a recovery folder alongside {}?",
-                item.name,
-                item.path.display()
-            )
-        } else if files {
-            format!(
-                "Remove {} and move its folder to a recovery folder alongside {}?",
-                item.name,
-                item.path.display()
-            )
+            self.remove_prompt(item, false);
+        }
+    }
+
+    pub(super) fn remove_prompt(&mut self, item: &Instance, offer_files: bool) {
+        self.preferences.delete_files = false;
+        let title = if item.is_standalone() {
+            "Remove this profile?"
+        } else if item.kind == Kind::Client {
+            "Remove this client?"
         } else {
-            format!(
-                "Remove “{}” from Core Launcher? Its files will stay where they are.",
-                item.name
-            )
+            "Remove this server?"
         };
+        let item = item.clone();
+        let name = format!("“{}”\n{}", item.name, item.path.display());
+        if offer_files && self.profile.review_deletion(&item).is_ok() {
+            self.confirm = Some(Confirm {
+                kind: Confirmation::Protected,
+                title: title.into(),
+                body: format!(
+                    "{name}\n\nRemove the entry to keep your files. Deleting the folder also erases worlds and backups inside it."
+                ),
+                button: "Remove entry".into(),
+                focus_before: None,
+                opened: false,
+                action: ConfirmAction::WithOption {
+                    label: DELETE_FILES,
+                    checked: false,
+                    checked_button: Some("Review deletion"),
+                    apply: Box::new(move |app, files| {
+                        if files {
+                            app.review_file_deletion(&item)
+                        } else {
+                            app.finish_removal(&item, false)
+                        }
+                    }),
+                },
+            });
+        } else {
+            self.confirm(
+                Confirmation::Protected,
+                title,
+                format!(
+                    "Remove “{}” from Core Launcher? Its files will stay where they are.",
+                    item.name
+                ),
+                "Remove entry",
+                move |app| app.finish_removal(&item, false),
+            );
+        }
+    }
+
+    fn review_file_deletion(&mut self, item: &Instance) -> Result<()> {
+        let deletion = self.profile.review_deletion(item)?;
+        let item = item.clone();
         self.confirm(
             Confirmation::Protected,
-            if files {
-                "Move files to recovery?"
-            } else if item.is_standalone() {
-                "Remove this profile?"
-            } else if item.kind == Kind::Client {
-                "Remove this client?"
-            } else {
-                "Remove this server?"
-            },
-            text,
-            if files { "Move files" } else { "Remove entry" },
+            "Permanently delete this folder?",
+            format!(
+                "“{}”\n{}\n\nThis erases the entire folder, including all saved worlds, mods, versions and backups inside it. You can’t undo this.",
+                item.name, item.path.display()
+            ),
+            "Delete permanently",
             move |app| {
-                let message = if files {
-                    let saved = app.hub.remove_files(&mut app.profile, &reviewed)?;
-                    format!("Instance removed. Files saved in {}", saved.display())
-                } else {
-                    app.hub.forget(&mut app.profile, &id)?;
-                    "Instance removed.".to_string()
-                };
-                app.preferences.delete_files = false;
-                app.reload();
-                Account::clear(&app.hub.profile, &id)?;
-                app.notify(message);
+                ensure!(!app.busy(), "Finish the current task first.");
+                app.sidebar = false;
+                app.run("Removing game files",
+                    move |hub, job| deletion.delete(&hub, &job),
+                    move |app, ()| app.finish_removal(&item, true)
+                );
                 Ok(())
             },
         );
+        Ok(())
+    }
+
+    fn finish_removal(&mut self, item: &Instance, deleted: bool) -> Result<()> {
+        let actual = &self.profile.data.instances[self.profile.data.index(&item.id)?];
+        ensure!(
+            actual.path == item.path && actual.kind == item.kind && actual.name == item.name,
+            "The profile changed. Review removal again."
+        );
+        let selected = self.id() == item.id;
+        self.hub.forget(&mut self.profile, &item.id)?;
+        self.friend.forget_account(&item.id);
+        self.preferences.delete_files = false;
+        self.missing_folders.remove(&item.id);
+        self.rename = None;
+        self.drag = None;
+        if selected || self.profile.data.instances.is_empty() {
+            self.reload();
+        }
+        Account::clear(&self.hub.profile, &item.id)?;
+        self.notify(if deleted {
+            "Entry and game files deleted."
+        } else {
+            "Entry removed. Files kept."
+        });
+        Ok(())
     }
     pub(super) fn open_settings(&mut self) {
         self.settings = self.profile.data.settings.clone();

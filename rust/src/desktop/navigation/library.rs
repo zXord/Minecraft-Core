@@ -1,5 +1,5 @@
 //! One switcher for both roles. The grip only reorders, the pencil only
-//! renames and the large middle target selects the instance.
+//! renames and the bin reviews removal without selecting the instance.
 use super::*;
 
 impl Desktop {
@@ -103,28 +103,52 @@ impl Desktop {
                 let top = ui.min_rect().min;
                 let x = top.x + 20.;
                 let width = w - 40.;
+                let importing = self.legacy_rows.is_some();
                 left(
                     ui,
                     top + vec2(23., 43.),
-                    "Profiles & servers",
+                    if importing {
+                        "From Minecraft Core"
+                    } else {
+                        "Profiles & servers"
+                    },
                     bold(23.),
                     WHITE,
                 );
                 if close_button(ui, at(top.x + w - 58., top.y + 24., 38., 38.), true) {
                     self.sidebar = false;
                     self.rename = None;
+                    self.legacy_rows = None;
                 }
                 let footer = at(x, top.y + h - 70., width, 48.);
+                let mut list = at(x, top.y + 85., width, (h - 175.).max(100.));
+                if !importing && self.legacy_source.is_some() {
+                    list.max.y -= 53.;
+                    if ActionStyle::Secondary.button(
+                        ui,
+                        footer.translate(vec2(0., -55.)),
+                        Some(Icon::FolderOpen),
+                        "Import from Minecraft Core",
+                        !self.busy(),
+                        15.,
+                    ) {
+                        self.find_legacy();
+                        return;
+                    }
+                }
                 let failure = self.notice.as_ref().filter(|(_, err, when)| {
                     err.is_some() && when.elapsed() < Duration::from_secs(10)
                 });
-                let mut list = at(x, top.y + 85., width, (h - 175.).max(100.));
                 if let Some((msg, _, _)) = failure {
                     list.max.y -= 53.;
                     let error = at(x, list.bottom() + 5., width, 43.);
                     truncate(ui, error, msg, regular(14.), ERROR, Align::Min);
                     ui.interact(error, id.with("error"), egui::Sense::hover())
                         .on_hover_text(msg);
+                }
+                if importing {
+                    self.legacy_list(ui, list, footer);
+                    return;
                 }
                 child(ui, list, "instance-list", |ui| {
                     ui.spacing_mut().item_spacing.y = 8.;
@@ -175,7 +199,9 @@ impl Desktop {
             && drawer.should_close()
             && (self.rename.take().is_none() || drawer.backdrop_response.clicked())
         {
-            self.sidebar = false;
+            self.sidebar = self.legacy_rows.take().is_some()
+                && !drawer.backdrop_response.clicked()
+                && !self.profile.data.instances.is_empty();
         }
     }
 
@@ -187,11 +213,17 @@ impl Desktop {
             .is_some_and(|current| current.id == item.id);
         let r = row(ui, 75.);
         let grip = at(r.left(), r.top(), 30., r.height());
-        let edit = Rect::from_center_size(r.right_center() - vec2(25., 0.), vec2(36., 36.));
+        let trash = Rect::from_center_size(r.right_center() - vec2(24., 0.), vec2(34., 36.));
+        let edit = trash.translate(vec2(-36., 0.));
         let select = hit_id(
             ui,
             Id::new(("select-instance", &item.id)),
-            at(grip.right(), r.top(), r.width() - 76., r.height()),
+            at(
+                grip.right(),
+                r.top(),
+                edit.left() - grip.right() - 2.,
+                r.height(),
+            ),
             &item.name,
             enabled,
         )
@@ -247,7 +279,7 @@ impl Desktop {
             24.,
             if active { CORAL } else { DIM },
         );
-        let name = at(r.left() + 73., r.top() + 12., r.width() - 119., 27.);
+        let name = at(r.left() + 69., r.top() + 12., r.width() - 150., 27.);
         truncate(ui, name, &item.name, bold(17.), WHITE, Align::Min);
         let state = self
             .hub
@@ -271,12 +303,13 @@ impl Desktop {
         } else {
             DIM
         };
-        left(
+        truncate(
             ui,
-            name.left_center() + vec2(0., 24.),
-            text,
+            name.translate(vec2(0., 24.)),
+            &text,
             regular(14.),
             fg,
+            Align::Min,
         );
         if select.clicked() {
             let result = self.select(&item.id);
@@ -298,6 +331,45 @@ impl Desktop {
         if pencil.clicked() {
             self.rename = Some((item.id.clone(), item.name.clone()));
             ui.data_mut(|d| d.insert_temp(Id::new("start-rename"), true));
+        }
+        let running = state.active() || self.hub.hosting(&item.id);
+        let remove = hit_id(
+            ui,
+            Id::new(("remove-instance", &item.id)),
+            trash,
+            &format!("Remove {}", item.name),
+            enabled && !running,
+        )
+        .on_hover_text(if running {
+            "Stop Minecraft and management first"
+        } else if server {
+            "Remove server…"
+        } else if item.is_standalone() {
+            "Remove profile…"
+        } else {
+            "Remove client…"
+        });
+        if remove.hovered() && enabled && !running {
+            surface(ui, trash, 9, ERROR.gamma_multiply(0.14), Stroke::NONE);
+        }
+        glyph(
+            ui,
+            trash.center(),
+            Icon::Trash2,
+            17.,
+            if running || !enabled {
+                DULL
+            } else if remove.hovered() {
+                ERROR
+            } else {
+                MUTED
+            },
+        );
+        focus(ui, &remove);
+        if remove.clicked() && enabled && !running {
+            self.rename = None;
+            self.drag = None;
+            self.remove_prompt(item, true);
         }
         over && ui.input(|i| i.pointer.any_released())
     }

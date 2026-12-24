@@ -100,6 +100,7 @@ enum Advice {
     Ready,
     Legacy { offer_bridge: bool },
     Downgrade,
+    EnableMods,
     Mods,
     Unknown,
 }
@@ -146,7 +147,9 @@ impl Worlds {
                     && self.newest.is_none_or(|v| v <= BRIDGE),
             };
         }
-        if pack || current.loader_family != "vanilla" || target.loader_family != "vanilla" {
+        if !pack && current.loader_family == "vanilla" && target.loader_family != "vanilla" {
+            Advice::EnableMods
+        } else if pack || current.loader_family != "vanilla" || target.loader_family != "vanilla" {
             Advice::Mods
         } else if self.unknown || older.is_none() {
             Advice::Unknown
@@ -239,6 +242,11 @@ impl Desktop {
                 "Switch to an older version?",
                 format!("Opening a newer world in Minecraft {to} can damage it."),
                 "Switch anyway",
+            ),
+            Advice::EnableMods => (
+                "Use your worlds with mods?",
+                "Back up any worlds you care about before opening them with mods. Removing mods later can remove blocks and items.".to_owned(),
+                "Enable mods",
             ),
             Advice::Mods => (
                 "Check your mods first",

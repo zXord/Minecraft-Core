@@ -122,6 +122,33 @@ fn public_versions_and_loader_manifests() -> Result<()> {
 }
 
 #[test]
+#[ignore = "Downloads the latest release server and its Java runtime. Does not start the server."]
+fn latest_server_can_prepare_with_fresh_java() -> Result<()> {
+    let temp = tempdir()?;
+    let base = Root::open(temp.path())?;
+    let root = base.dir("new-server")?;
+    let web = Web::new(&base.dir("launcher")?)?;
+    let job = Job::default();
+    let versions = install::versions(&web, false)?;
+    let latest = versions
+        .first()
+        .context("Missing latest Minecraft version")?;
+    let requested = Runtime::new(latest, "vanilla", "")?;
+    let staged = install::prepare(&root, &web, &requested, &job)?;
+    let major = staged.runtime.java_major;
+    let java = install::ensure_java(&root, major, &web, &job)?;
+    assert_eq!(install::available_java(&root, major)?, Some(java.clone()));
+    assert_eq!(
+        install::verify_runtime(&staged.root, &job)?,
+        Some(staged.runtime)
+    );
+    assert!(staged.root.child("server.jar")?.is_file() && java.is_file());
+    assert!(!root.child("eula.txt")?.exists());
+    println!("Prepared and verified Minecraft {latest} with Java {major}");
+    Ok(())
+}
+
+#[test]
 #[ignore = "Installs a disposable official server. Requires an existing same-version QA EULA file."]
 fn real_vanilla_install_and_boot() -> Result<()> {
     use minecraft_core::{

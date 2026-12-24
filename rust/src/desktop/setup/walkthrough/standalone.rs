@@ -1,5 +1,6 @@
 use super::*;
 
+mod deletion;
 mod personal;
 mod versions;
 use crate::profile::{CLIENT_CONFIG, Instance};

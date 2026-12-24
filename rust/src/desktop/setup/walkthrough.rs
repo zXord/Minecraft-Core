@@ -5,6 +5,7 @@ use anyhow::{Context as _, Result, ensure};
 use egui::{self, Context, Event, Modifiers, PointerButton, Pos2, Rect, epaint::Shape};
 
 include!("../../../tests/fixtures/window.rs");
+mod legacy;
 mod server_versions;
 mod standalone;
 mod game {

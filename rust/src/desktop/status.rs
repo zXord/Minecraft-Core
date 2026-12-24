@@ -96,12 +96,20 @@ impl Desktop {
             } else {
                 ActionStyle::Stop
             };
-            let width = (width(ui, &dialog.button, medium(16.)) + 40.)
-                .clamp(102., (body_w - 120.).max(102.));
+            let button = match &dialog.action {
+                ConfirmAction::WithOption {
+                    checked: true,
+                    checked_button: Some(button),
+                    ..
+                } => *button,
+                _ => dialog.button.as_str(),
+            };
+            let width =
+                (width(ui, button, medium(16.)) + 40.).clamp(102., (body_w - 120.).max(102.));
             let positive = at(r.right() - 24. - width, r.bottom() - 56., width, 42.);
             let negative = at(positive.left() - 116., positive.top(), 104., 42.);
             let no = choice(ui, negative, "Cancel", ActionStyle::Secondary, false);
-            let yes = choice(ui, positive, &dialog.button, style, true);
+            let yes = choice(ui, positive, button, style, true);
             if first || (!yes.has_focus() && !no.has_focus() && !option_focused) {
                 no.request_focus();
             }

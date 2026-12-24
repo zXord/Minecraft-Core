@@ -99,6 +99,10 @@ pub(super) fn saved_source(data: &crate::profile::Data, item: &Instance) -> Opti
     serde_json::from_value(config["downloadPreferences"]["primarySource"].clone()).ok()
 }
 impl Friend {
+    pub(super) fn forget_account(&mut self, id: &str) {
+        self.accounts.retain(|(other, _, _)| other != id);
+    }
+
     pub(super) fn set_config(&mut self, mut config: Client) {
         config.download_preferences.inherit(self.inherited_source);
         self.config = config;

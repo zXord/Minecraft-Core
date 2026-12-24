@@ -142,6 +142,7 @@ enum ConfirmAction {
     WithOption {
         label: &'static str,
         checked: bool,
+        checked_button: Option<&'static str>,
         apply: ChoiceCallback,
     },
 }
@@ -177,6 +178,8 @@ pub struct Desktop {
     epoch: u64,
     page: Page,
     sidebar: bool,
+    legacy_source: Option<Root>,
+    legacy_rows: Option<Vec<crate::profile::legacy::Candidate>>,
     host_tools: bool,
     play_panel: PlayPanel,
     profile_tab: ProfileTab,
@@ -232,6 +235,8 @@ impl Desktop {
         };
         let (sender, receiver) = mpsc::channel();
         let mut app = Self {
+            legacy_source: Self::legacy_source(&profile.root),
+            legacy_rows: None,
             repaint,
             health: Default::default(),
             updates: Default::default(),
@@ -465,6 +470,7 @@ impl Desktop {
             action: ConfirmAction::WithOption {
                 label,
                 checked: true,
+                checked_button: None,
                 apply: Box::new(action),
             },
         });
@@ -728,6 +734,7 @@ impl Desktop {
         self.server = Default::default();
         self.friend = Default::default();
         self.sidebar = false;
+        self.legacy_rows = None;
         self.host_tools = false;
         self.play_panel = PlayPanel::Home;
         self.profile_tab = ProfileTab::default();

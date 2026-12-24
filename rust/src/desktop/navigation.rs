@@ -1,6 +1,7 @@
 use super::*;
 use egui::{Align2, Id, Rect, Stroke, ViewportCommand, pos2};
 
+mod legacy;
 mod library;
 
 const CLIENT_DOCK: &[(Page, &str, Icon)] = &[
@@ -275,6 +276,10 @@ impl Desktop {
                 && matches!(self.profile_tab, ProfileTab::Remove | ProfileTab::Versions)
             {
                 if self.profile_tab == ProfileTab::Versions {
+                    if let Some(from) = self.setup.mod_support_from {
+                        self.close_mod_support(from);
+                        return;
+                    }
                     self.stop_setup_lookup();
                     self.setup = Default::default();
                 }
@@ -318,7 +323,9 @@ impl Desktop {
             focus(ui, &library);
             if library.clicked() {
                 self.sidebar = true;
+                self.legacy_rows = None;
                 self.rename = None;
+                self.preferences.delete_files = false;
             }
         }
         style::icons::brand(ui, pos2(x + 19. * s, y), 44. * s);

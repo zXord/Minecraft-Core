@@ -55,8 +55,11 @@ impl Desktop {
                 ),
             ]
         };
+        let import = !server_only && self.instance.is_none() && self.legacy_source.is_some();
         let previous = if server_only {
             self.previous_height()
+        } else if import {
+            55.
         } else {
             0.
         };
@@ -124,7 +127,22 @@ impl Desktop {
                 return;
             }
         }
-        if previous > 0. {
+        if import {
+            let action = egui::Rect::from_center_size(
+                group.center_bottom() + vec2(0., 36.),
+                vec2(287., 44.),
+            );
+            if ActionStyle::Secondary.button(
+                ui,
+                action,
+                Some(Icon::FolderOpen),
+                "Import from Minecraft Core",
+                enabled,
+                15.,
+            ) {
+                self.find_legacy();
+            }
+        } else if previous > 0. {
             self.previous_setups(ui, at(x, r.bottom() - previous, r.width(), previous));
         }
     }

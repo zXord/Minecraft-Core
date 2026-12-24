@@ -24,6 +24,56 @@ impl Desktop {
     pub(in crate::desktop) fn pack_tabs_bar(&mut self, ui: &mut Ui) -> bool {
         let server = self.kind() == Some(Kind::Server);
         let enabled = !self.busy();
+        if self.vanilla_profile() && self.friend.config.personal_pack.is_none() {
+            let header = row(ui, 58.);
+            let bar = Rect::from_center_size(header.center(), vec2(header.width().min(920.), 44.));
+            glyph(
+                ui,
+                bar.left_center() + vec2(17., 0.),
+                Icon::Palette,
+                22.,
+                CORAL,
+            );
+            left(
+                ui,
+                bar.left_center() + vec2(38., 0.),
+                "Resource Packs",
+                bold(18.),
+                WHITE,
+            );
+            let playing = self.hub.active(&self.id());
+            let hint = if playing {
+                "Close Minecraft to add mods."
+            } else {
+                "Use a loader for mods and shaders."
+            };
+            truncate(
+                ui,
+                at(
+                    bar.left() + 186.,
+                    bar.top(),
+                    (bar.width() - 395.).max(0.),
+                    bar.height(),
+                ),
+                hint,
+                regular(15.),
+                DIM,
+                Align::Min,
+            );
+            if ActionStyle::Secondary.button(
+                ui,
+                at(bar.right() - 196., bar.top() + 1., 190., 42.),
+                Some(Icon::Blocks),
+                "Add mod support",
+                enabled && !playing,
+                15.,
+            ) {
+                let result = self.open_mod_support();
+                self.handle(result);
+                return true;
+            }
+            return false;
+        }
         let choices = [
             (Some(Location::Mods), "Mods", Icon::Blocks),
             (Some(Location::Shaders), "Shaders", Icon::Sparkles),

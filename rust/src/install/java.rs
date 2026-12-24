@@ -1,5 +1,7 @@
 use super::*;
 
+mod sources;
+
 fn java_home(home: &Path, major: u8) -> Result<Option<PathBuf>> {
     let launcher = home.join("bin/java.exe");
     let launcher = if launcher.is_file() {
@@ -89,20 +91,17 @@ pub fn ensure_java(root: &Root, major: u8, web: &Web, job: &Job) -> Result<PathB
         !target.try_exists()?,
         "The existing Java {major} folder is incomplete. Move it aside before repairing."
     );
-    job.report(format!("Downloading Java {major}"), 0, 1);
-    let api = format!(
-        "https://api.adoptium.net/v3/assets/latest/{major}/hotspot?architecture=x64&image_type=jre&os=windows&vendor=eclipse"
-    );
-    let data = web.json(&api)?;
-    let pkg = &data[0]["binary"]["package"];
-    let mut artifact = Artifact::new(pkg["link"].as_str().context("No Java runtime available")?);
-    artifact.sha256 = Some(pkg["checksum"].as_str().context("No Java checksum")?.into());
-    artifact.size = pkg["size"].as_u64();
     let tmp = Builder::new()
         .prefix(".minecraft-core-stage-")
         .tempdir_in(parent.path())?;
     let zip = tmp.path().join("runtime.zip");
-    web.fetch(&artifact, &zip, job)?;
+    let web = web.for_job(job);
+    sources::download(
+        major,
+        job,
+        |url| web.json(url),
+        |artifact| web.fetch(artifact, &zip, job),
+    )?;
     let output = Root::create(&tmp.path().join("expanded"))?;
     archive::extract(&zip, &output, job)?;
     let dirs = fs::read_dir(output.path())?.collect::<std::io::Result<Vec<_>>>()?;

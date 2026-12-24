@@ -1,5 +1,6 @@
 use super::*;
 use crate::profile::versions::Version;
+mod support;
 mod worlds;
 
 fn description(rt: &Runtime) -> String {
@@ -26,14 +27,29 @@ impl Desktop {
         };
         let r = row(ui, 64.);
         panel(ui, r);
+        let vanilla = rt.loader_family == "vanilla";
+        let actions = if vanilla { 409. } else { 211. };
         truncate(
             ui,
-            at(r.left() + 17., r.top(), r.width() - 211., r.height()),
+            at(r.left() + 17., r.top(), r.width() - actions, r.height()),
             &description(rt),
             medium(16.),
             WHITE,
             Align::Min,
         );
+        if vanilla
+            && ActionStyle::Secondary.button(
+                ui,
+                at(r.right() - 380., r.top() + 12., 188., 40.),
+                Some(Icon::Blocks),
+                "Add mod support",
+                enabled,
+                15.,
+            )
+        {
+            self.open_mod_support()?;
+            return Ok(true);
+        }
         let clicked = pack_button(
             ui,
             at(r.right() - 182., r.top() + 12., 166., 40.),
@@ -61,6 +77,9 @@ impl Desktop {
         item: &Instance,
         enabled: bool,
     ) -> Result<()> {
+        if let Some(from) = self.setup.mod_support_from {
+            return self.mod_support(ui, item, enabled, from);
+        }
         let back = row(ui, 50.);
         if scene::back(
             ui,

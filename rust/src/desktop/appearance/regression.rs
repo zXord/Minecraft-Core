@@ -583,9 +583,10 @@ fn client_settings_group_the_host_and_player_and_keep_files_separate() -> Result
         }
         let removal = frame("client-remove", w, h)?;
         removal.shown("Back to files");
-        removal.shown("Your files will stay where they are.");
+        removal.shown("Only folders created by Core can be deleted.");
+        removal.shown("Also permanently delete game files");
         removal.shown("Remove client");
-        removal.absent("Review move");
+        removal.absent("Review deletion");
     }
     Ok(())
 }
@@ -924,6 +925,7 @@ fn standalone_screens_keep_profiles_and_runtime_actions_visible_without_a_host()
                 screen.absent(text);
             }
             if name == "solo-resources" {
+                screen.shown("Add mod support");
                 screen.absent("Shaders");
                 screen.absent("Mods");
             }
@@ -952,13 +954,25 @@ fn standalone_versions_keep_the_active_release_and_switch_back_visible() -> Resu
     for (w, h) in [(778, 544), (1200, 800)] {
         let files = frame("solo-files", w, h)?;
         files.shown("Change version");
+        files.shown("Add mod support");
         files.absent("Pack versions");
+        let loaders = frame("solo-mod-support", w, h)?;
+        loaders.horizontal(&["Fabric", "Forge"]);
+        loaders.shown("Back to content");
+        let ready = frame("solo-mod-ready", w, h)?;
+        ready.horizontal(&["Build", "Enable Fabric"]);
+        let remove = frame("solo-remove", w, h)?;
+        remove.shown("Also permanently delete game files");
+        remove.horizontal(&["Cancel", "Remove entry"]);
+        let delete = frame("solo-delete", w, h)?;
+        delete.horizontal(&["Cancel", "Delete permanently"]);
         let game = frame("solo-switch", w, h)?;
         game.shown("Same worlds. Separate mods and game settings.");
         game.horizontal(&["Minecraft version", "Mod loader", "Fabric version"]);
         game.vertical(&["Minecraft 1.0  ·  Vanilla", "Use version", "Switch back"]);
         game.absent("Pack versions");
         let pack = frame("solo-pack-info", w, h)?;
+        pack.absent("Add mod support");
         pack.shown("Pack versions");
         pack.absent("Change version");
         let saved = frame("solo-pack-saved", w, h)?;

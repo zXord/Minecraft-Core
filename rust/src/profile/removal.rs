@@ -1,7 +1,7 @@
 //! The Windows uninstaller can only remove the items from its own review.
 //! Neither a directory name nor a row in the profile list establishes ownership.
 use super::{ownership::FolderId, *};
-use crate::storage::{linked, optional_meta, overlaps};
+use crate::storage::{optional_meta, overlaps};
 
 const DATA: &[&str] = &[
     "accounts",
@@ -180,34 +180,11 @@ impl Review {
         }
         let targets = self.targets(choices)?;
         for folder in &targets {
-            // Never traverse a link or a junction, even inside a selected game.
-            let data = self.folders.contains(folder);
-            for entry in walkdir::WalkDir::new(&folder.path)
-                .follow_links(false)
-                .follow_root_links(false)
-            {
-                let entry = entry?;
-                ensure!(
-                    !linked(&entry.metadata()?),
-                    "A linked file was found in {}. Files kept.",
-                    folder.path.display()
-                );
-                #[cfg(windows)]
-                check_removable(entry.path())?;
-                let name = entry.file_name().to_string_lossy();
-                if data {
-                    ensure!(
-                        ![CLIENT_CONFIG, SERVER_CONFIG, "level.dat", "saves"]
-                            .iter()
-                            .any(|protected| name.eq_ignore_ascii_case(protected)),
-                        "Move game files out of launcher data before removing it."
-                    );
-                } else if name.eq_ignore_ascii_case("session.lock") && entry.file_type().is_file() {
-                    File::open(entry.path())?
-                        .try_lock_shared()
-                        .context("Close the open world first.")?;
-                }
-            }
+            super::deletion::inspect_tree(
+                &folder.path,
+                self.folders.contains(folder),
+                &crate::job::Job::default(),
+            )?;
         }
         Ok(targets)
     }
@@ -247,23 +224,6 @@ impl Review {
         }
         Ok(())
     }
-}
-
-// Request the right to delete, without marking anything for deletion. A
-// handle held without FILE_SHARE_DELETE otherwise fails too late, after
-// earlier folders could already have been removed.
-#[cfg(windows)]
-fn check_removable(path: &Path) -> Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    };
-    fs::OpenOptions::new()
-        .access_mode(DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .with_context(|| format!("Close programs using {}", path.display()))?;
-    Ok(())
 }
 
 /// A failed move restores every previously staged folder. No recursive delete

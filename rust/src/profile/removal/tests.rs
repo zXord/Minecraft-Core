@@ -277,7 +277,7 @@ fn junction_inside_a_selected_game_is_never_followed_or_removed() -> Result<()> 
         games: true,
     });
     assert!(result.is_err() && f.game.exists() && f.host.exists());
-    assert!(linked(&fs::symlink_metadata(&junction)?));
+    assert!(crate::storage::linked(&fs::symlink_metadata(&junction)?));
     fs::remove_dir(junction)?;
     assert_eq!(
         fs::read(f.imported.join("saves/world.txt"))?,

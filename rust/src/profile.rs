@@ -10,6 +10,10 @@ use std::{
 };
 use uuid::Uuid;
 #[cfg(feature = "desktop")]
+pub(crate) mod deletion;
+#[cfg(feature = "desktop")]
+pub(crate) mod legacy;
+#[cfg(feature = "desktop")]
 pub(crate) mod ownership;
 mod recovery;
 #[cfg(any(all(windows, feature = "distribution"), all(test, feature = "desktop")))]
@@ -511,12 +515,10 @@ impl Server {
     }
 }
 
-/// Removing an instance with its files parks it alongside the original folder
-/// so a mistaken click is reversible. Never recurse through arbitrary paths.
 impl Profile {
-    /// List each registered instance the user would move. A client may
-    /// contain servers or share their directory. Never silently move other
-    /// clients, a parent, or the application's own data.
+    /// Include every registered instance in the folder. Older clients could
+    /// share a directory with a server. Permanent deletion requires a single
+    /// dedicated folder and separate proof that this launcher created it.
     pub fn removal_set(&self, id: &str) -> Result<Vec<Instance>> {
         let item = &self.data.instances[self.data.index(id)?];
         let root = item.base_root()?;
@@ -527,7 +529,7 @@ impl Profile {
         );
         ensure!(
             item.path == path && !super::storage::overlaps(path, self.root.path()),
-            "Cannot move the profile folder or a linked folder"
+            "Cannot remove the profile folder or a linked folder"
         );
         for key in [
             "WINDIR",
@@ -591,24 +593,7 @@ impl Profile {
                 }),
             "The affected instances changed. Review removal again."
         );
-        let mut guards = Vec::new();
-        let mut locked = HashSet::new();
-        for instance in &affected {
-            for root in instance.installation_roots()? {
-                if locked.insert(root.path().to_path_buf()) {
-                    for name in ["runtime", "write", "backup", "settings", "java"] {
-                        guards.push(root.guard(&format!(".minecraft-core-{name}.lock"))?);
-                    }
-                    ensure!(
-                        !crate::transaction::needs_recovery(&root)?,
-                        "Complete recovery before removing files"
-                    );
-                }
-                if instance.kind == Kind::Server || root.child(SERVER_CONFIG)?.is_file() {
-                    crate::backup::assert_world_idle(&root)?;
-                }
-            }
-        }
+        let _guards = removal_guards(&affected)?;
         let path = &item.path;
         let parent = path.parent().context("Select a dedicated folder")?;
         let target = parent.join(format!(
@@ -619,7 +604,7 @@ impl Profile {
         // Windows rejects moving a directory with open file handles. The
         // hub still owns the service registry throughout the atomic rename.
         #[cfg(windows)]
-        drop(guards);
+        drop(_guards);
         fs::rename(path, &target).context("Close other programs using this instance folder")?;
         if let Err(error) = self.edit(|data| {
             for entry in &affected {
@@ -637,4 +622,27 @@ impl Profile {
         }
         Ok(target)
     }
+}
+
+fn removal_guards(affected: &[Instance]) -> Result<Vec<File>> {
+    let mut guards = Vec::new();
+    let mut locked = HashSet::new();
+    for instance in affected {
+        for root in instance.installation_roots()? {
+            if locked.insert(root.path().to_path_buf()) {
+                for name in ["runtime", "write", "backup", "settings", "java"] {
+                    guards.push(root.guard(&format!(".minecraft-core-{name}.lock"))?);
+                }
+                ensure!(
+                    !crate::transaction::needs_recovery(&root)?
+                        && !root.child(crate::client::PENDING)?.try_exists()?,
+                    "Complete recovery before removing files"
+                );
+            }
+            if instance.kind == Kind::Server || root.child(SERVER_CONFIG)?.is_file() {
+                crate::backup::assert_world_idle(&root)?;
+            }
+        }
+    }
+    Ok(guards)
 }

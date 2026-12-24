@@ -291,6 +291,17 @@ impl Desktop {
     pub(super) fn client_installed(&mut self, ui: &mut Ui, writable: bool) -> Result<()> {
         let location = self.content.location;
         if self.standalone() {
+            if location == Location::Shaders {
+                let info = row(ui, 38.);
+                truncate(
+                    ui,
+                    info,
+                    "Shader packs need a compatible shader mod. Install one from the Mods tab.",
+                    regular(15.),
+                    LIGHT,
+                    egui::Align::Min,
+                );
+            }
             if self.content.data.items.is_empty() {
                 let (browse, files) = empty_library(ui, location, writable);
                 if browse {

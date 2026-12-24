@@ -96,7 +96,7 @@ impl Gate {
         }
         Ok(guard)
     }
-    fn blocked(&self, path: &Path, kind: Kind, id: Option<&str>) -> bool {
+    pub(super) fn blocked(&self, path: &Path, kind: Kind, id: Option<&str>) -> bool {
         kind == Kind::Server && (self.all || id.is_some_and(|s| self.ids.contains(s)))
             || !self.paths.is_empty()
                 && path.ancestors().any(|p| self.paths.contains(&path_hash(p)))

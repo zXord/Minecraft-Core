@@ -640,6 +640,37 @@ fn saving_an_invite_keeps_the_verified_session_and_protects_an_existing_pairing(
 }
 
 impl Desktop {
+    pub(super) fn fixture_old_profiles(&mut self, base: &Root) -> Result<()> {
+        let old = base.dir("Previous launcher")?;
+        let server = base.dir("Oak Hollow")?;
+        let client = base.dir("Guest")?;
+        let new_server = base.dir("River")?;
+        let mut host = Server {
+            version: Some("1.21.1".into()),
+            loader: Some("vanilla".into()),
+            network_access: "loopback".into(),
+            ..Default::default()
+        };
+        host.save(&server)?;
+        std::fs::write(server.child("server.jar")?, b"example")?;
+        Server::default().save(&new_server)?;
+        crate::storage::write_json(
+            &client.child(crate::profile::CLIENT_CONFIG)?,
+            &serde_json::json!({"clientId":"guest","clientName":"Guest","serverIp":"localhost"}),
+        )?;
+        old.dir("config")?;
+        crate::storage::write_json(
+            &old.child(crate::profile::legacy::FILE)?,
+            &serde_json::json!({"instances":[
+                {"id":"host","name":"Oak Hollow","type":"server","path":server.path()},
+                {"id":"guest","name":"Guest","type":"client","path":client.path()},
+                {"id":"river","name":"River Valley","type":"server","path":new_server.path()},
+                {"id":"miss","name":"Old world","type":"client","path":base.child("Missing")?}
+            ]}),
+        )?;
+        self.legacy_source = Some(old);
+        Ok(())
+    }
     pub(in crate::desktop) fn fixture_parent(&mut self, server: bool) {
         self.setup.parent = Some(
             PathBuf::from(r"C:\Users\Player\AppData\Local")
@@ -733,6 +764,39 @@ impl Desktop {
                 }
                 "solo-running" => self.hub.fixture_online(self.id(), &[]),
                 "solo-sidebar" => self.sidebar = true,
+                "solo-legacy" | "solo-import" => {
+                    let temp = Root::open(self.hub.profile.path().parent().unwrap())?;
+                    self.fixture_old_profiles(&temp)?;
+                    self.sidebar = true;
+                    if name == "solo-import" {
+                        self.legacy_rows = Some(crate::profile::legacy::scan(
+                            self.legacy_source.as_ref().unwrap(),
+                            &self.hub.profile,
+                            &self.hub.instances(),
+                            &Job::default(),
+                        )?);
+                    }
+                }
+                "solo-remove" | "solo-delete" => {
+                    let item = self.selected()?.clone();
+                    if name == "solo-remove" {
+                        self.sidebar = true;
+                        self.remove_prompt(&item, true);
+                    } else {
+                        self.preferences.delete_files = true;
+                        self.remove_instance(&item);
+                    }
+                }
+                "solo-mod-support" | "solo-mod-ready" => {
+                    self.go(Page::Settings);
+                    self.open_mod_support()?;
+                    self.setup.mod_support_from = Some(Page::Mods);
+                    if name == "solo-mod-ready" {
+                        self.setup.loader = "fabric".into();
+                        self.setup.version = "0.16.12".into();
+                        self.setup.loaders = vec![self.setup.version.clone()];
+                    }
+                }
                 "solo-files" | "solo-account" => {
                     self.go(Page::Settings);
                     self.friend.fixture_name();

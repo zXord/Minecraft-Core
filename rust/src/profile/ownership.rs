@@ -81,6 +81,10 @@ struct Receipt {
 }
 
 impl Instance {
+    pub(crate) fn has_receipt(&self) -> bool {
+        self.extra.contains_key(RECEIPT)
+    }
+
     /// Keep a usable game even on drives that can't provide a reliable ID.
     /// Without both pieces of evidence the uninstaller always keeps the folder.
     pub(crate) fn record_creation(&mut self, original: Option<&FolderId>) {
@@ -109,7 +113,6 @@ impl Instance {
         })?)
     }
 
-    #[cfg(any(all(windows, feature = "distribution"), test))]
     pub(crate) fn created_folder(&self) -> Result<FolderId> {
         let value = self.extra.get(RECEIPT).context("No folder receipt")?;
         let proof: Receipt = serde_json::from_value(value.clone())?;
