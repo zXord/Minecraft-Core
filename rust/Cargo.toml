@@ -1,6 +1,6 @@
 [package]
 name = "minecraft-core"
-version = "26.12.1"
+version = "26.12.2"
 edition = "2024"
 rust-version = "1.93"
 publish = false

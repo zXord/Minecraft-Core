@@ -4,15 +4,23 @@
 
 ## Open Core Launcher
 
-Install [Core Launcher for Windows x64](https://github.com/zXord/Minecraft-Core/releases/tag/v26.12.1), then open **Core Launcher** from Start. If you used Minecraft Core, choose **Replace** in setup, open your existing game folders and sign in again. [Report a public bug](https://github.com/zXord/Minecraft-Core/issues/new?template=bug_report.yml) without sharing your account details or invite.
+Install [Core Launcher for Windows x64](https://github.com/zXord/Minecraft-Core/releases/tag/v26.12.2), then open **Core Launcher** from Start. If you used Minecraft Core, choose **Replace** in setup, open your existing game folders and sign in again. [Report a public bug](https://github.com/zXord/Minecraft-Core/issues/new?template=bug_report.yml) without sharing your account details or invite.
 
 Choose **Play Minecraft** to launch your own game, **Join a server** to use an invite or **Set up a server** to host. Open **App settings** for window size, tray behavior, logging and updates.
 
 Back up important worlds before an upgrade. **Open existing** and **Open existing server** use your folders in place. Close any other launcher that manages the same game.
 
+### Import from Minecraft Core
+
+The installed launcher keeps its own list of profiles. Open the profile switcher at the top left and choose **Import from Minecraft Core** if the original list is available. On an empty launcher the option also appears on the welcome screen. Choose **Add** to link a client or server without moving its files. Review any saved automatic startup, sharing and backup settings before adding a server. Choose **Set up** to finish an incomplete server. For a missing folder, restore the folder or open its current location manually.
+
+The import leaves your current profiles in place. Sign in again to play and ask the host for a new invite. Core leaves the old account store and launcher preferences alone.
+
 ### Play or host
 
 **Play Minecraft** creates a Java Edition profile that opens the game’s main menu. Give it a name and keep the suggested release or choose a version. Vanilla supports resource packs. Choose Fabric or Forge when creating a modded profile. Select **Create profile**, sign in, then **Install & play**. Later launches use **Play**. Choose Singleplayer or Multiplayer inside Minecraft. Core leaves your saved server list alone. No invite, address or server status check is involved.
+
+To add mods to a vanilla game, close Minecraft and choose **Content → Add mod support** or **Profile settings → Game files → Add mod support**. Pick **Fabric** or **Forge** and confirm the build. Add your mods under **Content → Mods**. Minecraft downloads the loader on first play. If no build supports your release, choose **Change version**. Vanilla loads resource packs directly. Shader packs need a compatible shader mod as well as a loader.
 
 To switch a standalone profile, close the game and open **Profile settings → Game files → Change version**. Choose Minecraft and, if needed, a Fabric or Forge build. Select **Use version**, then **Install & play**. Core downloads the game on first use. Select **Switch back** beside a saved version to reopen its files.
 
@@ -22,7 +30,7 @@ To switch a standalone profile, close the game and open **Profile settings → G
 - For a world last saved before Minecraft 1.2, leave **Use 1.6.4 first** checked. Select **Continue**, start Minecraft, open only the old world, choose **Save and Quit**, then close Minecraft. Select the newer version again. [Mojang recommends this intermediate version](https://www.minecraft.net/en-us/article/caves---cliffs--part-ii-out-today-java). Simply selecting 1.6.4 cannot convert the save.
 - If the current version is empty, Core looks for your worlds in earlier installations of the profile. If it finds competing sets of saves, it stops before moving either set. Move one set to a separate profile before switching. If a folder is missing, restore it first to recover any worlds it contains. **Use original version** can reopen the base installation but cannot recover missing files.
 
-Moving a profile to recovery includes its worlds and all installed versions. To reopen a removed profile, use **Play Minecraft → Open existing** and select the top-level profile folder. When only one installation holds saves, Core opens it. The other complete installations appear under **Saved versions**. Sign in again or select a saved account to play.
+To reopen a removed profile whose files you kept, use **Play Minecraft → Open existing** and select the top-level profile folder. When only one installation holds saves, Core opens it. The other complete installations appear under **Saved versions**. Sign in again or select a saved account to play.
 
 For your own modpack, choose **Play Minecraft → Install a modpack**. See [Personal modpacks](#personal-modpacks).
 
@@ -32,7 +40,7 @@ For an existing server without a managed pack, open **Profile settings → Versi
 
 **Set up a server** offers three choices.
 
-- **Create a server** installs a new server. Vanilla is the default. Choose the version and review the Minecraft EULA.
+- **Create a server** installs a new server. Vanilla is the default. Choose the version and review the Minecraft EULA. Core can install Java from Azul and try BellSoft if the download source is unavailable. It verifies new downloads before use. If an older version reported an Adoptium metadata error, update Core and retry.
 - **Open existing server** opens a server folder already on this PC.
 - **Install a modpack** accepts a Modrinth project, a GitHub repository or release link, or a local archive. A repository opens the latest eligible release. Use the version menu to change releases. The picker suggests a clearly named server build when there is just one. The server picker labels MultiMC exports **Client only** and disables unsupported CurseForge client archives. A ZIP with an ambiguous name may need inspection. Review the destination and proposed changes before installing.
 
@@ -131,7 +139,8 @@ The numbered [Windows alpha](windows-releases.md#portable-alpha) uses `%APPDATA%
 - For contributors, the desktop uses [authorization code flow with PKCE](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow) and a local browser return address. The public client ID is built in. Forks should register their own public desktop client, set `MINECRAFT_CORE_MS_CLIENT_ID` at build time and request [Mojang approval](https://aka.ms/mce-reviewappid). This setting is a public ID. Never put passwords, secrets or tokens in it.
 - Core Launcher protects saved credentials through Windows. Sign in again after upgrading from Minecraft Core. Create a fresh invite when moving a host. Do not copy tokens between config files. Pairing stores a protected copy of the confirmed invite in the app profile. A missing pin or secret in the client folder can be recovered for that same client and host. Use **Connection → Host & player → Change invite** to confirm a changed host.
 - In **Play**, a saved connection retries while disconnected. It checks the host once a minute and the matching file requirements every five minutes while visible and idle. A changed host certificate requires a new invite.
-- Closing the app asks to stop running games. Use **Force stop** only if normal server shutdown fails. Removing an instance normally keeps its files in place. The optional file action moves a recognized instance to a recovery folder beside it.
+- Closing the app asks to stop running games. Use **Force stop** only if normal server shutdown fails. To remove an entry, open its settings or click the trash icon in the profile switcher. **Remove entry** keeps its files in place.
+- **Also permanently delete game files** starts unchecked. Core only offers deletion for an unshared folder it can verify it created. Review the path before choosing **Delete permanently**. This deletes all content inside it, including worlds, mods, all versions and local backups. There is no recovery copy. Imported folders stay on disk.
 
 For a disposable profile, launch the EXE from PowerShell with an absolute path. `--profile` takes precedence over `MINECRAFT_CORE_RUST_PROFILE`. A normal double-click shows the window. The installed app honors **Start minimized to tray** when Windows starts it at sign-in. Add `--start-minimized` to an explicit command to start directly in the tray.
 
