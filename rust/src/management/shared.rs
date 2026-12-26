@@ -175,7 +175,7 @@ impl Session {
                 same_offer(was.get(&key), row),
                 "The host changed {name}. Refresh and review the changes again."
             );
-            let required = kind == "mods" && row.is_some_and(|r| r["required"] != false);
+            let required = row.is_some_and(|r| required_download(r, kind == "mods"));
             chosen.retain(|s| !s.eq_ignore_ascii_case(name));
             match action {
                 SharedAction::Download | SharedAction::Update | SharedAction::DownloadOrUpdate => {
@@ -187,7 +187,7 @@ impl Session {
                                 == (action == SharedAction::Update),
                         "The installed file changed. Refresh."
                     );
-                    if !required || kind != "mods" {
+                    if !required {
                         chosen.push(name.clone());
                     }
                     downloads.push((*file).clone());
@@ -307,22 +307,32 @@ pub(super) fn needed_libraries(
     let leaving = withdrawing.iter().collect::<HashSet<_>>();
     let mut pending = Vec::new();
     let mut libraries: BTreeMap<&String, Vec<_>> = BTreeMap::new();
+    let mut supplied = HashSet::new();
     for item in items.iter().filter(|v| v.enabled) {
         if leaving.contains(&item.file) {
             for id in item.info.ids() {
                 libraries.entry(id).or_default().push(item);
             }
         } else {
+            supplied.extend(item.info.ids());
             pending.extend(&item.info.required);
         }
     }
     let mut needed = HashSet::new();
     while let Some(id) = pending.pop() {
         job.check()?;
+        // A surviving JAR may already supply an ID bundled by a retired
+        // mod. Prefer a dedicated library to keeping an unrelated bundle.
+        if supplied.contains(id) {
+            continue;
+        }
         if let Some(group) = libraries.remove(id) {
+            let dedicated = group.iter().any(|item| item.info.id == *id);
             for item in group {
-                needed.insert(item.file.clone());
-                pending.extend(&item.info.required);
+                if (!dedicated || item.info.id == *id) && needed.insert(item.file.clone()) {
+                    supplied.extend(item.info.ids());
+                    pending.extend(&item.info.required);
+                }
             }
         }
     }
@@ -392,7 +402,7 @@ impl Session {
             .missing
             .iter()
             .chain(&changes.changed)
-            .chain(&changes.withdrawn)
+            .chain(changes.to_disable())
             .chain(changes.replaced.values().map(|r| &r.current))
         {
             job.check()?;
@@ -421,7 +431,8 @@ impl Session {
             &downloads,
             source.reviewed(&info),
             ContentScope {
-                removals: Some(&changes.withdrawn),
+                // Retire verified server copies reversibly in the reviewed batch.
+                removals: Some(&[]),
                 host_mods: Some(current),
                 review: Some(&changes),
                 config: None,

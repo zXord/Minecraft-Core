@@ -105,7 +105,7 @@ impl Desktop {
                 self.import_picker();
             }
         } else if visible > 0 {
-            toggle(ui, r, &mut self.content.collapsed[2]);
+            toggle(ui, r, &mut self.content.personal_collapsed);
         }
         if required > 0 {
             let end = if visible > 0 {
@@ -129,7 +129,7 @@ impl Desktop {
                 14.,
             ) {
                 self.content.show_required_local = !include_required;
-                self.content.collapsed[2] = false;
+                self.content.personal_collapsed = false;
             }
             if visible == 0 {
                 return Ok(());
@@ -149,7 +149,7 @@ impl Desktop {
                 writable && !scanning,
             );
         }
-        if personal || !self.content.collapsed[2] {
+        if personal || !self.content.personal_collapsed {
             if personal {
                 let x = badge.right() + 16.;
                 let end = r.left() - if mods { 178. } else { 10. };

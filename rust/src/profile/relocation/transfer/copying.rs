@@ -33,7 +33,6 @@ impl<'a> Meter<'a> {
     pub(super) fn copy(&self, from: &Path, to: &Path, size: u64) -> Result<u64> {
         use std::{
             ffi::c_void,
-            os::windows::ffi::OsStrExt,
             sync::atomic::{AtomicU64, Ordering},
         };
         use windows_sys::Win32::{
@@ -74,8 +73,8 @@ impl<'a> Meter<'a> {
             }
             PROGRESS_CONTINUE
         }
-        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-        let (source, dest) = (wide(from), wide(to));
+        let source = crate::storage::win32_file_path(from)?;
+        let dest = crate::storage::win32_file_path(to)?;
         let counter = FileProgress {
             meter: self,
             reported: AtomicU64::new(0),

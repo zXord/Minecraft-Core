@@ -126,11 +126,8 @@ fn list(
         Action::Keep => (CLIENT_AMBER, rgb(0x342c21), "dependency"),
         _ => (LIGHT, PANEL, "Update"),
     };
-    let note = match (title, action) {
-        ("No longer shared", _) => Some("Removed if you approve the changes."),
-        ("Still needed by other mods", _) => Some("Another mod depends on this file."),
-        _ => None,
-    };
+    let note =
+        (title == "Still needed by other mods").then_some("Another mod depends on this file.");
     rows(
         ui,
         icon,
@@ -344,7 +341,9 @@ impl Desktop {
             }
             origin.push_str("Client updates from Modrinth");
         }
-        let to_keep = c.keep.len() + c.previous.len();
+        let to_keep = c.keep.len();
+        let retired = c.to_disable().collect::<Vec<_>>();
+        let retire = retired.len();
         let work = c.count() - to_keep + local.len();
         let total = work + to_keep;
         let repairs = c.repairs();
@@ -380,7 +379,7 @@ impl Desktop {
             if work > 0 && !blocked {
                 let (icon, action) = if repairs > 0 && repairs == work {
                     (Icon::CircleCheck, "Repair mods")
-                } else if c.withdrawn.is_empty() {
+                } else if retire == 0 {
                     (
                         Icon::Download,
                         if work == c.restore.len() && local.is_empty() {
@@ -393,8 +392,8 @@ impl Desktop {
                             "Update mods"
                         },
                     )
-                } else if work == c.withdrawn.len() {
-                    (Icon::Clipboard, "Review removals")
+                } else if work == retire {
+                    (Icon::CircleCheck, "Disable mods")
                 } else {
                     (Icon::Download, "Review changes")
                 };
@@ -409,11 +408,7 @@ impl Desktop {
                 buttons.push(Button::new(
                     Operation::Keep,
                     Icon::CircleCheck,
-                    if c.previous.is_empty() {
-                        format!("Keep dependencies ({to_keep})")
-                    } else {
-                        format!("Keep in My Mods ({to_keep})")
-                    },
+                    format!("Keep dependencies ({to_keep})"),
                     ActionStyle::Secondary,
                 ));
             }
@@ -481,21 +476,18 @@ impl Desktop {
                     &c.missing,
                     Action::Download,
                 ),
-                ("❌", "No longer shared", &c.withdrawn, Action::Remove),
                 ("🔗", "Still needed by other mods", &c.keep, Action::Keep),
             ] {
                 open |= list(ui, icon, title, items, action, badge);
             }
-            if !c.previous.is_empty() {
+            if retire > 0 {
                 open |= rows(
                     ui,
                     "📦",
-                    "From an earlier server setup",
-                    c.previous.iter().map(|v| (v.as_str(), "Imported")),
+                    "No longer shared by the server",
+                    retired.into_iter().map(|v| (v.as_str(), "Disable")),
                     (LIGHT, PANEL),
-                    Some(
-                        "No replacement was confirmed. Keep these as personal mods or review them in Content.",
-                    ),
+                    Some("Core will turn these mods off and keep the files on this PC."),
                 );
             }
             if !c.replaced.is_empty() {
@@ -535,7 +527,7 @@ impl Desktop {
                     "Keeping client mods",
                     "mods",
                     Action::Keep,
-                    c.keep.iter().chain(&c.previous).cloned().collect(),
+                    c.keep.clone(),
                     offers,
                 )?;
             }
@@ -589,13 +581,13 @@ impl Desktop {
         Ok(())
     }
 
-    pub(super) fn missing_assets(&mut self, ui: &mut Ui) -> Result<()> {
+    pub(super) fn missing_assets(&mut self, ui: &mut Ui, required: bool) -> Result<()> {
         let enabled = !self.busy();
-        let sum: usize = self.friend.assets.iter().map(Changes::count).sum();
+        let assets = self.friend.asset_group(required);
+        let sum: usize = assets.iter().map(Changes::count).sum();
         let source = self.friend.source();
         let direct = self.friend.direct_allowed();
-        let groups =
-            [0, 1].map(|i| Files::changes(&self.friend.asset_offers[i], &self.friend.assets[i]));
+        let groups = [0, 1].map(|i| Files::changes(&self.friend.asset_offers[i], &assets[i]));
         let files = Files {
             catalog: groups[0].catalog + groups[1].catalog,
             direct: groups[0].direct + groups[1].direct,
@@ -607,13 +599,18 @@ impl Desktop {
         } else {
             files.origin(source, direct)
         };
-        let choice = card(ui, &format!("Optional files ({sum})"), &description, |ui| {
+        let title = if required {
+            "Required files"
+        } else {
+            "Optional files"
+        };
+        let choice = card(ui, &format!("{title} ({sum})"), &description, |ui| {
             let mut event = None;
             for (i, label, icon) in [
                 (0, "Shaders", Icon::Sparkles),
                 (1, "Resource Packs", Icon::Palette),
             ] {
-                let data = &self.friend.assets[i];
+                let data = &assets[i];
                 if data.ready() {
                     continue;
                 }
@@ -764,7 +761,9 @@ impl Desktop {
             event
         });
         match choice {
-            Some(Operation::Asset(i, Action::DownloadOrUpdate)) => self.apply_assets(i, false)?,
+            Some(Operation::Asset(i, Action::DownloadOrUpdate)) => {
+                self.apply_assets(i, required, false)?
+            }
             Some(Operation::Asset(i, Action::Remove)) => {
                 let kind = ["shaderpacks", "resourcepacks"][i];
                 let names = self.friend.assets[i].withdrawn.clone();

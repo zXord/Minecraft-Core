@@ -415,6 +415,19 @@ impl Page<'_> {
                 }
             } else {
                 html.push_str("Client Only");
+                if editable && item.enabled {
+                    write!(
+                        html,
+                        "{}{}{}<button>Save</button></form>",
+                        self.form("mods/categories"),
+                        fields,
+                        super::shell::checkbox(
+                            "Required download",
+                            "required",
+                            item.installation.required_asset
+                        )
+                    )?;
+                }
             }
             let version = if item.version.is_empty() && item.project_id.is_empty() {
                 "Unmatched"

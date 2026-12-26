@@ -568,6 +568,27 @@ impl Session {
         };
         Ok((listing, items))
     }
+    pub(crate) fn verify_required_assets(&self, root: &Root, job: &Job) -> Result<()> {
+        let listing = read_response(self.get("/api/assets/required", job)?)?;
+        for kind in ["shaderpacks", "resourcepacks"] {
+            let required = listing[kind]
+                .as_array()
+                .context("Missing required files list")?;
+            ensure!(
+                required.iter().all(|row| row["required"] == true),
+                "Invalid required files list"
+            );
+            if !required.is_empty() {
+                let diff = changes(root, kind, required, &[], job)?;
+                ensure!(
+                    diff.missing.is_empty() && diff.changed.is_empty(),
+                    "The server's required files changed. Refresh Play before starting Minecraft."
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn sync_assets(
         &self,
         root: &Root,
@@ -579,9 +600,10 @@ impl Session {
         let files = assets
             .into_iter()
             .filter(|row| {
-                row["fileName"]
-                    .as_str()
-                    .is_some_and(|s| chosen.iter().any(|name| name == s))
+                required_download(row, false)
+                    || row["fileName"]
+                        .as_str()
+                        .is_some_and(|s| chosen.iter().any(|name| name == s))
             })
             .collect::<Vec<_>>();
         self.sync_files(
@@ -707,10 +729,32 @@ impl Session {
                         .map(str::to_lowercase),
                 );
             }
+            let retiring: HashSet<_> = scope
+                .review
+                .into_iter()
+                .flat_map(Changes::to_disable)
+                .collect();
             for (name, record) in imported {
-                if selected.contains(&name.to_lowercase()) || replacements.contains_key(&name) {
+                if selected.contains(&name.to_lowercase())
+                    || replacements.contains_key(&name)
+                    || retiring.contains(&name)
+                {
                     ownership.insert(name, record.digest);
                 }
+            }
+            // Only files proved by the local ledger or a verified old server
+            // receipt may leave the active folder. Keep both bytes and ownership
+            // so the same release can be enabled later without a download.
+            for name in retiring {
+                job.check()?;
+                check_content("mods", name)?;
+                let digest = ownership
+                    .get(name)
+                    .context("Mod history changed. Refresh first.")?;
+                let path = format!("mods/{name}");
+                let hidden = format!("{path}.disabled");
+                batch.copy_checked(&hidden, &root.child(&path)?, None, digest)?;
+                batch.remove_checked(&path, digest)?;
             }
         }
         for (name, hash) in &before {
@@ -871,6 +915,9 @@ pub struct Changes {
     pub optional: usize,
 }
 impl Changes {
+    pub fn to_disable(&self) -> impl Iterator<Item = &String> {
+        self.withdrawn.iter().chain(&self.previous)
+    }
     pub fn repairs(&self) -> usize {
         self.replaced.values().filter(|r| r.installed).count()
     }
@@ -886,6 +933,11 @@ impl Changes {
         self.count() == 0
     }
 }
+/// Legacy hosts omitted this field for ZIPs. Only mods default to required.
+pub(crate) fn required_download(row: &Value, is_mod: bool) -> bool {
+    row["required"].as_bool().unwrap_or(is_mod)
+}
+
 pub fn changes(
     root: &Root,
     kind: &str,
@@ -922,7 +974,7 @@ pub(crate) fn inspect_changes(
         job.check()?;
         let name = text(row, "fileName")?;
         check_content(kind, name)?;
-        if (kind != "mods" || row["required"] == false) && !selected.contains(name) {
+        if !required_download(row, kind == "mods") && !selected.contains(name) {
             unselected.insert(name.to_lowercase());
             if kind == "mods"
                 && !root.child(&format!("mods/{name}"))?.try_exists()?
@@ -1000,8 +1052,8 @@ pub(crate) fn inspect_changes(
             && root.child(&format!("{kind}/{name}"))?.try_exists()?
         {
             if imported.contains_key(name) {
-                // A former server file without a proven successor needs
-                // an explicit choice. Never discard it during migration.
+                // Never adopt an unselected optional file or discard an
+                // import. A reviewed sync can disable the verified copy.
                 if !unselected.contains(&name.to_lowercase()) {
                     diff.previous.push(name.clone());
                 }
@@ -1010,16 +1062,15 @@ pub(crate) fn inspect_changes(
             }
         }
     }
-    if kind == "mods" && !diff.withdrawn.is_empty() {
-        let needed = shared::needed_libraries(root, &diff.withdrawn, job)?;
-        diff.withdrawn.retain(|file| {
-            if needed.contains(file) {
-                diff.keep.push(file.clone());
-                false
-            } else {
-                true
-            }
-        });
+    if kind == "mods" && (!diff.withdrawn.is_empty() || !diff.previous.is_empty()) {
+        let leaving: Vec<_> = diff.to_disable().cloned().collect();
+        let needed = shared::needed_libraries(root, &leaving, job)?;
+        diff.withdrawn.retain(|file| !needed.contains(file));
+        diff.previous.retain(|file| !needed.contains(file));
+        diff.keep = leaving
+            .into_iter()
+            .filter(|name| needed.contains(name))
+            .collect();
     }
     Ok(diff)
 }

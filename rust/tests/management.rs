@@ -694,3 +694,76 @@ fn shared_mod_replacement_cannot_keep_the_previous_download_identity() -> Result
     host.stop();
     Ok(())
 }
+
+#[test]
+fn required_assets_cannot_be_skipped_or_removed_and_unspecified_zips_stay_optional() -> Result<()> {
+    use minecraft_core::management::{SharedAction, SharedRequest, changes};
+    let tmp = tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let server = base.dir("host")?;
+    let player = base.dir("player")?;
+    let job = Job::default();
+    Server {
+        version: Some("1.21.1".into()),
+        ..Default::default()
+    }
+    .save(&server)?;
+    let service = Management::start(&base.dir("keys")?, &server, "host", "127.0.0.1:0".parse()?)?;
+    let session = Session::register(&service.invite("127.0.0.1")?, "client", "Guest")?;
+    for kind in ["resourcepacks", "shaderpacks"] {
+        let folder = server.dir(&format!("client/{kind}"))?;
+        fs::write(folder.child("required.zip")?, b"required")?;
+        fs::write(folder.child("optional.zip")?, b"optional")?;
+        let path = server
+            .dir("client/minecraft-core-manifests")?
+            .child(&format!("{kind}-required.zip.json"))?;
+        write_json(&path, &serde_json::json!({"required":true}))?;
+        let files = session.assets(kind)?;
+        let diff = changes(&player, kind, &files, &[], &job)?;
+        assert_eq!(diff.missing, ["required.zip"]);
+        assert_eq!(session.sync_assets(&player, kind, &[], &job)?, 1);
+        let installed = player.child(&format!("{kind}/required.zip"))?;
+        assert_eq!(fs::read(&installed)?, b"required");
+        assert!(!player.child(&format!("{kind}/optional.zip"))?.exists());
+        let remove = || {
+            session.apply_shared(
+                &player,
+                SharedRequest {
+                    kind,
+                    action: SharedAction::Remove,
+                    names: &["required.zip".to_owned()],
+                    offered: &files,
+                },
+                None,
+                &job,
+            )
+        };
+        assert!(remove().is_err());
+        assert!(installed.exists());
+        write_json(&path, &serde_json::json!({"required":false}))?;
+        assert!(
+            remove().is_err(),
+            "a stale requirement cannot authorize removal"
+        );
+        let updated = session.assets(kind)?;
+        assert!(updated.iter().all(|row| row["required"] == false));
+        assert_eq!(
+            session.apply_shared(
+                &player,
+                SharedRequest {
+                    kind,
+                    action: SharedAction::Remove,
+                    names: &["required.zip".to_owned()],
+                    offered: &updated
+                },
+                None,
+                &job
+            )?,
+            1
+        );
+        assert!(!installed.exists());
+        let legacy = serde_json::json!({"fileName":"legacy.zip"});
+        assert!(changes(&player, kind, &[legacy], &[], &job)?.ready());
+    }
+    Ok(())
+}

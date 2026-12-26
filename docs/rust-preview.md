@@ -114,6 +114,8 @@ The optional **App settings → Web panel** controls the servers you select. Ent
 
 ### Control player downloads
 
+On a server that shares individual files, open **Content → Resource Packs** or **Content → Shaders**. In **Library**, check **Required** next to any pack players need to download. In the web panel, check **Required download** and select **Save**. New packs start as optional. Players still choose which graphics settings to use in Minecraft. Paired modpacks get their files from the selected client pack.
+
 **Server settings → Overview → Allow downloads from this server** is on by default for new servers and existing settings that predate the switch. You can change it while the server runs. The web panel has the same option under **Server settings → Player downloads**.
 
 - **On** lets invited players choose the server for shared mods, shaders, resource packs and the paired client pack. A server on the same network may be faster. Your upload speed matters.
@@ -125,6 +127,8 @@ For a modpack, use **Switch to server** on the client before the download, or ch
 If you turn direct downloads off, an older backup cannot turn them back on. A full restore or modpack rollback also keeps them off if the restored settings disable them or if the current settings were lost or damaged. Review this switch before sharing a restored server.
 
 ### Profile folders
+
+If Minecraft reports that a cloud folder blocked a hard link during a world upgrade, stop the server and keep a full backup. Copy the complete server to a local folder outside cloud sync. Choose **Set up a server → Open existing server** and select that copy. Start only the copy. Check the world before inviting players again.
 
 Open the Core Launcher menu and select **Add profile or server** to add another game. Each name suggests a new subfolder under `Clients` or `Servers`. A modpack starts with the pack’s name. Change the name to update the preview. **Change** selects another parent folder. **Default** restores the suggested parent. Core never merges a new game with an existing folder.
 
@@ -153,7 +157,9 @@ Select a thumbnail to see the whole image. A single screenshot opens directly. C
 
 If you see **Missing key**, ask the host to select **Copy invite** and send the full link. The address alone cannot connect a player. When you change hosts, an incomplete link leaves your saved connection in place.
 
-**Play** shows the next action. You must sign in and own Java Edition to connect or play. Your Java profile supplies the player name. Open **Optional files** to review shared shaders and resource packs whenever you want. The game can launch without them. If Minecraft is already running, **Return to game** requests its window from Windows. Use Alt+Tab if Windows keeps focus elsewhere. **Stop Minecraft** closes this game.
+**Play** shows the next action. You must sign in and own Java Edition to connect or play. Your Java profile supplies the player name. Download any **Required files** before playing. **Optional files** lists extras you can skip. If Minecraft is already running, **Return to game** requests its window from Windows. Use Alt+Tab if Windows keeps focus elsewhere. **Stop Minecraft** closes this game.
+
+If your host stops sharing a mod, **Disable mods** keeps the old copy on this PC with a `.disabled` extension. Check **Content → Mods → No longer shared** to see those files. **Keep** moves a file into **My Mods** without turning it on. If a mod you still use depends on that file and no other copy supplies it, **Keep dependencies** keeps it active.
 
 When you review a new matching pack with more than 20 mods, check **Max RAM (GB)**. For a new profile, the suggested limit depends on the mod count and the memory on this PC. A saved limit stays in place unless you edit it. The launcher applies changes only if installation succeeds. **Launch options** lets you adjust the limit later. If Minecraft exits with a Java heap error, select **Adjust memory**.
 

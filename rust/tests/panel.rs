@@ -434,6 +434,39 @@ fn visible_instance_only_browser_actions_are_pinned_and_require_proof_of_origin(
     );
     fs::remove_file(local_jar)?;
     sharing(true, Server::load(&game)?.content_revision)?.error_for_status()?;
+    for (category, dir) in [
+        ("shaders", "shaderpacks"),
+        ("resourcepacks", "resourcepacks"),
+    ] {
+        let zip = game.dir(&format!("client/{dir}"))?.child("sky.zip")?;
+        fs::write(&zip, b"sky")?;
+        let page = || -> Result<String> {
+            Ok(get(&format!(
+                "/ui?instanceId={}&tab=mods&contentType={category}",
+                item.id
+            ))
+            .send()?
+            .error_for_status()?
+            .text()?)
+        };
+        let set = |required: bool| -> Result<()> {
+            write("/api/mods/categories")
+                .json(&json!({
+                    "instanceId":item.id,"fileName":"sky.zip","contentType":category,
+                    "sha256":minecraft_core::storage::sha256(&zip)?,"enabled":true,
+                    "contentRevision":Server::load(&game)?.content_revision,"required":required
+                }))
+                .send()?
+                .error_for_status()?;
+            Ok(())
+        };
+        assert!(page()?.contains("name='required' value=true>Required"));
+        set(true)?;
+        assert!(page()?.contains("name='required' value=true checked>Required"));
+        set(false)?;
+        assert!(page()?.contains("name='required' value=true>Required"));
+        fs::remove_file(zip)?;
+    }
     for active in [false, true] {
         write("/api/backups/automation")
             .json(&json!({"instanceId":item.id, "onlyAfterPlay":active}))

@@ -105,7 +105,8 @@ pub(super) struct Content {
     expanded: BTreeSet<String>,
     collapsed: [bool; 3],
     library: library::View,
-    shared_views: [library::View; 2],
+    shared_views: [library::View; 3],
+    personal_collapsed: bool,
     show_required_local: bool,
     drop_closed: bool,
     inspection: Option<mods::dependencies::Report>,
@@ -247,6 +248,7 @@ enum RowAction {
     Assign(String, String),
     Edit(Item, Edit),
     Required(String, bool),
+    AssetRequired(Item, bool),
     Identify(Item),
     ResetMatch(Item),
     Match(Item),
@@ -525,6 +527,27 @@ impl Desktop {
                 );
             }
             RowAction::Edit(item, other) => self.edit_item(item, other)?,
+            RowAction::AssetRequired(item, required) => {
+                let target = self.selected()?.clone();
+                self.run(
+                    "Saving download requirement",
+                    move |_, job| {
+                        Store::new(&target.root()?, target.kind)
+                            .set_asset_required(&item, required, &job)?;
+                        Ok(item)
+                    },
+                    move |app, changed| {
+                        if let Some(row) = app.content.data.items.iter_mut().find(|row| {
+                            row.file == changed.file
+                                && row.location == changed.location
+                                && row.sha256 == changed.sha256
+                        }) {
+                            row.installation.required_asset = required;
+                        }
+                        Ok(())
+                    },
+                );
+            }
             RowAction::Required(name, required) => {
                 mods::set_required(&self.hub.profile, &name, required)?;
                 self.content.data.required.insert(name, required);

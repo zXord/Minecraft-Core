@@ -35,6 +35,8 @@ pub struct Metadata {
 pub struct Installation {
     pub installed_at: Option<String>,
     pub last_updated: Option<String>,
+    /// A host can require the shared file without forcing a graphics setting.
+    pub required_asset: bool,
     // Only server mods can come from the legacy disabled folder.
     legacy_file: Option<String>,
     #[cfg(feature = "desktop")]
@@ -54,6 +56,7 @@ impl Installation {
         Self {
             installed_at,
             last_updated,
+            required_asset: data["required"] == true,
             ..Self::default()
         }
     }
@@ -591,6 +594,7 @@ impl Store<'_> {
                 return Ok(None);
             }
             let data: Value = read_or_default(&self.root.child(&self.manifest(location, name)?)?)?;
+            let required_asset = data["required"] == true;
             let digest = match imported.get(&file) {
                 Some(receipt) => receipt.digest.clone(),
                 None => digest(&file, &path)?,
@@ -612,6 +616,7 @@ impl Store<'_> {
             };
             let mut item =
                 Item::from_manifest(location, name, digest, info, path.metadata()?.len(), &data);
+            item.installation.required_asset = required_asset;
             item.managed = (!ownership.is_empty()
                 && ownership.contains(&name.to_ascii_lowercase()))
                 || pack.is_some_and(|p| paired::owns(p, location, name));
@@ -655,6 +660,36 @@ impl Store<'_> {
         );
         Ok(name)
     }
+    /// Requirements belong to this server and this kind of pack. Keep
+    /// catalog metadata intact, including a manually selected release.
+    pub fn set_asset_required(&self, item: &Item, required: bool, job: &Job) -> Result<()> {
+        ensure!(
+            self.kind == Kind::Server
+                && item.enabled
+                && matches!(item.location, Location::Resources | Location::Shaders),
+            "Choose an enabled shader or resource pack on the server"
+        );
+        let mut batch = self.batch()?;
+        ensure!(
+            !crate::packs::state::active(self.root, Kind::Server)?,
+            "The paired pack manages client files"
+        );
+        self.writer(job)?.verify(item)?;
+        let path = self.manifest(item.location, &item.file)?;
+        let mut data: Value = read_or_default(&self.root.child(&path)?)?;
+        ensure!(
+            data.is_null() || data.is_object(),
+            "Check the file's metadata"
+        );
+        ensure!(
+            item.installation.required_asset == (data["required"] == true),
+            "This requirement changed. Refresh first."
+        );
+        data["required"] = json!(required);
+        batch.json(&path, &data)?;
+        batch.commit(job)
+    }
+
     pub fn edit(&self, item: &Item, action: Edit, job: &Job) -> Result<()> {
         self.edit_many(std::slice::from_ref(item), action, job)
     }
@@ -764,6 +799,16 @@ impl paired::Writer<'_> {
                     .map(|item| item.name.as_str())
             });
             apply_match(&mut meta, version, title.or(Some(name)));
+        }
+        if self.kind == Kind::Server
+            && matches!(location, Location::Resources | Location::Shaders)
+            && let Some(old) = replace
+        {
+            let previous: Value =
+                read_or_default(&self.root.child(&self.manifest(location, &old.file)?)?)?;
+            if previous["required"] == true {
+                meta["required"] = json!(true);
+            }
         }
         let manifest = self.manifest(location, name)?;
         if replace.is_none_or(|item| item.file != name) {

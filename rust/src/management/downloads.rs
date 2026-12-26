@@ -312,6 +312,54 @@ mod tests {
     use crate::{job::downloads::Tracker, management::Management, profile::Server};
 
     #[test]
+    fn launch_rechecks_new_host_requirements_and_rejects_damaged_assets() -> Result<()> {
+        use crate::{
+            mods::{Location, Store},
+            profile::Kind,
+        };
+        let tmp = tempfile::tempdir()?;
+        let base = Root::open(tmp.path())?;
+        let host = base.dir("host")?;
+        let player = base.dir("player")?;
+        Server {
+            version: Some("1.21.1".into()),
+            ..Default::default()
+        }
+        .save(&host)?;
+        let service =
+            Management::start(&base.dir("profile")?, &host, "qa", "127.0.0.1:0".parse()?)?;
+        let peer = Session::register(&service.invite("127.0.0.1")?, "guest", "Guest")?;
+        let job = Job::default();
+        let store = Store::new(&host, Kind::Server);
+        for (kind, loc) in [
+            ("shaderpacks", Location::Shaders),
+            ("resourcepacks", Location::Resources),
+        ] {
+            let dir = host.dir(&format!("client/{kind}"))?;
+            std::fs::write(dir.child("optional.zip")?, b"extra")?;
+            std::fs::write(dir.child("selected.zip")?, b"pack")?;
+            let selected = || -> Result<_> {
+                store
+                    .list(loc, &job)?
+                    .into_iter()
+                    .find(|row| row.file == "selected.zip")
+                    .context("Missing test pack")
+            };
+            peer.verify_required_assets(&player, &job)?;
+            store.set_asset_required(&selected()?, true, &job)?;
+            assert!(peer.verify_required_assets(&player, &job).is_err());
+            assert_eq!(peer.sync_assets(&player, kind, &[], &job)?, 1);
+            peer.verify_required_assets(&player, &job)?;
+            assert!(!player.child(&format!("{kind}/optional.zip"))?.exists());
+            std::fs::write(player.child(&format!("{kind}/selected.zip"))?, b"oops")?;
+            assert!(peer.verify_required_assets(&player, &job).is_err());
+            store.set_asset_required(&selected()?, false, &job)?;
+            peer.verify_required_assets(&player, &job)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_files_that_need_transferring_appear_in_the_queue() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let base = Root::open(tmp.path())?;

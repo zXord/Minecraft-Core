@@ -45,6 +45,32 @@ fn analyze(root: &Root, lines: &[&str]) -> ServerFailure {
 }
 
 #[test]
+fn cloud_hardlink_failure_has_a_safe_world_upgrade_hint() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = Root::open(tmp.path())?;
+    let error = r"Caused by: java.nio.file.FileSystemException: .\private\filefix\new_world\data\x.dat -> .\private\data\x.dat: The cloud operation cannot be performed on a file with incompatible hardlinks";
+    let report = analyze(
+        &root,
+        &["[main/ERROR]: Failed to start the minecraft server", error],
+    );
+    assert!(report.reason.contains("cloud") && report.hint.contains("outside"));
+    assert!(!report.summary().contains("private"));
+    assert_eq!(
+        analyze(&root, &[&format!("[Server thread/INFO]: {error}")]).issue,
+        ServerIssue::Unknown
+    );
+    assert_eq!(
+        analyze(
+            &root,
+            &["Caused by: java.nio.file.FileSystemException: private: Access is denied"]
+        )
+        .issue,
+        ServerIssue::Unknown
+    );
+    Ok(())
+}
+
+#[test]
 fn reports_a_known_cause_without_repeating_chat_paths_or_credentials() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = Root::open(tmp.path())?;

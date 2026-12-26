@@ -43,6 +43,13 @@ struct EntryRow {
     dependency: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Required,
+    Optional,
+    Unshared,
+}
+
 #[derive(Default)]
 struct Group {
     items: Vec<EntryRow>,
@@ -55,7 +62,7 @@ struct Group {
 #[derive(Default)]
 pub(super) struct Table {
     pub(super) offered: Vec<Value>,
-    groups: [Group; 2],
+    groups: [Group; 3],
     repairs: Option<Changes>,
     restore: BTreeSet<String>,
     // Local files that already appear under Required. A matching import
@@ -65,7 +72,7 @@ pub(super) struct Table {
 
 impl Table {
     pub(super) fn new(offered: Vec<Value>, items: &[Item], changes: &Changes) -> Self {
-        let mut groups: [Group; 2] = Default::default();
+        let mut groups: [Group; 3] = Default::default();
         let mut by_name = BTreeMap::new();
         let mut required_local = BTreeSet::new();
         for (i, item) in items.iter().enumerate() {
@@ -89,9 +96,14 @@ impl Table {
             let key = name.to_lowercase();
             let index = by_name.get(&key).copied();
             let local = index.map(|i| &items[i]);
-            let optional = data["required"] == false || key.ends_with(".zip");
+            let optional = !management::required_download(data, key.ends_with(".jar"));
             seen.insert(key);
-            let group = &mut groups[usize::from(optional)];
+            let section = if optional {
+                Section::Optional
+            } else {
+                Section::Required
+            };
+            let group = &mut groups[section as usize];
             let state = match local {
                 Some(item) if !item.enabled && optional => State::Disabled,
                 Some(item) if !item.enabled || changed.contains(name) => {
@@ -161,17 +173,20 @@ impl Table {
         }
         for item in items.iter().filter(|v| {
             v.managed
+                && (v.enabled || v.location == Location::Mods)
                 && !seen.contains(&v.file.to_lowercase())
                 && !changes.replaced.contains_key(&v.file)
         }) {
             let dependency = dependencies
                 .contains(&item.file)
                 .then(|| "Required as a dependency".into());
-            groups[0].items.push(EntryRow {
+            groups[Section::Unshared as usize].items.push(EntryRow {
                 file: item.file.clone(),
                 title: item.name.clone(),
                 version: item.version.clone(),
-                state: if dependency.is_some() {
+                state: if !item.enabled {
+                    State::Disabled
+                } else if dependency.is_some() {
                     State::Needed
                 } else if previous.contains(&item.file) {
                     State::Previous

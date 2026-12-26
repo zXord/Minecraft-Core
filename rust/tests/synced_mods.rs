@@ -63,6 +63,74 @@ fn host(base: &Root, server: &Root) -> Result<(Management, Session)> {
 }
 
 #[test]
+fn reviewed_withdrawals_disable_verified_imports_and_redundant_providers_together() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let player = base.dir("player")?;
+    let server = base.dir("server")?;
+    let job = Job::default();
+    let mods = player.dir("mods")?;
+    old(&player, "original.jar", "old", "a")?;
+    old(&player, "another.jar", "extra", "b")?;
+    expected(&player, &["original.jar", "another.jar"])?;
+    for (name, doc) in [
+        (
+            "bundle.jar",
+            json!({"id":"renderer","provides":["graphics"]}),
+        ),
+        (
+            "effects.jar",
+            json!({"id":"effects","depends":{"graphics":"*"}}),
+        ),
+    ] {
+        let mut out = zip::ZipWriter::new(fs::File::create(mods.child(name)?)?);
+        out.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+        write!(out, "{doc}")?;
+        out.finish()?;
+    }
+    let bundle = sha256(&mods.child("bundle.jar")?)?;
+    write_json(
+        &player.child(".minecraft-core-synced-mods.json")?,
+        &json!({"bundle.jar":bundle}),
+    )?;
+    let (_service, session) = host(&base, &server)?;
+    let info = session.info()?;
+    let rows = offered_mods(&info)?;
+    let only = changes(&player, "mods", rows, &[], &job)?;
+    assert_eq!(only.keep, ["bundle.jar"]);
+    jar(&player, "standalone.jar", "graphics", "2.0")?;
+    let diff = changes(&player, "mods", rows, &[], &job)?;
+    assert!(diff.keep.is_empty(), "{diff:?}");
+    assert_eq!(diff.withdrawn, ["bundle.jar"]);
+    assert_eq!(diff.previous, ["another.jar", "original.jar"]);
+    assert_eq!(session.sync_reviewed(&player, rows, &diff, None, &job)?, 0);
+    for name in ["original.jar", "another.jar", "bundle.jar"] {
+        assert!(!mods.child(name)?.exists());
+        assert!(mods.child(&format!("{name}.disabled"))?.is_file());
+    }
+    assert_eq!(sha256(&mods.child("bundle.jar.disabled")?)?, bundle);
+    assert!(mods.child("standalone.jar")?.is_file() && mods.child("effects.jar")?.is_file());
+    assert!(changes(&player, "mods", rows, &[], &job)?.ready());
+    Ok(())
+}
+
+#[test]
+fn an_imported_library_needed_by_a_personal_mod_is_preserved() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let player = Root::open(tmp.path())?;
+    old(&player, "library.jar", "library", "a")?;
+    expected(&player, &["library.jar"])?;
+    let mut out = zip::ZipWriter::new(fs::File::create(player.child("mods/manual.jar")?)?);
+    out.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+    write!(out, "{}", json!({"id":"manual","depends":{"library":"*"}}))?;
+    out.finish()?;
+    let diff = changes(&player, "mods", &[], &[], &Job::default())?;
+    assert_eq!(diff.keep, ["library.jar"]);
+    assert!(diff.previous.is_empty());
+    Ok(())
+}
+
+#[test]
 fn renamed_legacy_mod_is_replaced_once_and_never_becomes_a_personal_update() -> Result<()> {
     for already_synced in [true, false] {
         let tmp = tempfile::tempdir()?;

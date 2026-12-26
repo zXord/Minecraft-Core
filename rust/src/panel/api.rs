@@ -795,6 +795,11 @@ pub(super) fn mutate(
                     "Stop the server before changing its mods"
                 );
             }
+            if op == "mods/categories"
+                && matches!(location(data)?, Location::Resources | Location::Shaders)
+            {
+                check_revision(data, &cfg)?;
+            }
             return mod_action(service, &root, op, data);
         }
         _ => bail!("Unknown panel action"),
@@ -1050,6 +1055,10 @@ pub(super) fn mod_action(
             data["disabledMods"].as_array().context("Expected a list")?,
             job,
         )?,
+        "mods/categories" if matches!(loc, Location::Resources | Location::Shaders) => {
+            ensure!(data["sha256"].is_string(), "Refresh the file list first");
+            store.set_asset_required(&entry()?, yes(data, "required", false)?, job)?;
+        }
         "mods/categories" => {
             if data.get("sha256").is_some() {
                 entry()?;

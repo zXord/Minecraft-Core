@@ -84,7 +84,7 @@ impl Table {
         ui: &mut Ui,
         c: Controls<'_>,
         collapsed: &mut [bool; 3],
-        views: &mut [View; 2],
+        views: &mut [View; 3],
         error: Option<&str>,
     ) -> Option<Event> {
         if !c.connected {
@@ -268,12 +268,14 @@ impl Table {
                 return Some(Event::Retry);
             }
         }
-        for (i, group) in self.groups.iter().enumerate() {
+        for section in [Section::Required, Section::Optional, Section::Unshared] {
+            let i = section as usize;
+            let group = &self.groups[i];
             if group.items.is_empty() {
                 continue;
             }
             if let Some(event) =
-                group.show(ui, &c, i == 0, &mut collapsed[i], &mut views[i], sources)
+                group.show(ui, &c, section, &mut collapsed[i], &mut views[i], sources)
             {
                 requested = Some(event);
             }
@@ -287,7 +289,7 @@ impl Group {
         &self,
         ui: &mut Ui,
         controls: &Controls<'_>,
-        required: bool,
+        section: Section,
         collapsed: &mut bool,
         view: &mut View,
         sources: Sources,
@@ -295,7 +297,12 @@ impl Group {
         let location = controls.location;
         let on = controls.writable && controls.connected;
         let mods = location == Location::Mods;
-        let label = if required { "Required" } else { "Optional" };
+        let required = section == Section::Required;
+        let label = match section {
+            Section::Unshared => "No longer shared".into(),
+            Section::Required => format!("Required {}", location.title()),
+            Section::Optional => format!("Optional {}", location.title()),
+        };
         let count = self.items.len();
         let limited = sources == Sources::Restricted && self.server_only > 0;
         let needs = self.requests.len() - if limited { self.server_only } else { 0 };
@@ -305,7 +312,7 @@ impl Group {
         let title = left(
             ui,
             header.left_center() + vec2(16., 0.),
-            format!("{label} {}", location.title()),
+            label,
             medium(17.),
             WHITE,
         );
@@ -373,8 +380,8 @@ impl Group {
             let split = self.items.partition_point(|v| v.state != State::Disabled);
             let mut rows = self.items.iter().collect::<Vec<_>>();
             let (active, disabled) = rows.split_at_mut(split);
-            for (i, section) in [active, disabled].into_iter().enumerate() {
-                if section.is_empty() {
+            for (i, rows) in [active, disabled].into_iter().enumerate() {
+                if rows.is_empty() {
                     continue;
                 }
                 // Required and Optional already have a show/hide control.
@@ -388,14 +395,14 @@ impl Group {
                         "Enabled mods"
                     };
                     let r = row(ui, SECTION_HEIGHT);
-                    view.section(ui, r, i, label, section.len());
+                    view.section(ui, r, i, label, rows.len());
                     if view.folded[i] {
                         continue;
                     }
                 }
-                view.arrange_shared(section, |item| item.state == State::Update);
-                for item in section {
-                    if let Some(op) = item.show(ui, mods, required, on, sources) {
+                view.arrange_shared(rows, |item| item.state == State::Update);
+                for item in rows {
+                    if let Some(op) = item.show(ui, mods, section, on, sources) {
                         event = Some(Event::Apply(op, vec![item.file.clone()]));
                     }
                 }
@@ -468,7 +475,7 @@ impl EntryRow {
         &self,
         ui: &mut Ui,
         mods: bool,
-        required: bool,
+        section: Section,
         on: bool,
         sources: Sources,
     ) -> Option<SharedAction> {
@@ -558,7 +565,9 @@ impl EntryRow {
                     None
                 }
                 State::Missing if !mods => Some(("Missing", WARN)),
+                State::Withdrawn if mods => Some(("To disable", WARN)),
                 State::Withdrawn => Some(("To remove", WARN)),
+                State::Disabled if section == Section::Unshared => Some(("—", MUTED)),
                 State::Missing | State::Needed | State::Previous => Some(("—", MUTED)),
                 _ => Some(("Up to date", GOOD)),
             };
@@ -575,7 +584,7 @@ impl EntryRow {
                 .on_hover_text(
                     "Ask the host to allow direct downloads or match this file on Modrinth.",
                 );
-            } else if let Some(next) = self.actions(ui, c.actions, mods, required, on) {
+            } else if let Some(next) = self.actions(ui, c.actions, mods, section, on) {
                 action = Some(next);
             }
         }
@@ -597,7 +606,7 @@ impl EntryRow {
         ui: &mut Ui,
         slot: Rect,
         mods: bool,
-        required: bool,
+        section: Section,
         on: bool,
     ) -> Option<SharedAction> {
         let button = slot.shrink2(vec2(10., 9.));
@@ -605,13 +614,34 @@ impl EntryRow {
             State::Missing => ActionStyle::Secondary
                 .button(ui, button, None, "Download", on, 14.)
                 .then_some(SharedAction::Download),
-            State::Withdrawn => ActionStyle::Stop
+            State::Withdrawn if !mods => ActionStyle::Stop
                 .button(ui, button, None, "Remove", on, 14.)
                 .then_some(SharedAction::Remove),
-            State::Needed | State::Previous => ActionStyle::Secondary
-                .button(ui, button, None, "Keep", on, 14.)
-                .then_some(SharedAction::Keep),
-            _ if required => {
+            _ if section == Section::Unshared && mods => {
+                let mut keep = button;
+                if self.state == State::Withdrawn {
+                    let remove = at(button.right() - 34., button.top(), 34., button.height());
+                    keep.max.x = remove.left() - 5.;
+                    if remove_button(
+                        ui,
+                        ui.id().with(("remove-withdrawn", &self.file)),
+                        remove,
+                        on,
+                    ) {
+                        return Some(SharedAction::Remove);
+                    }
+                }
+                ui.interact(
+                    keep,
+                    ui.id().with(("keep-unshared", &self.file)),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text("Move to My Mods without changing whether it is enabled.");
+                ActionStyle::Secondary
+                    .button(ui, keep, None, "Keep", on, 14.)
+                    .then_some(SharedAction::Keep)
+            }
+            _ if section == Section::Required => {
                 let res = ui.interact(
                     slot,
                     ui.id().with(("required", &self.file)),

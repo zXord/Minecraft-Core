@@ -2683,3 +2683,105 @@ fn a_failed_recovery_retains_its_log_link_until_the_user_chooses_another_folder(
     ensure!(std::fs::read(evidence)? == b"broken");
     Ok(())
 }
+
+#[test]
+fn play_requires_only_the_host_selected_packs_and_keeps_extras_separate() -> Result<()> {
+    use crate::{
+        control::Client,
+        management::{Management, Session},
+        profile::{Instance, Profile, Server},
+    };
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let server = base.dir("server")?;
+    Server {
+        version: Some("1.21.1".into()),
+        ..Default::default()
+    }
+    .save(&server)?;
+    let client = base.dir("guest")?;
+    let profile = base.dir("profile")?;
+    let manifests = server.dir("client/minecraft-core-manifests")?;
+    for kind in ["shaderpacks", "resourcepacks"] {
+        let folder = server.dir(&format!("client/{kind}"))?;
+        std::fs::write(folder.child("world.zip")?, kind)?;
+        std::fs::write(folder.child("extra.zip")?, b"optional")?;
+        crate::storage::write_json(
+            &manifests.child(&format!("{kind}-world.zip.json"))?,
+            &serde_json::json!({"required":true}),
+        )?;
+    }
+    let service = Management::start(&base.dir("keys")?, &server, "test", "127.0.0.1:0".parse()?)?;
+    let player = Instance::new(Kind::Client, "Guest", client.path())?;
+    Session::register(&service.invite("127.0.0.1")?, &player.id, &player.name)?.save(&client)?;
+    crate::auth::test_account().save(&profile, &player.id)?;
+    let mut config = Client::load(&client)?;
+    config.download_preferences.primary_source = crate::control::Source::Server;
+    config.save(&client)?;
+    Profile::open(profile.path())?.edit(|p| p.register(player))?;
+    let mut w = Window::open(&profile)?;
+    w.size = egui::vec2(1200., 1400.);
+    w.settle();
+    w.expect("Required files (2)");
+    w.expect("Optional files (2)");
+    assert!(!w.app.client_content_ready());
+    w.click("Download Shaders (1)");
+    w.expect("Required files (1)");
+    w.click("Download Resource Packs (1)");
+    w.expect("Optional files (2)");
+    assert!(w.app.client_content_ready());
+    for kind in ["shaderpacks", "resourcepacks"] {
+        assert_eq!(
+            std::fs::read(client.child(&format!("{kind}/world.zip"))?)?,
+            kind.as_bytes()
+        );
+        assert!(!client.child(&format!("{kind}/extra.zip"))?.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn withdrawn_mod_can_be_disabled_in_play_and_kept_later_without_reenabling_it() -> Result<()> {
+    use crate::{
+        management::{Management, Session},
+        profile::{Instance, Profile, Server},
+    };
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let profile = base.dir("profile")?;
+    let server = base.dir("host")?;
+    let client = base.dir("guest")?;
+    Server {
+        version: Some("1.21.1".into()),
+        ..Default::default()
+    }
+    .save(&server)?;
+    let old = server.dir("client/mods")?.child("earlier.jar")?;
+    std::fs::write(&old, b"shared")?;
+    let service = Management::start(&base.dir("keys")?, &server, "test", "127.0.0.1:0".parse()?)?;
+    let player = Instance::new(Kind::Client, "Guest", client.path())?;
+    let session = Session::register(&service.invite("127.0.0.1")?, &player.id, &player.name)?;
+    session.save(&client)?;
+    session.sync(&client, &[], &crate::job::Job::default())?;
+    std::fs::rename(&old, old.with_extension("jar.disabled"))?;
+    crate::auth::test_account().save(&profile, &player.id)?;
+    Profile::open(profile.path())?.edit(|p| p.register(player))?;
+    let mut w = Window::open(&profile)?;
+    w.size = egui::vec2(1200., 1250.);
+    w.settle();
+    w.expect("No longer shared by the server");
+    w.click("Disable mods (1)");
+    assert!(w.app.client_content_ready());
+    let disabled = client.child("mods/earlier.jar.disabled")?;
+    assert_eq!(std::fs::read(&disabled)?, b"shared");
+    w.dock("Content");
+    w.expect("No longer shared");
+    assert!(!w.output.iter().any(|(s, _)| s == "Required Mods"));
+    w.expect("earlier.jar");
+    w.click("Keep");
+    w.expect("My Mods");
+    w.expect("1 mod");
+    assert_eq!(std::fs::read(&disabled)?, b"shared");
+    assert!(!client.child("mods/earlier.jar")?.exists());
+    Ok(())
+}

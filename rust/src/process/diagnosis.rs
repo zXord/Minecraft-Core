@@ -10,6 +10,7 @@ pub enum ServerIssue {
     Memory,
     Java,
     WorldLock,
+    CloudLinks,
     Storage,
     Eula,
 }
@@ -131,6 +132,13 @@ impl Trace {
             || (cause.contains("session.lock") && cause.contains("already locked"))
         {
             self.issue = Some(WorldLock);
+        } else if (cause.starts_with("java.nio.file.FileSystemException:")
+            || cause.starts_with("net.minecraft.util.filefix.AbortedFileFixException:"))
+            && cause.contains(
+                "cloud operation cannot be performed on a file with incompatible hardlinks",
+            )
+        {
+            self.issue = Some(CloudLinks);
         } else if cause.contains("No space left on device")
             || cause.contains("There is not enough space on the disk")
         {
@@ -214,6 +222,10 @@ impl Trace {
             WorldLock => (
                 "Another process has this world open.".into(),
                 "Close the other game or server before trying again.",
+            ),
+            CloudLinks => (
+                "The cloud sync folder blocked a hard link Minecraft needs.".into(),
+                "Keep a backup. Open a copy of the server outside the synced folder and retry there.",
             ),
             Storage => (
                 "The server ran out of disk space.".into(),

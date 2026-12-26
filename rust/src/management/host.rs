@@ -61,6 +61,7 @@ struct Service {
     server_info: Listing,
     mods: Listing,
     resources: Listing,
+    required_assets: Listing,
     shaders: Listing,
     pack_files: Mutex<Option<packs::Index>>,
     pack_reads: Arc<tokio::sync::Semaphore>,
@@ -81,6 +82,10 @@ impl Service {
             "uptimeMs":live.uptime().as_millis(),"cpuPct":live.cpu,"memUsedMB":live.memory/(1<<20),"playerCount":live.players.len()})
     }
     fn content(&self, kind: &str, direct: bool) -> Result<Vec<Value>> {
+        self.scan_content(kind, direct, false)
+    }
+
+    fn scan_content(&self, kind: &str, direct: bool, required_only: bool) -> Result<Vec<Value>> {
         let location = crate::mods::Location::shared_folder(kind)?;
         let store = crate::mods::Store::new(&self.root, crate::profile::Kind::Server);
         let mut identities = self.content_scan.lock().unwrap_or_else(|e| e.into_inner());
@@ -88,8 +93,11 @@ impl Service {
         if !dir.try_exists()? {
             return Ok(vec![]);
         }
-        let categories: Vec<Value> =
-            read_or_default(&self.profile.child("config/mod-categories.json")?)?;
+        let categories: Vec<Value> = if kind == "mods" {
+            read_or_default(&self.profile.child("config/mod-categories.json")?)?
+        } else {
+            Vec::new()
+        };
         let mut required_by_name = HashMap::new();
         for category in &categories {
             if let Some(name) = category["modId"].as_str() {
@@ -114,10 +122,17 @@ impl Service {
             if !path.is_file() {
                 return Ok(None);
             }
+            let data: Value = read_or_default(&self.root.child(&store.manifest(location, name)?)?)?;
+            let required = if kind == "mods" {
+                required_by_name.get(name).copied().unwrap_or(true)
+            } else {
+                data["required"] == true
+            };
+            if required_only && !required {
+                return Ok(None);
+            }
             let meta = path.metadata()?;
             let (checksum, sha) = hashes(&path)?;
-            let required = kind == "mods" && required_by_name.get(name).copied().unwrap_or(true);
-            let data: Value = read_or_default(&self.root.child(&store.manifest(location, name)?)?)?;
             let data = if data["sha256"].as_str().is_some_and(|hash| !hash.is_empty() && !hash.eq_ignore_ascii_case(&sha)) {
                 Value::Null
             } else { data };
@@ -353,6 +368,19 @@ async fn mods(State(service): State<Shared>) -> Response {
         Ok(json!({"success":true,"allowServerDownloads":direct,"mods":{"server":[],"client":client,"both":[],"total":client.len()}}))
     }).await
 }
+// The final launch check needs both lists together. Skip hashing optional
+// ZIPs altogether so large artwork will not delay every launch.
+async fn required_assets(State(service): State<Shared>) -> Response {
+    let s = service.clone();
+    service
+        .required_assets
+        .read(move || {
+            Ok(json!({"success":true,
+            "shaderpacks":s.scan_content("shaderpacks",false,true)?,
+            "resourcepacks":s.scan_content("resourcepacks",false,true)?}))
+        })
+        .await
+}
 async fn assets(State(service): State<Shared>, Path(kind): Path<String>) -> Response {
     let listing = match kind.as_str() {
         "shaderpacks" => &service.shaders,
@@ -451,6 +479,7 @@ fn app(service: Shared) -> Router {
         )
         .route("/api/mods/list", get(mods))
         .route("/api/mods/download/{name}", get(mod_file))
+        .route("/api/assets/required", get(required_assets))
         .route("/api/assets/list/{kind}", get(assets))
         .route("/api/assets/download/{kind}/{name}", get(asset_file))
         .route("/api/client-pack/download/{archive}", get(packs::archive))
@@ -493,6 +522,7 @@ impl Management {
             server_info: Listing::default(),
             mods: Listing::default(),
             resources: Listing::default(),
+            required_assets: Listing::default(),
             shaders: Listing::default(),
             pack_files: Mutex::default(),
             pack_reads: Arc::new(tokio::sync::Semaphore::new(3)),

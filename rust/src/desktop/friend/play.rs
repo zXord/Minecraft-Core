@@ -62,7 +62,9 @@ impl Desktop {
             && if self.friend.matching() {
                 self.friend.verified && self.friend.pack_problems.is_empty()
             } else {
-                self.friend.changes.ready() && !self.has_client_updates()
+                self.friend.changes.ready()
+                    && self.friend.required_assets_ready()
+                    && !self.has_client_updates()
             }
     }
     pub(super) fn optional_files(&self) -> usize {
@@ -119,6 +121,7 @@ impl Desktop {
             || !self.friend.ready()
                 && !self.friend.matching()
                 && self.friend.changes.ready()
+                && self.friend.required_assets_ready()
                 && !self.has_client_updates()
         {
             Home
@@ -573,7 +576,7 @@ impl Desktop {
             && self.optional_files() > 0
             && self.friend.problem.is_none()
         {
-            self.missing_assets(ui)?;
+            self.missing_assets(ui, false)?;
         } else {
             self.game_summary(ui, review.then_some(top))?;
         }
@@ -729,6 +732,10 @@ impl Desktop {
             }
             if !mods_ready {
                 self.missing_mods(ui)?;
+                row(ui, 12.);
+            }
+            if !self.friend.required_assets_ready() {
+                self.missing_assets(ui, true)?;
                 row(ui, 12.);
             }
         }

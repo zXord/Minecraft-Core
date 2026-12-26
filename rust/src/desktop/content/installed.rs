@@ -378,6 +378,7 @@ impl Desktop {
         self.mod_toolbar(ui, writable, metadata)?;
         let mods = kind == Location::Mods;
         let pack_locations = mods && self.content.data.managed && self.kind() == Some(Kind::Server);
+        let shared_asset = !mods && !self.content.data.managed && self.kind() == Some(Kind::Server);
         let mut list = self.content.data.index().matching(&self.content.filter);
         if self.content.data.show_unmatched {
             // Grouped rows can display the server member first. The client
@@ -811,13 +812,27 @@ impl Desktop {
                                 );
                             }
                         } else {
+                            let y = if shared_asset { -12. } else { 0. };
                             left(
                                 ui,
-                                loc.left_center() + vec2(6., 0.),
+                                loc.left_center() + vec2(6., y),
                                 "Client Only",
                                 regular(13.),
                                 LIGHT,
                             );
+                            if shared_asset {
+                                let mut required = item.installation.required_asset;
+                                if check(
+                                    ui,
+                                    at(loc.left() + 4., loc.center().y + 1., 102., 24.),
+                                    &mut required,
+                                    "Required",
+                                    metadata && item.enabled,
+                                    13.5,
+                                ).on_hover_text("Players must download this file to play. They choose whether to turn it on in Minecraft.").changed() {
+                                    event = Some(RowAction::AssetRequired(item.clone(), required));
+                                }
+                            }
                         }
                         let v = cell(r, 2);
                         if let Some(candidate) = self.content.suggestions.get_mut(&entry.key)

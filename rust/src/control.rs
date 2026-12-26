@@ -859,6 +859,7 @@ impl Hub {
                     job,
                 )?;
                 ensure!(changes.ready(), "Sync the host's mods before playing");
+                session.verify_required_assets(&root, job)?;
             }
             Some(endpoint)
         } else {

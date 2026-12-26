@@ -392,3 +392,33 @@ fn install_mod_menu(share_fabric: bool) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn hosts_can_require_shaders_and_resource_packs_independently() -> Result<()> {
+    use crate::management::{Management, Session};
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let server = base.dir("world")?;
+    for kind in ["shaderpacks", "resourcepacks"] {
+        std::fs::write(
+            server.dir(&format!("client/{kind}"))?.child("demo.zip")?,
+            kind,
+        )?;
+    }
+    let mut w = host(&base, "1.21.1")?;
+    let control = Management::start(&base.dir("keys")?, &server, "test", "127.0.0.1:0".parse()?)?;
+    let peer = Session::register(&control.invite("127.0.0.1")?, "friend", "Guest")?;
+    assert_eq!(peer.assets("shaderpacks")?[0]["required"], false);
+    w.dock("Content");
+    w.click("Shaders");
+    w.click("Required");
+    assert_eq!(peer.assets("shaderpacks")?[0]["required"], true);
+    assert_eq!(peer.assets("resourcepacks")?[0]["required"], false);
+    w.click("Resource Packs");
+    w.click("Required");
+    w.click("Shaders");
+    w.click("Required");
+    assert_eq!(peer.assets("shaderpacks")?[0]["required"], false);
+    assert_eq!(peer.assets("resourcepacks")?[0]["required"], true);
+    Ok(())
+}

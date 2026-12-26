@@ -523,10 +523,9 @@ pub(crate) fn move_new(src: &Path, dest: &Path) -> Result<()> {
     );
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
+        use crate::storage::win32_file_path;
         use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
-        let w = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-        let (from, to) = (w(src), w(dest));
+        let (from, to) = (win32_file_path(src)?, win32_file_path(dest)?);
         // SAFETY: both strings are live and NUL-terminated, replacement is disabled.
         if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
             return Err(io::Error::last_os_error().into());

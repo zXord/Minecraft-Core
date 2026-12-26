@@ -59,6 +59,7 @@ pub(super) struct Friend {
     pub changes: Changes,
     pub assets: [Changes; 2],
     pub asset_updates: content::Pending,
+    required_assets: [Changes; 2],
     asset_offers: [Vec<Value>; 2],
     pub verified: bool,
     pub pack_problems: Vec<state::ClientProblem>,
@@ -102,6 +103,16 @@ pub(super) fn saved_source(data: &crate::profile::Data, item: &Instance) -> Opti
     serde_json::from_value(config["downloadPreferences"]["primarySource"].clone()).ok()
 }
 impl Friend {
+    fn asset_group(&self, required: bool) -> &[Changes; 2] {
+        if required {
+            &self.required_assets
+        } else {
+            &self.assets
+        }
+    }
+    fn required_assets_ready(&self) -> bool {
+        self.required_assets.iter().all(Changes::ready)
+    }
     pub(super) fn ready(&self) -> bool {
         self.files == GameFiles::Ready
     }
@@ -262,6 +273,7 @@ pub(super) struct Connection {
     files: GameFiles,
     changes: Changes,
     assets: [Changes; 2],
+    required_assets: [Changes; 2],
     asset_offers: [Vec<Value>; 2],
     verified: bool,
     pack_problems: Vec<state::ClientProblem>,
@@ -279,6 +291,7 @@ impl Connection {
             files: GameFiles::Missing,
             changes: Changes::default(),
             assets: Default::default(),
+            required_assets: Default::default(),
             asset_offers: Default::default(),
             verified: false,
             pack_problems: Vec::new(),
@@ -318,15 +331,31 @@ impl Connection {
                 )?;
                 for (i, kind) in ["shaderpacks", "resourcepacks"].into_iter().enumerate() {
                     job.check()?;
-                    if let Ok(offered) = result.session.assets_with(kind, job) {
-                        let selected = offered
-                            .iter()
-                            .filter_map(|v| v["fileName"].as_str().map(str::to_owned))
-                            .collect::<Vec<_>>();
-                        result.assets[i] =
-                            management::changes(root, kind, &offered, &selected, job)?;
-                        result.asset_offers[i] = offered;
-                    }
+                    let offered = result
+                        .session
+                        .assets_with(kind, job)
+                        .context("Could not check the host's required files. Refresh to retry.")?;
+                    let selected = offered
+                        .iter()
+                        .filter_map(|v| v["fileName"].as_str().map(str::to_owned))
+                        .collect::<Vec<_>>();
+                    let required = offered
+                        .iter()
+                        .filter(|v| management::required_download(v, false))
+                        .filter_map(|v| v["fileName"].as_str())
+                        .collect::<std::collections::HashSet<_>>();
+                    let mut changes = management::changes(root, kind, &offered, &selected, job)?;
+                    let must = &mut result.required_assets[i];
+                    (must.missing, changes.missing) = changes
+                        .missing
+                        .into_iter()
+                        .partition(|name| required.contains(name.as_str()));
+                    (must.changed, changes.changed) = changes
+                        .changed
+                        .into_iter()
+                        .partition(|name| required.contains(name.as_str()));
+                    result.assets[i] = changes;
+                    result.asset_offers[i] = offered;
                 }
                 Ok(changes)
             }
@@ -483,6 +512,7 @@ impl Desktop {
         self.friend.problem = None;
         self.friend.changes = Changes::default();
         self.friend.assets = Default::default();
+        self.friend.required_assets = Default::default();
         self.friend.asset_offers = Default::default();
         self.friend.verified = false;
         self.friend.pack_problems.clear();
@@ -502,6 +532,7 @@ impl Desktop {
         self.friend.problem = c.problem;
         self.friend.changes = c.changes;
         self.friend.assets = c.assets;
+        self.friend.required_assets = c.required_assets;
         self.friend.asset_offers = c.asset_offers;
         if self.play_panel == PlayPanel::Extras && self.optional_files() == 0 {
             self.play_panel = PlayPanel::Home;
@@ -756,7 +787,11 @@ impl Desktop {
         let files = Files::changes(&offered, &changes);
         self.friend.require_allowed(source, files)?;
         let from_server = files.needs_consent(source);
-        if changes.withdrawn.is_empty() && !from_server {
+        let retiring = changes.to_disable().count();
+        let only_disable = retiring > 0
+            && changes.count() == retiring + changes.keep.len()
+            && !self.has_client_updates();
+        if (retiring == 0 || only_disable) && !from_server {
             return self.apply_reviewed_mods(source, false);
         }
         let id = self.id();
@@ -769,7 +804,7 @@ impl Desktop {
             );
             app.apply_reviewed_mods(source, from_server)
         };
-        if self.friend.changes.withdrawn.is_empty() {
+        if retiring == 0 {
             self.offer_server_copy(files, apply);
         } else {
             let mut note = if from_server {
@@ -777,19 +812,21 @@ impl Desktop {
             } else {
                 String::new()
             };
-            note.push_str("These mods will be removed from this client.\n\n");
-            note.push_str(&self.friend.changes.withdrawn.join("\n"));
+            note.push_str("These mods will be disabled. Their files stay on this PC.\n\n");
+            note.push_str(
+                &self
+                    .friend
+                    .changes
+                    .to_disable()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
             self.confirm(
                 crate::desktop::Confirmation::Destructive,
                 "Review mod changes",
                 note,
-                if self.friend.changes.count() == self.friend.changes.withdrawn.len()
-                    && !self.has_client_updates()
-                {
-                    "Remove"
-                } else {
-                    "Update and remove"
-                },
+                "Update and disable",
                 apply,
             );
         }
@@ -865,7 +902,7 @@ impl Desktop {
         );
         Ok(())
     }
-    fn apply_assets(&mut self, index: usize, approved: bool) -> Result<()> {
+    fn apply_assets(&mut self, index: usize, required: bool, approved: bool) -> Result<()> {
         let root = self.root()?;
         let session = self.friend.host()?;
         ensure!(
@@ -874,17 +911,18 @@ impl Desktop {
         );
         let kind = ["shaderpacks", "resourcepacks"][index];
         let offers = self.friend.asset_offers[index].clone();
-        let changes = self.friend.assets[index].clone();
+        let changes = self.friend.asset_group(required)[index].clone();
         let source = self.friend.source();
         let files = Files::changes(&offers, &changes);
         self.friend.require_allowed(source, files)?;
         if files.needs_consent(source) && !approved {
             self.offer_server_copy(files, move |app| {
                 ensure!(
-                    app.friend.assets[index] == changes && app.friend.asset_offers[index] == offers,
+                    app.friend.asset_group(required)[index] == changes
+                        && app.friend.asset_offers[index] == offers,
                     "Review these files again."
                 );
-                app.apply_assets(index, true)
+                app.apply_assets(index, required, true)
             });
             return Ok(());
         }

@@ -109,6 +109,71 @@ pub fn linked(meta: &Metadata) -> bool {
     }
 }
 
+/// Direct Win32 copy and move calls don't get std::fs's long-path handling.
+/// Rebuild an already checked absolute path without resolving a new target.
+/// Even a short root may have descendants past MAX_PATH in the staging tree.
+#[cfg(windows)]
+pub(crate) fn win32_file_path(path: &Path) -> Result<Vec<u16>> {
+    use std::{
+        ffi::OsString,
+        os::windows::ffi::OsStrExt,
+        path::{Component, Prefix},
+    };
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        bail!("Expected an absolute Windows path");
+    };
+    ensure!(
+        parts.next() == Some(Component::RootDir),
+        "Expected an absolute Windows path"
+    );
+    let mut out = OsString::from(r"\\?\");
+    match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            out.push(format!("{}:", char::from(letter)))
+        }
+        Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => {
+            out.push(r"UNC\");
+            out.push(host);
+            out.push(r"\");
+            out.push(share);
+        }
+        _ => bail!("Unsupported Windows file path"),
+    }
+    for part in parts {
+        let Component::Normal(name) = part else {
+            bail!("Expected a normalized Windows file path");
+        };
+        out.push(r"\");
+        out.push(name);
+    }
+    let mut wide: Vec<_> = out.encode_wide().collect();
+    ensure!(!wide.contains(&0), "Invalid Windows file path");
+    wide.push(0);
+    Ok(wide)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn win32_paths_extend_disk_and_network_names_without_resolving_parents() -> Result<()> {
+    let tail = "level/".repeat(50) + "world.dat";
+    for (prefix, expected) in [
+        ("C:/data/", r"\\?\C:\data\"),
+        (r"\\host\share\data\", r"\\?\UNC\host\share\data\"),
+        (r"\\?\D:\data\", r"\\?\D:\data\"),
+        (r"\\?\UNC\host\share\data\", r"\\?\UNC\host\share\data\"),
+    ] {
+        let suffix = tail.replace('/', r"\");
+        let path = PathBuf::from(format!("{prefix}{suffix}"));
+        let text = String::from_utf16(&win32_file_path(&path)?)?;
+        assert_eq!(text, format!("{expected}{suffix}\0"));
+    }
+    for invalid in ["relative", r"C:relative", r"C:\data\..\x", "C:\\data\\x\0y"] {
+        assert!(win32_file_path(Path::new(invalid)).is_err());
+    }
+    Ok(())
+}
+
 // GetFinalPathNameByHandleW returns a verbatim prefix, even if the input
 // path was ordinary. Compare components without dropping the long-path
 // prefix for actual I/O, folding case or resolving a different entry.
