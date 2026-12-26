@@ -3,9 +3,9 @@
 <p align="center">Play Minecraft Java Edition on Windows, host a world and share a modpack with friends.</p>
 
 <p align="center">
-  <a href="https://github.com/zXord/Minecraft-Core/releases/download/v26.12.2/Core-Launcher-Setup-26.12.2.exe"><img src="docs/showcase/download.svg" width="282" alt="Download Core Launcher 26.12.2 for Windows x64"></a>
+  <a href="https://github.com/zXord/Minecraft-Core/releases/download/v26.12.3/Core-Launcher-Setup-26.12.3.exe"><img src="docs/showcase/download.svg" width="282" alt="Download Core Launcher 26.12.3 for Windows x64"></a>
   <br>
-  <a href="https://github.com/zXord/Minecraft-Core/releases/tag/v26.12.2">v26.12.2</a> ·
+  <a href="https://github.com/zXord/Minecraft-Core/releases/tag/v26.12.3">v26.12.3</a> ·
   <a href="docs/rust-preview.md">Guide</a> ·
   <a href="https://github.com/zXord/Minecraft-Core/issues/new?template=bug_report.yml">Report a bug</a>
 </p>
@@ -26,7 +26,7 @@ To play, sign in with a Microsoft account that owns Java Edition. You can host w
 <details>
 <summary><strong>Already have a world or an older installation?</strong></summary>
 
-- **From Minecraft Core** — Back up your worlds, stop your games and servers, then quit Minecraft Core. Choose **Replace** in the installer. Select **Review profiles** when prompted. To import later, use **App settings → General → Import from Minecraft Core**. In 26.12.2, use the top-left profile switcher. Sign in again and ask your host for a fresh invite.
+- **From Minecraft Core** — Back up your worlds, stop your games and servers, then quit Minecraft Core. Choose **Replace** in the installer. Select **Review profiles** when prompted. To import later, use **App settings → General → Import from Minecraft Core**. Sign in again and ask your host for a fresh invite.
 - **Another launcher or server folder** — Set up the same version in a new profile and select [Import data after setup](docs/rust-preview.md#import-game-data-from-another-folder). Choose what to bring over. Core leaves the original folder intact.
 - **Moving a client profile** — [Move folder](docs/rust-preview.md#profile-folders) moves your versions, saves, mods and screenshots together.
 

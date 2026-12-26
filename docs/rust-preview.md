@@ -4,7 +4,7 @@
 
 ## Open Core Launcher
 
-Install [Core Launcher for Windows x64](https://github.com/zXord/Minecraft-Core/releases/tag/v26.12.2), then open **Core Launcher** from Start. If you used Minecraft Core, choose **Replace** in setup, open your existing game folders and sign in again. [Report a public bug](https://github.com/zXord/Minecraft-Core/issues/new?template=bug_report.yml) without sharing your account details or invite.
+Install [Core Launcher for Windows x64](https://github.com/zXord/Minecraft-Core/releases/tag/v26.12.3), then open **Core Launcher** from Start. If you used Minecraft Core, choose **Replace** in setup, open your existing game folders and sign in again. [Report a public bug](https://github.com/zXord/Minecraft-Core/issues/new?template=bug_report.yml) without sharing your account details or invite.
 
 Choose **Play Minecraft** to launch your own game, **Join a server** to use an invite or **Set up a server** to host. Open **App settings** for window size, tray behavior, logging and updates.
 
@@ -82,7 +82,7 @@ For indexed Modrinth JARs, Core can recognize existing dependencies and check fo
 
 ### Import game data from another folder
 
-This option is in the local review build. The published 26.12.2 installer predates it.
+Available in Core Launcher 26.12.3 for standalone games, invited clients and servers.
 
 1. Close the previous game or server. For a modpack, install the same release into a **separate** Core Launcher profile. Keep your old folder as the source.
 2. Check **Import data after setup** before installing. This keeps a new server stopped. If you join a host, sign in and finish syncing its required files first. You can switch profiles or restart Core while you wait. Core remembers the request for that profile until you dismiss it or finish the import.

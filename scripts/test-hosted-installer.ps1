@@ -24,7 +24,10 @@ $uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $legacy = Join-Path $uninstall 'ade4bf3b-9814-5be8-858f-034b41fd69d2'
 $native = Join-Path $uninstall 'MinecraftCoreRust'
 $setup = "$repo\dist\Core-Launcher-Setup-$version.exe"
-$previous = Join-Path $env:RUNNER_TEMP 'Core-Launcher-Setup-26.12.1.exe'
+$previousVersion = '26.12.2'
+$previousHash = '7d01dd591f8939da3e024e1e4a6888421cd516d3a58c778f9dbfcdb976f0f70d'
+if ([version]$version -le [version]$previousVersion) { throw 'The test must upgrade an earlier public release.' }
+$previous = Join-Path $env:RUNNER_TEMP "Core-Launcher-Setup-$previousVersion.exe"
 $app = "$folder\minecraft-core.exe"
 $remove = "$folder\Uninstall.exe"
 if (!$start -or !$desktop) { throw 'Missing Windows shell folders' }
@@ -44,8 +47,8 @@ if ($hash -ne (Get-FileHash -LiteralPath "$env:RUNNER_TEMP\installer\Core-Launch
 $shell = New-Object -ComObject WScript.Shell
 function Invoke-TestSetup([string]$File) {
     if ($File -notin @($setup,$remove,$previous) -or (Get-Item -LiteralPath $File -Force).LinkType) { throw 'Unexpected setup path' }
-    if ($File -eq $previous -and (Get-FileHash -LiteralPath $previous).Hash -ne '4aefa5783b629e7e4974c4ea64fe19e12a66cc2c61401a56d05e0d28451ec5f4') {
-        throw 'The previous setup differs from the original 26.12.1 release'
+    if ($File -eq $previous -and (Get-FileHash -LiteralPath $previous).Hash -ne $previousHash) {
+        throw "The previous setup differs from the original $previousVersion release"
     }
     $process = Start-Process -FilePath $File -ArgumentList '/S' -WindowStyle Hidden -WorkingDirectory $env:RUNNER_TEMP -PassThru
     if (!$process.WaitForExit(120000) -or $process.ExitCode -ne 0) { throw "Failed to run $File" }
@@ -84,84 +87,80 @@ Confirm-CoreRemoval
 Write-Output 'Reinstallation and silent uninstall passed.'
 
 # Exercise a real native upgrade, including a machine with both profile lists.
-if ($version -eq '26.12.2') {
-    if (Test-Path -LiteralPath $previous) { throw 'Unexpected previous installer' }
-    Invoke-WebRequest -Uri 'https://github.com/zXord/Minecraft-Core/releases/download/v26.12.1/Core-Launcher-Setup-26.12.1.exe' -OutFile $previous -TimeoutSec 180 -MaximumRetryCount 2
-    Invoke-TestSetup $previous
-    if ((Get-ItemProperty -LiteralPath $native).DisplayVersion -ne '26.12.1' -or
-        $shell.CreateShortcut("$start\Core Launcher.lnk").TargetPath -ne $app) {
-        throw 'The previous native version did not install correctly'
-    }
-    $saved = @{}
-    foreach ($label in 'Minecraft Core','Minecraft Core Rust') {
-        $data = Join-Path ([Environment]::GetFolderPath('ApplicationData')) $label
-        $config = Join-Path $data 'config\minecraft-core-config.json'
-        $game = Join-Path $env:RUNNER_TEMP "test-profile-$label"
-        $world = Join-Path $game 'saves\Example\level.dat'
-        if ((Test-Path -LiteralPath $data) -or (Test-Path -LiteralPath $game)) { throw 'Expected an unused profile folder' }
-        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $config))
-        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $world))
-        $row = @{id = [guid]::NewGuid().ToString(); name = $label; type = 'client'; path = $game}
-        [IO.File]::WriteAllText($config, (@{instances = @($row)} | ConvertTo-Json -Depth 5))
-        [IO.File]::WriteAllText($world, "world for $label")
-        foreach ($file in $world,$config) { $saved[$file] = (Get-FileHash -LiteralPath $file).Hash }
-    }
-    function Confirm-SavedProfiles {
-        foreach ($file in $saved.Keys) {
-            if ((Get-FileHash -LiteralPath $file).Hash -ne $saved[$file]) { throw "Changed profile data at $file" }
-        }
-    }
-    Invoke-TestSetup $setup
-    Confirm-CoreInstallation
-    Confirm-SavedProfiles
-    Confirm-CoreRemoval
-    Confirm-SavedProfiles
-    Write-Output '26.12.1 update and silent removal preserved both profile lists and test worlds.'
+if (Test-Path -LiteralPath $previous) { throw 'Unexpected previous installer' }
+Invoke-WebRequest -Uri "https://github.com/zXord/Minecraft-Core/releases/download/v$previousVersion/Core-Launcher-Setup-$previousVersion.exe" -OutFile $previous -TimeoutSec 180 -MaximumRetryCount 2
+Invoke-TestSetup $previous
+if ((Get-ItemProperty -LiteralPath $native).DisplayVersion -ne $previousVersion -or
+    $shell.CreateShortcut("$start\Core Launcher.lnk").TargetPath -ne $app) {
+    throw 'The previous native version did not install correctly'
 }
+$saved = @{}
+foreach ($label in 'Minecraft Core','Minecraft Core Rust') {
+    $data = Join-Path ([Environment]::GetFolderPath('ApplicationData')) $label
+    $config = Join-Path $data 'config\minecraft-core-config.json'
+    $game = Join-Path $env:RUNNER_TEMP "test-profile-$label"
+    $world = Join-Path $game 'saves\Example\level.dat'
+    if ((Test-Path -LiteralPath $data) -or (Test-Path -LiteralPath $game)) { throw 'Expected an unused profile folder' }
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $config))
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $world))
+    $row = @{id = [guid]::NewGuid().ToString(); name = $label; type = 'client'; path = $game}
+    [IO.File]::WriteAllText($config, (@{instances = @($row)} | ConvertTo-Json -Depth 5))
+    [IO.File]::WriteAllText($world, "world for $label")
+    foreach ($file in $world,$config) { $saved[$file] = (Get-FileHash -LiteralPath $file).Hash }
+}
+function Confirm-SavedProfiles {
+    foreach ($file in $saved.Keys) {
+        if ((Get-FileHash -LiteralPath $file).Hash -ne $saved[$file]) { throw "Changed profile data at $file" }
+    }
+}
+Invoke-TestSetup $setup
+Confirm-CoreInstallation
+Confirm-SavedProfiles
+Confirm-CoreRemoval
+Confirm-SavedProfiles
+Write-Output "$previousVersion update and silent removal preserved both profile lists and test worlds."
 
 # For the Electron migration, use the original release as data only. Do not launch
 # the older installer, its app, or its uninstaller on the runner.
-if ($version -in @('26.12.1','26.12.2')) {
-    $fixture = Join-Path $env:RUNNER_TEMP ('legacy-' + [guid]::NewGuid().ToString('N'))
-    [void](New-Item -ItemType Directory -Path $fixture)
-    $archive = Join-Path $repo 'vendor\7zip\x64\7z.exe'
-    $package = Join-Path $fixture 'Minecraft-Core-Setup-26.6.1.exe'
-    Invoke-WebRequest -Uri 'https://github.com/zXord/Minecraft-Core/releases/download/v26.6.1/Minecraft-Core-Setup-26.6.1.exe' -OutFile $package -TimeoutSec 180 -MaximumRetryCount 2
-    if ((Get-FileHash -LiteralPath $package).Hash -ne '5d90869787cab386741441425dd95a8d1743e968170fb31b9cbea882ca3d09cb') {
-        throw 'The legacy setup differs from the original 26.6.1 release'
-    }
-    [void](New-Item -Path $old -ItemType Directory)
-    & $archive e $package -r 'app-64.7z' "-o$fixture" -aos -bso0
-    if ($LASTEXITCODE) { throw 'Missing original archive' }
-    & $archive e $package -r 'uninstallerIcon.ico' 'Uninstall Minecraft Core.exe' "-o$old" -aos -bso0
-    if ($LASTEXITCODE) { throw 'Missing legacy installation metadata' }
-    & $archive x "$fixture\app-64.7z" "-o$old" -aos -bso0
-    if ($LASTEXITCODE -or @(Get-ChildItem -LiteralPath $old -File -Recurse).Count -ne 78) { throw 'Incomplete original app' }
-    [void][IO.Directory]::CreateDirectory("$old\saves\Fixture")
-    [IO.File]::WriteAllText("$old\saves\Fixture\level.dat",'saved world')
-    foreach ($dir in @($start,$desktop)) {
-        $link = $shell.CreateShortcut("$dir\Minecraft Core.lnk")
-        $link.TargetPath = "$old\Minecraft Core.exe"
-        $link.Save()
-    }
-    [void](New-Item -Path $oldKey)
-    [void](New-Item -Path $legacy)
-    Set-ItemProperty -LiteralPath $oldKey -Name InstallLocation -Value $old
-    Set-ItemProperty -LiteralPath $legacy -Name DisplayName -Value 'Minecraft Core'
-    Set-ItemProperty -LiteralPath $legacy -Name Publisher -Value 'zXord'
-    Set-ItemProperty -LiteralPath $legacy -Name DisplayVersion -Value '26.6.1'
-    Set-ItemProperty -LiteralPath $legacy -Name UninstallString -Value ('"'+$old+'\Uninstall Minecraft Core.exe" /currentuser')
-    Invoke-TestSetup $setup
-    Confirm-CoreInstallation
-    if ((Test-Path -LiteralPath $oldKey) -or (Test-Path -LiteralPath $legacy) -or
-        (Test-Path -LiteralPath "$start\Minecraft Core.lnk") -or (Test-Path -LiteralPath "$desktop\Minecraft Core.lnk") -or
-        $shell.CreateShortcut("$desktop\Core Launcher.lnk").TargetPath -ne $app -or
-        @(Get-ChildItem -LiteralPath $old -Recurse -File).Count -ne 1) {
-        throw 'Expected one registered launcher and only the saved world to remain in the old folder'
-    }
-    Confirm-CoreRemoval
-    if ($version -eq '26.12.2') { Confirm-SavedProfiles }
-    if ([IO.File]::ReadAllText("$old\saves\Fixture\level.dat") -cne 'saved world') { throw 'Lost test world' }
-    Write-Output '26.6.1 replacement, desktop shortcut migration and saved world retention passed.'
+$fixture = Join-Path $env:RUNNER_TEMP ('legacy-' + [guid]::NewGuid().ToString('N'))
+[void](New-Item -ItemType Directory -Path $fixture)
+$archive = Join-Path $repo 'vendor\7zip\x64\7z.exe'
+$package = Join-Path $fixture 'Minecraft-Core-Setup-26.6.1.exe'
+Invoke-WebRequest -Uri 'https://github.com/zXord/Minecraft-Core/releases/download/v26.6.1/Minecraft-Core-Setup-26.6.1.exe' -OutFile $package -TimeoutSec 180 -MaximumRetryCount 2
+if ((Get-FileHash -LiteralPath $package).Hash -ne '5d90869787cab386741441425dd95a8d1743e968170fb31b9cbea882ca3d09cb') {
+    throw 'The legacy setup differs from the original 26.6.1 release'
 }
+[void](New-Item -Path $old -ItemType Directory)
+& $archive e $package -r 'app-64.7z' "-o$fixture" -aos -bso0
+if ($LASTEXITCODE) { throw 'Missing original archive' }
+& $archive e $package -r 'uninstallerIcon.ico' 'Uninstall Minecraft Core.exe' "-o$old" -aos -bso0
+if ($LASTEXITCODE) { throw 'Missing legacy installation metadata' }
+& $archive x "$fixture\app-64.7z" "-o$old" -aos -bso0
+if ($LASTEXITCODE -or @(Get-ChildItem -LiteralPath $old -File -Recurse).Count -ne 78) { throw 'Incomplete original app' }
+[void][IO.Directory]::CreateDirectory("$old\saves\Fixture")
+[IO.File]::WriteAllText("$old\saves\Fixture\level.dat",'saved world')
+foreach ($dir in @($start,$desktop)) {
+    $link = $shell.CreateShortcut("$dir\Minecraft Core.lnk")
+    $link.TargetPath = "$old\Minecraft Core.exe"
+    $link.Save()
+}
+[void](New-Item -Path $oldKey)
+[void](New-Item -Path $legacy)
+Set-ItemProperty -LiteralPath $oldKey -Name InstallLocation -Value $old
+Set-ItemProperty -LiteralPath $legacy -Name DisplayName -Value 'Minecraft Core'
+Set-ItemProperty -LiteralPath $legacy -Name Publisher -Value 'zXord'
+Set-ItemProperty -LiteralPath $legacy -Name DisplayVersion -Value '26.6.1'
+Set-ItemProperty -LiteralPath $legacy -Name UninstallString -Value ('"'+$old+'\Uninstall Minecraft Core.exe" /currentuser')
+Invoke-TestSetup $setup
+Confirm-CoreInstallation
+if ((Test-Path -LiteralPath $oldKey) -or (Test-Path -LiteralPath $legacy) -or
+    (Test-Path -LiteralPath "$start\Minecraft Core.lnk") -or (Test-Path -LiteralPath "$desktop\Minecraft Core.lnk") -or
+    $shell.CreateShortcut("$desktop\Core Launcher.lnk").TargetPath -ne $app -or
+    @(Get-ChildItem -LiteralPath $old -Recurse -File).Count -ne 1) {
+    throw 'Expected one registered launcher and only the saved world to remain in the old folder'
+}
+Confirm-CoreRemoval
+Confirm-SavedProfiles
+if ([IO.File]::ReadAllText("$old\saves\Fixture\level.dat") -cne 'saved world') { throw 'Lost test world' }
+Write-Output '26.6.1 replacement, desktop shortcut migration and saved world retention passed.'
 if ((Get-FileHash -LiteralPath $setup).Hash -ne $hash) { throw 'The staged installer changed during testing' }
