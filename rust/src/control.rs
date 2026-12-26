@@ -401,6 +401,19 @@ impl Hub {
         id: &str,
         change: impl FnOnce(&mut crate::profile::Profile) -> Result<()>,
     ) -> Result<()> {
+        ensure!(
+            profile.data.selected().is_some_and(Instance::is_standalone),
+            "Reopen the Minecraft profile."
+        );
+        self.change_client(profile, id, change)
+    }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn change_client<T>(
+        &self,
+        profile: &mut crate::profile::Profile,
+        id: &str,
+        change: impl FnOnce(&mut crate::profile::Profile) -> Result<T>,
+    ) -> Result<T> {
         ensure!(profile.root == self.profile, "The profile has changed");
         // Launch checks its game directory under this same lock. A launch
         // prepared for an earlier version must never start after a switch.
@@ -408,21 +421,21 @@ impl Hub {
         ensure!(!services.closing, "The application is closing");
         ensure!(
             !services.running(id),
-            "Close Minecraft before changing versions."
+            "Close Minecraft before changing this profile."
         );
         ensure!(
             profile
                 .data
                 .selected()
-                .is_some_and(|i| i.id == id && i.is_standalone()),
+                .is_some_and(|i| i.id == id && i.kind == Kind::Client),
             "Reopen the Minecraft profile."
         );
         let result = change(profile);
         // Even on failure, block stale launches if an interrupted move needs recovery.
         services.instances = profile.data.instances.clone();
-        result?;
+        let value = result?;
         services.processes.remove(id);
-        Ok(())
+        Ok(value)
     }
     pub fn forget(&self, profile: &mut crate::profile::Profile, id: &str) -> Result<()> {
         ensure!(profile.root == self.profile, "The profile has changed");
@@ -787,10 +800,17 @@ impl Hub {
                         && pack.runtime == rt,
                     "Update the matching client pack first"
                 );
-                ensure!(
-                    !state::client_needs_repair(&root, &pack, job)?,
-                    "Verify and repair the matching pack before playing"
-                );
+                if let Some(problem) = state::client_problems(&root, &pack, job)?.first() {
+                    let cause = if problem.missing {
+                        "is missing"
+                    } else {
+                        "has changed"
+                    };
+                    anyhow::bail!(
+                        "{} {cause}. Review the client pack in Content.",
+                        problem.path
+                    );
+                }
             } else {
                 ensure!(
                     info["clientModpack"].is_null(),
@@ -1013,11 +1033,12 @@ impl Hub {
             None
         };
         let write = crate::transaction::writer(&root)?;
+        let started = chrono::Utc::now();
         let resume = process.as_ref().map(|p| p.pause_saving(job)).transpose()?;
-        let item = backup::create(&root, scope, trigger, job)?;
-        drop((resume, write, stopped));
+        let item = backup::create_with_resume(&root, scope, trigger, job, || drop(resume))?;
+        drop((write, stopped));
         if item.automatic {
-            crate::schedule::complete(&self.profile, &root, job, published)?;
+            crate::schedule::complete(&self.profile, &root, job, started, &item, published)?;
         }
         Ok(item)
     }

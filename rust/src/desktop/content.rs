@@ -20,10 +20,11 @@ mod checks;
 mod pending;
 #[cfg(test)]
 mod response;
-pub(super) use pending::Pending;
+pub(super) use pending::{Pending, Recent};
 mod client;
 mod dependencies;
 mod installed;
+mod library;
 mod manager;
 mod sync;
 pub(super) use sync::Snapshot;
@@ -31,6 +32,7 @@ mod matching;
 mod watches;
 pub(super) use watches::Alerts;
 mod review;
+pub(super) use manager::counter;
 use manager::{drop_zone, empty_library};
 
 const EDGE: Color32 = LINE;
@@ -58,6 +60,7 @@ struct Listing {
     index: std::sync::OnceLock<installed::Index>,
     issues: Vec<String>,
     required: BTreeMap<String, bool>,
+    coverage: super::packs::coverage::Coverage,
     managed: bool,
     rt: Option<Runtime>,
     watches: Vec<Watch>,
@@ -90,6 +93,9 @@ impl Request {
 #[derive(Default)]
 pub(super) struct Content {
     pub picker: Picker,
+    pub(super) pack_tab: bool,
+    show_pack_files: bool,
+    pack_filter: String,
     location: Location,
     mode: Mode,
     data: Listing,
@@ -98,6 +104,9 @@ pub(super) struct Content {
     selected: BTreeSet<String>,
     expanded: BTreeSet<String>,
     collapsed: [bool; 3],
+    library: library::View,
+    shared_views: [library::View; 2],
+    show_required_local: bool,
     drop_closed: bool,
     inspection: Option<mods::dependencies::Report>,
     recheck: bool,
@@ -112,6 +121,7 @@ pub(super) struct Content {
     locations: Vec<Location>,
     imports: Vec<PathBuf>,
     proposal: Option<InstallReview>,
+    extra_open: bool,
     updates: Option<Vec<(Item, Release)>>,
     local_versions: BTreeMap<String, Vec<Release>>,
     fallback: Option<client::Transfer>,
@@ -285,6 +295,7 @@ impl Desktop {
         }
         let session = self.friend.session.clone();
         let paired = self.friend.paired();
+        let local_pack = !server && !standalone && self.friend.managed;
         if !server && location == Location::Mods {
             self.reset_client_checks();
         }
@@ -309,8 +320,10 @@ impl Desktop {
             "Reading installed content",
             move |hub, job| {
                 let root = item.root()?;
-                let loaded = if server || standalone {
-                    let mut data = if standalone {
+                let loaded = if server || standalone || local_pack {
+                    let mut data = if local_pack {
+                        Listing::paired(&root, location, &job)?
+                    } else if standalone {
                         let rt = control::Client::load(&root)?.local_runtime(&item)?;
                         let mut list = Listing::local(&root, Kind::Client, location, &job)?;
                         list.rt = Some(rt);
@@ -320,6 +333,11 @@ impl Desktop {
                     };
                     if server && location == Location::Mods {
                         data.required = mods::categories(&hub.profile)?;
+                        if data.managed {
+                            data.coverage =
+                                super::packs::coverage::Coverage::load(&hub.profile, &item, &root)
+                                    .unwrap_or_default();
+                        }
                     }
                     data.issues = mods::issues(
                         &data.items,
@@ -361,9 +379,7 @@ impl Desktop {
                             app.content.drop_closed = true;
                         }
                         app.content.data = data;
-                        if server {
-                            app.adopt_updates()?;
-                        }
+                        app.adopt_updates()?;
                     }
                     Loaded::Client(snapshot) => app.apply_sync(snapshot, false),
                 }
@@ -371,7 +387,8 @@ impl Desktop {
                     || location != app.content.location
                     || previous_target != app.content.current_target()
                 {
-                    app.content.reset_picker(server, standalone);
+                    app.content
+                        .reset_picker(server, standalone || !server && app.friend.managed);
                 } else if app.content.hide_installed
                     && app.content.picker.project.as_ref().is_some_and(|(hit, _)| {
                         app.content
@@ -432,7 +449,10 @@ impl Desktop {
         perform(self)
     }
     fn warn_before_removal(&mut self, item: &Item, edit: Edit) -> bool {
-        if !self.standalone() || !item.enabled || item.location != Location::Mods {
+        if !(self.standalone() || self.friend.managed)
+            || !item.enabled
+            || item.location != Location::Mods
+        {
             return false;
         }
         let dependents = mods::dependencies::dependents(&self.content.data.items, item);
@@ -580,19 +600,16 @@ impl Desktop {
             "Checking dependencies",
             move |hub, job| {
                 request.trace(&job, "dependencies");
-                let plan = Store::new(&instance.root()?, instance.kind)
-                    .propose(&hub.web, &request, &job)?;
+                let plan = Store::new(&instance.root()?, instance.kind).propose_scoped(
+                    &hub.web,
+                    &request,
+                    &job,
+                    |location, dep| placement.accepts(instance.kind, location, dep),
+                )?;
                 if let Some(item) = &selected {
                     ensure!(
                         plan.groups.len() == request.target.len()
-                            && plan
-                                .groups
-                                .iter()
-                                .all(|g| g.replace.as_ref().is_some_and(|old| same_entry(
-                                    old, item
-                                ) && old.project_id
-                                    == item.project_id
-                                    && old.version_id == item.version_id)),
+                            && plan.covers_update(item, &request),
                         "The mod list changed. Check updates again."
                     );
                 }
@@ -605,7 +622,10 @@ impl Desktop {
         );
         Ok(())
     }
-    fn release_selected(&mut self, release: Release) -> Result<()> {
+    fn release_selected(&mut self, mut release: Release) -> Result<()> {
+        if let Some(hit) = self.content.browse_hit(&release.project) {
+            release.project_title.clone_from(&hit.title);
+        }
         let f = &self.content.picker.filter;
         let target = self.content.destinations();
         self.propose_mod(Request {
@@ -640,7 +660,7 @@ impl Desktop {
         let root = self.root()?;
         self.content.update_scan = None;
         self.server.pending.cancel(self.content.location);
-        let list = self.content.project_rows();
+        let list = self.content.data.items.clone();
         let (mc, loader) = self.content.current_target();
         self.run(
             "Checking for updates",
@@ -820,6 +840,7 @@ impl Desktop {
         }
         if name == "mods-managed" {
             self.content.data.managed = true;
+            self.content.data.coverage = super::packs::coverage::Coverage::sample("other.jar");
         }
         if matches!(name, "mods-searching" | "mods-rate-limit") {
             self.content.mode = Mode::Browse;
@@ -906,6 +927,57 @@ impl Desktop {
 
 #[cfg(test)]
 impl Content {
+    pub(super) fn fixture_paired(&mut self, name: &str) -> Result<()> {
+        self.checked = true;
+        self.pack_tab = name == "match-ready";
+        self.location = match name {
+            "paired-shaders" => Location::Shaders,
+            "paired-resources" => Location::Resources,
+            _ => Location::Mods,
+        };
+        self.data.managed = true;
+        self.data.rt = Some(Runtime::new("1.21.1", "fabric", "0.16.0")?);
+        self.reset_picker(false, true);
+        if name == "paired-browse" {
+            self.mode = Mode::Browse;
+        }
+        let names = match self.location {
+            Location::Shaders => ["Aurora", "Dusk", "Highlands"],
+            Location::Resources => ["Alpine", "Rivers", "Tree lines"],
+            _ => ["Core Library", "Landscape", "World Tools"],
+        };
+        let mut titles = names.to_vec();
+        if name == "paired-extra" {
+            titles.extend(["Camera Tools", "Map Notes"]);
+        }
+        self.data.items = titles
+            .into_iter()
+            .enumerate()
+            .map(|(i, title)| Item {
+                installation: Default::default(),
+                matched: false,
+                location: self.location,
+                file: format!(
+                    "{}-1.2.{}.{}",
+                    title.replace(' ', "-"),
+                    i,
+                    self.location.extension()
+                ),
+                sha256: format!("{i:064x}"),
+                enabled: true,
+                name: title.into(),
+                version: format!("1.2.{i}"),
+                project_id: String::new(),
+                version_id: String::new(),
+                info: Default::default(),
+                managed: i < names.len(),
+                bytes: 55000,
+            })
+            .collect();
+        self.data.index.take();
+        Ok(())
+    }
+
     fn fixture_tools(&mut self, name: &str) -> Result<()> {
         if name.starts_with("mods-watch") {
             self.mode = Mode::Watch;
@@ -1040,6 +1112,76 @@ impl Content {
 
 #[cfg(test)]
 impl Content {
+    pub(super) fn fixture_imported_mods(&mut self, name: &str) {
+        let data = &mut self.data;
+        data.index.take();
+        if name == "mods-folded" {
+            let sample = data.items[0].clone();
+            data.items = [
+                ("Architectury", "20.2.21+fabric", Location::Mods, true),
+                ("Balm", "26.1.2.16+fabric-26.1.2", Location::Mods, true),
+                ("BlueMap", "5.30-fabric", Location::Mods, true),
+                ("Litematica", "0.27.15", Location::Shared, false),
+            ]
+            .into_iter()
+            .map(|(title, version, location, enabled)| Item {
+                name: title.into(),
+                file: format!("{title}-{version}.jar"),
+                version: version.into(),
+                location,
+                enabled,
+                ..sample.clone()
+            })
+            .collect();
+            self.updates = Some(Vec::new());
+            self.library.folded[1] = true;
+            return;
+        }
+        if name == "mods-separated" {
+            data.items.truncate(3);
+            for (i, item) in data.items.iter_mut().enumerate() {
+                item.name = ["Alpine", "Ember", "Willow"][i].into();
+                item.file = format!("{}.jar", item.name);
+                item.enabled = i != 0;
+            }
+            return;
+        }
+        data.items.truncate(2);
+        let mut files = std::mem::take(&mut data.remote.offered);
+        files.truncate(2);
+        for (i, item) in data.items.iter_mut().enumerate() {
+            item.managed = false;
+            item.sha256 = format!("{i:064x}");
+            files[i]["sha256"] = item.sha256.clone().into();
+        }
+        if name == "client-imported-extra" {
+            self.collapsed[0] = true;
+            for (title, enabled) in [("Alpine", false), ("Willow", true)] {
+                data.items.push(Item {
+                    file: format!("{title}.jar"),
+                    name: title.into(),
+                    enabled,
+                    ..data.items[0].clone()
+                });
+            }
+        }
+        data.remote = client::Table::new(files, &data.items, &Changes::default());
+    }
+
+    /// Simulate a completed catalog check with offers for alternating rows.
+    pub(super) fn fixture_alternating_updates(&mut self) {
+        self.updates = Some(
+            self.data
+                .index()
+                .rows
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .map(|r| (self.data.items[r.index].clone(), Release::default()))
+                .collect(),
+        );
+    }
+
     pub(super) fn fixture_shared_import(&mut self) {
         self.destination = 2;
     }

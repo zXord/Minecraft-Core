@@ -42,6 +42,7 @@ pub(super) struct Wizard {
     pub name: String,
     pub config: Server,
     pub accept: bool,
+    pub import_after: bool,
     pub existing: bool,
     pub mc: String,
     pub loader: String,
@@ -80,6 +81,7 @@ impl Default for Wizard {
             name: String::new(),
             config: Default::default(),
             accept: false,
+            import_after: false,
             existing: false,
             mc: String::new(),
             loader: "vanilla".into(),
@@ -210,6 +212,7 @@ impl Desktop {
         let mut wizard = Wizard {
             name,
             folder: Some(root.path().to_path_buf()),
+            import_after: self.setup.import_after,
             ..Default::default()
         };
         let from_method = kind == Kind::Server && self.page == Page::Method;
@@ -329,20 +332,7 @@ impl Desktop {
         }
     }
     pub(super) fn choose_folder(&mut self, kind: Kind) {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title(match kind {
-                Kind::Client => "Choose your Minecraft folder",
-                Kind::Server if self.page == Page::PackSetup => {
-                    "Choose an empty folder for this modpack"
-                }
-                Kind::Server => "Choose an empty folder or open an existing server",
-            })
-            .pick_folder()
-        {
-            self.stop_setup_lookup();
-            let result = self.folder_selected(path, kind);
-            self.handle(result);
-        }
+        self.choose_directory(picker::Purpose::Open(kind));
     }
     pub(super) fn get_versions(&mut self) {
         let snapshots = self.setup.snapshots;
@@ -387,16 +377,16 @@ impl Desktop {
         self.run(
             "Loading mod loaders",
             move |hub, _| {
-                let list = install::loaders(&hub.web, &loader, &mc)?;
-                Ok((mc, loader, list))
+                let builds = install::loader_catalog(&hub.web, &loader, &mc)?;
+                Ok((mc, loader, builds))
             },
-            |app, (mc, loader, list)| {
+            |app, (mc, loader, (list, recommended))| {
                 if app.setup.mc != mc || app.setup.loader != loader {
                     return Ok(());
                 }
                 app.setup.loaders = list;
                 if app.setup.mod_support_from.is_some() {
-                    app.setup.version = app.setup.loaders.first().cloned().unwrap_or_default();
+                    app.setup.version = recommended.unwrap_or_default();
                 }
                 if app.setup.loaders.is_empty() {
                     app.notify("No builds are available for this Minecraft version.");

@@ -11,7 +11,21 @@ pub struct Owned {
     pub hash: String,
     pub bytes: u64,
     pub preserve: bool,
+    // Only present when an originally managed file was kept by the user.
+    // A local collision has no pack baseline and must never acquire one.
+    pub kept_pack_hash: Option<String>,
     pub seed: bool,
+}
+impl Owned {
+    pub(super) fn pack_hash(&self) -> Option<&str> {
+        if self.seed {
+            None
+        } else if self.preserve {
+            self.kept_pack_hash.as_deref()
+        } else {
+            Some(&self.hash)
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Installed {
@@ -41,8 +55,13 @@ use chrono::Utc;
 use serde_json::json;
 use std::collections::HashSet;
 use uuid::Uuid;
+#[cfg(feature = "desktop")]
+pub(crate) use verification::ClientProblem;
+#[cfg(feature = "desktop")]
+pub(crate) use verification::accepts_setting;
+pub(super) use verification::unchanged_text;
 pub use verification::{Verification, verify};
-pub(crate) use verification::{client_needs_repair, verify_mods};
+pub(crate) use verification::{client_problems, verify_mods};
 
 pub(crate) const HISTORY: &str = ".minecraft-core-state/rust-history.json";
 
@@ -179,6 +198,13 @@ fn ownership(data: &Value, kind: Kind) -> Result<BTreeMap<String, Owned>> {
         };
         check_path(kind, &path)?;
         digest(&hash)?;
+        let kept_pack_hash = if preserve && !seeded && !row["keptPackSha256"].is_null() {
+            let original = string(row, "keptPackSha256")?;
+            digest(&original)?;
+            Some(original)
+        } else {
+            None
+        };
         result.insert(
             key,
             Owned {
@@ -186,6 +212,7 @@ fn ownership(data: &Value, kind: Kind) -> Result<BTreeMap<String, Owned>> {
                 hash,
                 bytes,
                 preserve,
+                kept_pack_hash,
                 seed: seeded,
             },
         );
@@ -381,9 +408,13 @@ pub(crate) fn save_server(
             json!({"classification":mode,"inspectionFingerprint":installed.fingerprint()?});
     } else {
         let entries=installed.entries.iter().map(|(key,item)|{
-            json!({"path":item.path,"pathKey":key,"origin":if item.preserve{"user"}else{"pack"},
+            let mut row = json!({"path":item.path,"pathKey":key,"origin":if item.preserve{"user"}else{"pack"},
                 "managementPolicy":if item.preserve{"protected"}else if item.seed{"preserve-after-seed"}else{"replaceable-managed"},
-                "role":role(key,item.seed),"installedHash":item.hash,"size":item.bytes.to_string(),"priorBaseline":null})
+                "role":role(key,item.seed),"installedHash":item.hash,"size":item.bytes.to_string(),"priorBaseline":null});
+            if let Some(hash) = &item.kept_pack_hash {
+                row["keptPackSha256"] = json!(hash);
+            }
+            row
         }).collect::<Vec<_>>();
         ensure!(
             entries.len() <= 10_000,
@@ -407,6 +438,9 @@ pub(crate) fn save_client(batch: &mut Batch, installed: &Installed, multimc: boo
     let entries=installed.entries.iter().map(|(key,item)|{
         let mut row=json!({"path":item.path,"pathKey":key,"sha256":item.hash,"size":item.bytes.to_string(),"policy":if item.seed{"preserve-after-seed"}else{"managed"}});
         if item.preserve{row["preserved"]=json!(true);}
+        if let Some(hash) = &item.kept_pack_hash {
+            row["keptPackSha256"] = json!(hash);
+        }
         row
     }).collect::<Vec<_>>();
     let mut data = json!({"schemaVersion":1,"descriptor":descriptor,"entries":entries,"optionalFileIds":installed.optional});

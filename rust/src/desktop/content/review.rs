@@ -55,6 +55,104 @@ fn file_info(ui: &mut Ui, title: &str, note: &str, color: Color32) {
     row(ui, 4.);
 }
 
+// Collapse only identical replacements, leaving the transaction and all
+// of its per-folder checks intact. Different versions keep separate cards.
+fn review_cards(plan: &Proposal) -> Vec<(&mods::Group, bool)> {
+    let mut cards: Vec<(&mods::Group, bool)> = vec![];
+    let mut seen = BTreeMap::new();
+    for group in &plan.groups {
+        if let (Some(old), [new]) = (&group.replace, group.files.as_slice())
+            && matches!(group.location, Location::Mods | Location::Shared)
+        {
+            let key = (
+                mods::rows::key(old),
+                &old.project_id,
+                &old.version_id,
+                &new.project,
+                &new.id,
+            );
+            if let Some(&i) = seen.get(&key) {
+                let (prior, both): &mut (&mods::Group, bool) = &mut cards[i];
+                if !*both && prior.location != group.location {
+                    *both = true;
+                    continue;
+                }
+            }
+            seen.insert(key, cards.len());
+        }
+        cards.push((group, false));
+    }
+    cards
+}
+
+fn replacement(ui: &mut Ui, old: &Item, next: &Release, location: &str, activate: bool) {
+    let r = row(ui, 91.);
+    surface(ui, r, 9, BUTTON, Stroke::NONE);
+    let mut p = r.min + vec2(14., 0.);
+    if old.location.kind() == "mod" && old.mod_icon().is_some() {
+        mod_icon(ui, at(p.x, r.center().y - 19., 38., 38.), old);
+        p.x += 49.;
+    }
+    let from = if old.version.is_empty() {
+        &old.file
+    } else {
+        &old.version
+    };
+    let version = format!("{from} → {}", next.number);
+    let names = format!("{} → {}", old.file, next.file);
+    let status = match (activate, old.enabled) {
+        (true, false) => format!("{location}  ·  Will enable"),
+        (false, false) => format!("{location}  ·  Stays disabled"),
+        _ => location.into(),
+    };
+    let side = end(
+        ui,
+        r.right_top() + vec2(-14., 20.),
+        status,
+        medium(14.),
+        if old.enabled { LIGHT } else { WARN },
+    );
+    truncate(
+        ui,
+        at(p.x, p.y + 7., side.left() - p.x - 10., 25.),
+        &old.name,
+        bold(16.),
+        WHITE,
+        Align::Min,
+    );
+    let size = next.artifact.size.map(human_bytes).unwrap_or_default();
+    end(
+        ui,
+        r.right_top() + vec2(-14., 46.),
+        size,
+        regular(13.),
+        MUTED,
+    );
+    truncate(
+        ui,
+        at(p.x, p.y + 34., r.right() - p.x - 111., 23.),
+        &version,
+        medium(15.),
+        GOOD,
+        Align::Min,
+    );
+    truncate(
+        ui,
+        at(p.x, p.y + 60., r.right() - p.x - 14., 21.),
+        &names,
+        regular(13.),
+        DIM,
+        Align::Min,
+    );
+    ui.interact(
+        r,
+        ui.next_auto_id().with(("replacement", &old.file)),
+        egui::Sense::hover(),
+    )
+    .on_hover_text(format!("{}\n{version}\n{names}", old.name));
+    row(ui, 8.);
+}
+
 impl InstallReview {
     fn locked(&self, server: bool, active: bool) -> bool {
         active
@@ -105,7 +203,6 @@ impl Desktop {
         if self.content.mode == Mode::Browse {
             self.read_inventory(BTreeSet::new(), true);
         } else {
-            self.content.mode = Mode::Installed;
             self.refresh_content();
         }
     }
@@ -143,18 +240,37 @@ impl Desktop {
             && request.release.kind == "mod"
             && self.content.locations.is_empty();
         let supported = self.content.browse_targets(&request.release.project);
+        let cards = if guide.rows.is_empty() {
+            review_cards(plan)
+        } else {
+            vec![]
+        };
         let file_height = if guide.rows.is_empty() {
-            plan.groups
+            cards
                 .iter()
-                .map(|g| 31. + (g.files.len() + usize::from(g.replace.is_some())) as f32 * 42.)
+                .map(|(g, _)| {
+                    if g.replace.is_some() {
+                        99.
+                    } else {
+                        31. + g.files.len() as f32 * 42.
+                    }
+                })
                 .sum::<f32>()
         } else {
             29. + guide
                 .rows
                 .iter()
-                .map(|r| 58. + r.replaced.len() as f32 * 42.)
+                .map(|r| {
+                    if r.inline_change() {
+                        64.
+                    } else {
+                        58. + r.changes.len() as f32 * 26.
+                    }
+                })
                 .sum::<f32>()
         };
+        let extra_count = plan.optional.len();
+        let extras_visible = extra_count == 1 || self.content.extra_open;
         let mut next = None;
         let mut destination = None;
         let mut change = None;
@@ -165,10 +281,12 @@ impl Desktop {
             + file_height
             + if !compatible || mismatched { 58. } else { 0. }
             + if locked { 48. } else { 0. }
-            + if plan.optional.is_empty() {
+            + if extra_count == 0 {
                 0.
+            } else if extras_visible {
+                40. + 32. * extra_count as f32
             } else {
-                40. + 32. * plan.optional.len() as f32
+                40.
             }
             + if plan.conflicts.is_empty() { 0. } else { 100. };
         let h = (ctx.content_rect().height() * 0.90).min(body.clamp(298., 610.));
@@ -181,6 +299,8 @@ impl Desktop {
                 } else {
                     let heading_text = if multiple {
                         "Review updates"
+                    } else if replacing {
+                        "Review update"
                     } else {
                         &request.release.name
                     };
@@ -256,11 +376,23 @@ impl Desktop {
                     section(ui, f32::MAX, 10., |ui| {
                         row(ui, 10.);
                         if guide.rows.is_empty() {
-                            for group in &plan.groups {
-                                heading(ui, folder_name(group.location, server));
-                                if let Some(old) = &group.replace {
-                                    file_info(ui, &old.file, "Replace", WARN);
+                            for &(group, both) in &cards {
+                                if let (Some(old), [file]) =
+                                    (&group.replace, group.files.as_slice())
+                                {
+                                    let activate = enable
+                                        || plan
+                                            .dependency_replacement(group.location, &file.project)
+                                            .is_some_and(|old| !old.enabled);
+                                    let location = if both {
+                                        LOCATION_NAMES[2]
+                                    } else {
+                                        folder_name(old.location, server)
+                                    };
+                                    replacement(ui, old, file, location, activate);
+                                    continue;
                                 }
+                                heading(ui, folder_name(group.location, server));
                                 for file in &group.files {
                                     let size =
                                         file.artifact.size.map(human_bytes).unwrap_or_default();
@@ -268,7 +400,7 @@ impl Desktop {
                                 }
                             }
                         } else {
-                            change = guide.table(ui, can_change, enabled);
+                            change = guide.table(ui, can_change, enabled, &self.content.data.items);
                         }
                         if !plan.conflicts.is_empty() {
                             heading(ui, "Version conflicts");
@@ -279,23 +411,100 @@ impl Desktop {
                                 paragraph(ui, msg, text, regular(14.), ERROR, 20., false);
                             }
                         }
-                        if !plan.optional.is_empty() {
-                            heading(ui, "Optional files");
-                            for dep in &plan.optional {
+                        if extra_count > 1 {
+                            let header = row(ui, 36.);
+                            let label = format!("Optional add-ons ({extra_count})");
+                            let button = hit_id(
+                                ui,
+                                ui.id().with("optional-add-ons"),
+                                header,
+                                &label,
+                                enabled,
+                            );
+                            let p = header.left_center();
+                            glyph(
+                                ui,
+                                p + vec2(9., 0.),
+                                if extras_visible {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::ChevronRight
+                                },
+                                17.,
+                                LIGHT,
+                            );
+                            left(
+                                ui,
+                                p + vec2(25., 0.),
+                                label,
+                                medium(15.),
+                                if button.hovered() { LIGHT } else { WHITE },
+                            );
+                            let selected = if request.optional.is_empty() {
+                                "None selected".into()
+                            } else {
+                                format!("{} selected", request.optional.len())
+                            };
+                            end(
+                                ui,
+                                header.right_center() - vec2(9., 0.),
+                                selected,
+                                regular(13.),
+                                MUTED,
+                            );
+                            focus(ui, &button);
+                            if enabled && button.clicked() {
+                                self.content.extra_open = !self.content.extra_open;
+                            }
+                        } else if extra_count == 1 {
+                            heading(ui, "Optional add-ons");
+                        }
+                        if extras_visible {
+                            for (i, dep) in plan.optional.iter().enumerate() {
                                 let same = |d: &catalog::Dependency| {
                                     d.project_id == dep.project_id && d.version_id == dep.version_id
                                 };
                                 let mut picked = request.optional.iter().any(same);
-                                let Some(label) = dep
-                                    .file_name
-                                    .as_ref()
-                                    .or(dep.project_id.as_ref())
-                                    .or(dep.version_id.as_ref())
-                                else {
-                                    continue;
-                                };
+                                let fallback = format!("Optional add-on {}", i + 1);
+                                let label = guide.optional_label(dep).unwrap_or(&fallback);
                                 let area = row(ui, 32.);
-                                if check(ui, area, &mut picked, label, enabled, 14.).changed() {
+                                let mut name = area;
+                                let kind = if server { Kind::Server } else { Kind::Client };
+                                if let Some(side) = guide.optional_side(dep, &request.target, kind)
+                                {
+                                    end(
+                                        ui,
+                                        area.right_center() - vec2(9., 0.),
+                                        side.label(),
+                                        regular(13.),
+                                        MUTED,
+                                    );
+                                    name.max.x -= 115.;
+                                }
+                                let choice = check(ui, area, &mut picked, "", enabled, 14.);
+                                name.min.x += 21.;
+                                truncate(
+                                    ui,
+                                    name,
+                                    label,
+                                    regular(14.),
+                                    if enabled { WHITE } else { MUTED },
+                                    Align::Min,
+                                );
+                                choice.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::WidgetType::Checkbox,
+                                        enabled,
+                                        picked,
+                                        label,
+                                    )
+                                });
+                                if choice
+                                    .on_hover_text(format!(
+                                        "{label} is optional. Leave it unchecked to skip it."
+                                    ))
+                                    .changed()
+                                {
                                     let mut updated = request.clone();
                                     if picked {
                                         updated.optional.push(dep.clone());
@@ -335,8 +544,11 @@ impl Desktop {
                     && change.is_none()
                     && ((compatible && !mismatched) || self.content.allow_incompatible);
                 let count_label;
-                let label = if enable {
+                let label = if enable || plan.dependency_replacements.iter().any(|old| !old.enabled)
+                {
                     "Enable and update"
+                } else if guide.linked.is_some() {
+                    "Update together"
                 } else if multiple {
                     "Update all"
                 } else if replacing {
@@ -388,14 +600,12 @@ impl Desktop {
                                 && !plan.groups.iter().any(|g| g.location == Location::Mods),
                         "Stop the game before changing these files."
                     );
-                    if enable {
-                        store.enable_and_update(&hub.web, &plan, &job)
-                    } else {
-                        store.apply(&hub.web, &plan, &job)
-                    }
+                    store.apply_review(&hub.web, &plan, &job, enable)
                 },
-                |app, ()| {
-                    app.installation_finished();
+                |app, changes| {
+                    if !app.apply_server_updates(changes)? {
+                        app.installation_finished();
+                    }
                     Ok(())
                 },
             );

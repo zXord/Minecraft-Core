@@ -279,7 +279,8 @@ impl Desktop {
         self.run(
             "Installing personal modpack",
             move |hub, job| pack.install(&hub.web, &path, &choices, memory, &job),
-            |app, item| {
+            |app, mut item| {
+                app.setup.remember_import(&mut item);
                 app.profile.check_folder(&item.root()?, Kind::Client)?;
                 app.register(item)
                     .context("Pack installed. Use Open existing to reopen its folder.")?;
@@ -497,13 +498,18 @@ impl Desktop {
         } else {
             "Add or remove mods later in Content."
         };
-        left(
-            ui,
-            area.left_bottom() - vec2(0., 68.),
-            hint,
-            regular(15.),
-            DIM,
-        );
+        if switching || totals.files == 0 {
+            left(
+                ui,
+                area.left_bottom() - vec2(0., 68.),
+                hint,
+                regular(15.),
+                DIM,
+            );
+        } else {
+            self.setup
+                .import_check(ui, at(x, area.bottom() - 85., w, 34.), enabled);
+        }
         if scene::cta(
             ui,
             at(x, area.bottom() - 48., w, 48.),

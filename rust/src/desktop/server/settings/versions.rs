@@ -10,12 +10,6 @@ mod workflow;
 use watches::Watches;
 use workflow::Review;
 
-pub(in crate::desktop) struct VersionChoices {
-    mc: String,
-    releases: Vec<String>,
-    loaders: Result<Vec<String>>,
-}
-
 #[derive(Default)]
 pub(in crate::desktop::server) struct Versions {
     opened: bool,
@@ -37,24 +31,27 @@ impl Versions {
     }
 }
 impl ServerView {
-    pub(in crate::desktop) fn version_choices(
+    pub(in crate::desktop::server) fn finish_picker_request(&mut self) {
+        self.versions.loading = false;
+    }
+    pub(in crate::desktop::server) fn awaiting_versions(&self) -> bool {
+        self.versions.loading
+    }
+    pub(in crate::desktop::server) fn version_choices(
         &mut self,
-        result: Result<VersionChoices>,
+        result: &VersionChoices,
         setup: &mut setup::Wizard,
     ) {
         let state = &mut self.versions;
         state.loading = false;
-        match result {
-            Ok(list) => {
-                setup.releases = list.releases;
-                if list.mc == setup.mc {
-                    match list.loaders {
-                        Ok(choices) => setup.loaders = choices,
-                        Err(e) => state.failed = Some(e.to_string()),
-                    }
-                }
-            }
-            Err(e) => state.failed = Some(e.to_string()),
+        state.failed = None;
+        match &result.releases {
+            Ok(releases) => setup.releases = releases.clone(),
+            Err(error) => state.failed = Some(error.clone()),
+        }
+        match &result.loaders {
+            Ok((choices, _)) => setup.loaders = choices.clone(),
+            Err(error) => state.failed = Some(error.clone()),
         }
     }
 }
@@ -75,10 +72,7 @@ impl Desktop {
         self.server.versions = Versions::default();
     }
     fn request_server_versions(&mut self) {
-        if std::mem::replace(&mut self.server.versions.opened, true)
-            || self.server.managed
-            || self.worker.is_none()
-        {
+        if std::mem::replace(&mut self.server.versions.opened, true) || self.server.managed {
             return;
         }
         self.fetch_versions();
@@ -89,29 +83,7 @@ impl Desktop {
         }
         self.server.versions.loading = true;
         self.server.versions.failed = None;
-        let epoch = self.epoch;
-        let (tx, ctx, web) = (
-            self.sender.clone(),
-            self.repaint.clone(),
-            self.hub.web.clone(),
-        );
-        let (mc, loader) = (self.setup.mc.clone(), self.setup.loader.clone());
-        std::thread::spawn(move || {
-            let result = install::versions(&web, false).map(|releases| {
-                let loaders = if mc.is_empty() || loader == "vanilla" {
-                    Ok(vec![])
-                } else {
-                    install::loaders(&web, &loader, &mc)
-                };
-                VersionChoices {
-                    mc,
-                    releases,
-                    loaders,
-                }
-            });
-            let _ = tx.send(Event::MinecraftVersions(epoch, result));
-            ctx.request_repaint();
-        });
+        self.version_picker_catalog();
     }
     pub(super) fn version_settings(&mut self, ui: &mut Ui, active: bool) -> Result<()> {
         self.request_server_versions();
@@ -132,6 +104,19 @@ impl Desktop {
             WHITE,
         );
         let watch = at(header.right() - 201., header.center().y - 20., 201., 40.);
+        if self.hidden_versions() {
+            let r = row(ui, 40.);
+            if ActionStyle::Quiet.button(
+                ui,
+                r,
+                Some(Icon::RefreshCw),
+                "Show updates on the server overview",
+                enabled,
+                15.,
+            ) {
+                self.hide_versions(None)?;
+            }
+        }
         if self.server.managed {
             let panel = row(ui, 92.);
             surface(ui, panel, 10, PANEL, Stroke::new(1_f32, BORDER));

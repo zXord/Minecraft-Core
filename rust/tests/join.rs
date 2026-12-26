@@ -51,6 +51,86 @@ fn launch_failure_keeps_the_cause_above_a_large_mod_list() {
 }
 
 #[test]
+#[ignore = "Live local server backup, retention and restore with a disposable, EULA-accepted QA server"]
+fn live_backups_resume_saving_and_restore_after_a_failed_attempt() -> Result<()> {
+    use minecraft_core::{backup, schedule::Schedule, transaction};
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let root = Root::open(temp.path())?;
+    let (server, mut settings) = game::provision_server(&root)?;
+    Schedule {
+        enabled: true,
+        only_after_play: false,
+        // Use the current cleanup policy. Old installations stored a low
+        // retention_count even when count-based cleanup was disabled.
+        retention: Some(backup::Retention {
+            max_count: Some(2),
+            min_keep: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+    .write(&mut settings)?;
+    settings.save(&server)?;
+    let host = Instance::new(Kind::Server, "Backup trial", server.path())?;
+    let hub = Hub::new(&root.dir("profile")?, std::slice::from_ref(&host))?;
+    let _shutdown = Shutdown(hub.clone());
+    let process = hub.start_server(&host.id, &Job::default())?;
+    wait_for(&process, 180, |p| p.state() == State::Running)?;
+    let resumed = |count| {
+        wait_for(&process, 10, |p| {
+            p.snapshot()
+                .lines
+                .iter()
+                .filter(|s| s.contains("Automatic saving is now enabled"))
+                .count()
+                >= count
+        })
+    };
+    let marker = server.child("world/qa-marker.txt")?;
+    fs::write(&marker, b"manual")?;
+    let manual = hub.backup(&host.id, Scope::World, "manual", &Job::default())?;
+    resumed(1)?;
+    // An unexpected hard link makes the live archive fail after save-off.
+    let link = server.child("world/qa-link.txt")?;
+    fs::hard_link(&marker, &link)?;
+    assert!(
+        hub.backup(&host.id, Scope::World, "auto", &Job::default())
+            .is_err()
+    );
+    fs::remove_file(link)?;
+    resumed(2)?;
+    assert_eq!(backup::list(&server)?, std::slice::from_ref(&manual));
+    let mut autos = Vec::new();
+    for index in 0..3 {
+        fs::write(&marker, format!("turn {index}"))?;
+        let next = hub.backup(&host.id, Scope::World, "auto", &Job::default())?;
+        resumed(index + 3)?;
+        autos.insert(0, next);
+    }
+    let expired = autos.pop().unwrap();
+    autos.push(manual.clone());
+    assert_eq!(backup::list(&server)?, autos);
+    assert_eq!(backup::storage_saved(&server)?, expired.size);
+    assert!(process.snapshot().saves >= 5);
+    assert_eq!(process.state(), State::Running);
+    hub.stop_and_wait(&host.id, &Job::default())?;
+    assert_eq!(process.snapshot().exit, Some(0));
+    let safety = backup::restore(&server, &manual.name, Scope::World, &Job::default())?;
+    assert_eq!(fs::read(&marker)?, b"manual");
+    let safety = safety.context("Missing pre-restore safety copy")?;
+    backup::restore(&server, &safety.name, Scope::World, &Job::default())?;
+    assert_eq!(fs::read(&marker)?, b"turn 2");
+    assert!(!transaction::needs_recovery(&server)?);
+    let reopened = hub.start_server(&host.id, &Job::default())?;
+    wait_for(&reopened, 180, |p| p.state() == State::Running)?;
+    hub.stop_and_wait(&host.id, &Job::default())?;
+    assert_eq!(reopened.snapshot().exit, Some(0));
+    println!("Confirmed five live save resumes, retention, restore, undo and a clean reboot");
+    Ok(())
+}
+
+#[test]
 #[ignore = "Starts disposable Minecraft 1.21.1 game and private server with existing accepted QA EULA"]
 fn real_private_game_join_live_backup_and_shutdown() -> Result<()> {
     exercise("vanilla", false)

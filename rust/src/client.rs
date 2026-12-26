@@ -491,7 +491,9 @@ pub(crate) fn check_lwjgl(data: &Value, version: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn installed(root: &Root, rt: &Runtime) -> Result<Option<String>> {
+// Finding an imported version manifest is not evidence that its classpath
+// exists. Keep discovery separate so Check files can still list every gap.
+fn detected_version(root: &Root, rt: &Runtime) -> Result<Option<(String, Value)>> {
     rt.validate()?;
     if root.child(PENDING)?.try_exists()? || crate::transaction::needs_recovery(root)? {
         return Ok(None);
@@ -519,9 +521,6 @@ pub fn installed(root: &Root, rt: &Runtime) -> Result<Option<String>> {
             options.insert(0, segment(field(&data, "id")?)?.into());
         }
     }
-    if !root.child(&format!("versions/{mc}/{mc}.jar"))?.is_file() {
-        return Ok(None);
-    }
     for id in options {
         if root.child(&format!("versions/{id}/{id}.json"))?.is_file() {
             let data = resolved(root, &id)?;
@@ -529,10 +528,80 @@ pub fn installed(root: &Root, rt: &Runtime) -> Result<Option<String>> {
                 data["jar"] == *mc,
                 "Installed client is for another Minecraft version"
             );
-            return Ok(Some(id));
+            return Ok(Some((id, data)));
         }
     }
     Ok(None)
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum GameFiles {
+    #[default]
+    Missing,
+    Repair,
+    Ready,
+}
+
+fn file_present(path: &std::path::Path, size: Option<u64>) -> Result<bool> {
+    Ok(crate::storage::optional_meta(path)?
+        .is_some_and(|m| m.is_file() && m.len() > 0 && size.is_none_or(|n| n == m.len())))
+}
+
+// A fast preflight for Play. Use the same inheritance, Windows rules and
+// coordinates as the installer. Hashing and individual assets belong to the
+// explicit Check files action, never to a profile switch or status poll.
+fn game_files_present(root: &Root, version: &Value) -> Result<bool> {
+    let mc = segment(field(version, "jar")?)?;
+    let jar = root.child(&format!("versions/{mc}/{mc}.jar"))?;
+    if !file_present(&jar, version["downloads"]["client"]["size"].as_u64())? {
+        return Ok(false);
+    }
+    for lib in libraries(version)? {
+        let size = lib.download.as_ref().and_then(|file| file.size);
+        if !file_present(&root.child(&lib.path)?, size)? {
+            return Ok(false);
+        }
+    }
+    let log = &version["logging"]["client"]["file"];
+    if !log.is_null() {
+        let name = simple_name(field(log, "id")?)?;
+        if !file_present(
+            &root.child(&format!("assets/log_configs/{name}"))?,
+            log["size"].as_u64(),
+        )? {
+            return Ok(false);
+        }
+    }
+    let index = &version["assetIndex"];
+    if !index.is_null() {
+        let id = segment(field(index, "id")?)?;
+        if !file_present(
+            &root.child(&format!("assets/indexes/{id}.json"))?,
+            index["size"].as_u64(),
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn inspect_installation(root: &Root, rt: &Runtime) -> Result<(GameFiles, Option<String>)> {
+    let Some((id, data)) = detected_version(root, rt)? else {
+        return Ok((GameFiles::Missing, None));
+    };
+    if !game_files_present(root, &data)? {
+        return Ok((GameFiles::Repair, None));
+    }
+    Ok((GameFiles::Ready, Some(id)))
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn game_files(root: &Root, rt: &Runtime) -> Result<GameFiles> {
+    Ok(inspect_installation(root, rt)?.0)
+}
+
+pub fn installed(root: &Root, rt: &Runtime) -> Result<Option<String>> {
+    Ok(inspect_installation(root, rt)?.1)
 }
 
 fn download_libraries(root: &Root, version: &Value, web: &Web, job: &Job) -> Result<()> {
@@ -546,11 +615,15 @@ fn download_libraries(root: &Root, version: &Value, web: &Web, job: &Job) -> Res
             jars.push(path.clone());
         }
         if let Some(artifact) = lib.download {
-            if artifact.digest().is_some() || !path.is_file() {
+            if artifact.digest().is_some() || !file_present(&path, artifact.size)? {
                 queue.push((lib.path, artifact));
             }
         } else {
-            ensure!(path.is_file(), "Missing generated library {}", lib.path);
+            ensure!(
+                file_present(&path, None)?,
+                "Missing generated library {}",
+                lib.path
+            );
         }
     }
     web.download_many(root, &queue, job)?;
@@ -745,13 +818,13 @@ pub fn install(root: &Root, rt: &Runtime, web: &Web, job: &Job) -> Result<String
 
 /// The pack transaction already holds the runtime lease until publication.
 pub(crate) fn install_in_batch(
-    batch: &crate::transaction::Batch,
+    lease: &crate::transaction::RuntimeLease,
     rt: &Runtime,
     web: &Web,
     job: &Job,
 ) -> Result<(String, std::path::PathBuf)> {
     rt.validate()?;
-    install_locked(batch.runtime_root()?, rt, web, job)
+    install_locked(lease.root(), rt, web, job)
 }
 fn install_locked(
     root: &Root,

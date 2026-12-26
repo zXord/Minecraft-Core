@@ -148,22 +148,37 @@ impl Desktop {
             }
             row(ui, 4.);
         }
-        let changes = &review.changes;
-        for (title, items) in [
-            ("Removals", &changes.removals),
-            ("Additions", &changes.additions),
-            ("Replacements", &changes.replacements),
-            ("Preserved files", &changes.preserved),
-        ] {
-            disclosure(
+        if conflicts::optional(&review) || review.changes.conflicts.is_empty() {
+            conflicts::summary(
                 ui,
-                &mut self.pack.expanded_sections,
-                title,
-                items.len(),
-                |i| &items[i],
+                &review,
+                &mut self.pack.decisions,
+                &mut self.pack.file_browser,
+                !busy,
             );
+        } else {
+            let changes = &review.changes;
+            for (title, items) in [
+                ("Removals", &changes.removals),
+                ("Additions", &changes.additions),
+                ("Replacements", &changes.replacements),
+                ("Preserved files", &changes.preserved),
+            ] {
+                super::super::file_list::disclosure_with_note(
+                    ui,
+                    &mut self.pack.expanded_sections,
+                    title,
+                    items.len(),
+                    |i| &items[i],
+                    if title == "Additions" {
+                        &self.pack.additions_summary
+                    } else {
+                        ""
+                    },
+                );
+            }
+            conflicts::choose(ui, &review, &mut self.pack.decisions, !busy);
         }
-        conflicts::choose(ui, &review, &mut self.pack.decisions, !busy);
         row(ui, 7.);
         let action = row(ui, 48.);
         let running = self.hub.active(&target.id);
@@ -183,7 +198,11 @@ impl Desktop {
             ui,
             at(action.right() - 210., action.top() + 2., 210., 44.),
             Some(Icon::Download),
-            "Install client pack",
+            if review.action == Action::Update {
+                "Update client pack"
+            } else {
+                "Install client pack"
+            },
             can_install,
             16.,
         ) {

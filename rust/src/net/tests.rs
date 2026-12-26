@@ -1,6 +1,58 @@
 use super::*;
 use crate::job::downloads::{Origin, Tracker};
 
+#[test]
+#[ignore = "Local cache benchmark. CORE_REVIEW_LENGTHS is a JSON array of byte counts only."]
+fn timed_batch_from_verified_local_cache() -> Result<()> {
+    let raw =
+        fs::read(std::env::var_os("CORE_REVIEW_LENGTHS").context("Missing length distribution")?)?;
+    let sizes: Vec<usize> = serde_json::from_slice(&raw)?;
+    ensure!(sizes.len() <= 10_000 && sizes.iter().all(|v| (8..=64 << 20).contains(v)));
+    ensure!(sizes.iter().sum::<usize>() <= 2 << 30);
+    let temp = tempfile::tempdir()?;
+    let root = Root::open(temp.path())?;
+    let web = Web::new(&root)?;
+    let mut files = Vec::new();
+    for (i, size) in sizes.iter().enumerate() {
+        let mut synthetic = vec![i as u8; *size];
+        synthetic[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        let hash = hex::encode(Sha1::digest(&synthetic));
+        fs::write(web.cache.child(&hash)?, &synthetic)?;
+        let key = format!("{}/{hash}", &hash[..2]);
+        files.push((
+            format!("assets/objects/{key}"),
+            Artifact {
+                urls: vec![format!("https://resources.download.minecraft.net/{key}")],
+                size: Some(*size as u64),
+                sha1: Some(hash),
+                ..Default::default()
+            },
+        ));
+    }
+    for pass in 0..3 {
+        let dest = root.dir(&format!("dest-{pass}"))?;
+        let job = Job::observed();
+        let start = std::time::Instant::now();
+        web.download_many(&dest, &files, &job)?;
+        let copy = start.elapsed();
+        assert_eq!(job.traffic().received, 0);
+        let start = std::time::Instant::now();
+        web.download_many(&dest, &files, &job)?;
+        let verify = start.elapsed();
+        assert_eq!(job.traffic().received, 0);
+        eprintln!(
+            "Pass {} / {} objects, {} bytes / copy {copy:?}, recheck {verify:?}",
+            pass + 1,
+            files.len(),
+            sizes.iter().sum::<usize>()
+        );
+        for (name, artifact) in &files {
+            assert!(artifact.matches(&dest.child(name)?)?);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(windows, feature = "distribution", not(debug_assertions)))]
 mod updates;
 

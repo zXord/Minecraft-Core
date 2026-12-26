@@ -57,7 +57,7 @@ impl Capture {
         let y = self.height as f32;
         let mut right = 0.;
         let items: &[&str] = if client {
-            &["Play", "Content", "Connection"]
+            &["Play", "Content", "Screenshots", "Connection"]
         } else {
             &["Server", "Players", "Content", "Backups"]
         };
@@ -131,6 +131,7 @@ fn scheduled_backups_show_the_next_run_and_cleanup_has_an_explicit_review() -> R
         "Automatic backups",
         "Frequency",
         "Weekly",
+        "Only after player activity",
         "Runs Tuesday at 04:15",
     ]);
     schedule.absent("Review cleanup");
@@ -296,11 +297,34 @@ fn companion_selection_inspection_review_and_pairing_each_have_one_next_action()
     mismatch.horizontal(&["Choose another", "Pair anyway"]);
     mismatch.absent("Pair client pack");
     mismatch.shown("Pair anyway");
+    assert!(mismatch.shown("Pair anyway").bottom() + 10. <= 476.);
     let paired = frame("companion-paired", 1200, 800)?;
     paired.horizontal(&["Client pack paired", "Change pairing"]);
-    paired.shown("Players download the matching pack from GitHub.");
+    paired.shown("Original client pack available on GitHub.");
     paired.absent("Download & check");
     paired.absent("Refresh list");
+    Ok(())
+}
+
+#[test]
+fn restore_point_shows_live_discovery_then_measured_bytes_and_a_cancel_action() -> Result<()> {
+    for (w, h) in [(778, 544), (1200, 800)] {
+        let scan = frame("versions-updating", w, h)?;
+        scan.shown("Creating restore point");
+        scan.shown("Scanning files  ·  12,480 found");
+        scan.shown("Cancel");
+        scan.absent("%");
+        let writing = frame("versions-writing", w, h)?;
+        writing.shown("Creating restore point");
+        writing.shown("42%");
+        writing.shown("Cancel");
+        writing.shown("8.4 of 20.0 GiB  ·  96,312 of 130,352 files");
+        let checking = frame("versions-verifying", w, h)?;
+        checking.shown("Checking backup");
+        checking.shown("80%");
+        checking.shown("Cancel");
+        checking.shown("12.0 of 15.0 GiB");
+    }
     Ok(())
 }
 
@@ -313,7 +337,7 @@ fn version_compatibility_details_and_receipts_are_progressively_disclosed() -> R
         "Test One",
         "Mod updates (1)",
         "Test Two",
-        "Compatible mods (1)",
+        "Unchanged mods (1)",
         "Update server",
     ]);
     base.absent("Project: TwoTwo12");
@@ -323,7 +347,7 @@ fn version_compatibility_details_and_receipts_are_progressively_disclosed() -> R
         "Test Two",
         "A sample project with a newer version for this server.",
         "Project: TwoTwo12",
-        "Compatible mods (1)",
+        "Unchanged mods (1)",
     ]);
     expanded.horizontal(&[
         "Source: Modrinth",
@@ -339,7 +363,7 @@ fn version_compatibility_details_and_receipts_are_progressively_disclosed() -> R
         "Mods  ·  two.jar → two-2.1.jar",
         "Disabled mods (1)",
         "Mods  ·  one.jar",
-        "Compatible mods (1)",
+        "Unchanged mods (1)",
         "Done",
     ]);
     summary.absent("Update server");
@@ -382,6 +406,7 @@ fn one_action_per_asset_type_groups_new_and_changed_files_but_keeps_removal_sepa
 fn saved_login_and_browser_prompts_are_compact_on_both_sign_in_screens() -> Result<()> {
     let loading = frame("checking-login", 800, 600)?;
     loading.shown("Checking saved login…");
+    loading.shown("Cancel");
     loading.absent("Sign in with Microsoft");
     let pending = frame("authenticating", 800, 600)?;
     pending.shown("Opening your browser…");
@@ -535,11 +560,39 @@ fn catalog_retries_fit_without_a_second_search_status_over_the_results() -> Resu
 }
 
 #[test]
+fn connected_client_can_review_an_update_without_losing_host_version_context() -> Result<()> {
+    let warning = format!(
+        "This server uses Core {}. You can rejoin when both versions match.",
+        env!("CARGO_PKG_VERSION")
+    );
+    for (w, h) in [(778, 544), (1200, 800)] {
+        let toast = frame("client-update-notice", w, h)?;
+        toast.shown("View details");
+        toast.shown("App update");
+        toast.absent("Download update");
+        if w == 778 {
+            assert!(
+                toast.shown("View details").bottom() + 22.
+                    < toast.shown("A Minecraft Server").top()
+            );
+        }
+        let dialog = frame("client-update-dialog", w, h)?;
+        dialog.shown(&warning);
+        dialog.absent("Install when the download finishes");
+        dialog.horizontal(&["Skip version", "Remind me later", "Download update"]);
+        let settings = frame("client-update-settings", w, h)?;
+        settings.shown(&warning);
+    }
+    Ok(())
+}
+
+#[test]
 fn updates_remain_passive_until_opened_and_preview_has_no_install_controls() -> Result<()> {
     let v = frame("update-notification", 800, 600)?;
     assert_eq!(v.count("Update available"), 1);
     assert!(v.shown("Invite players").right() < v.shown("Update available").left());
     v.shown("View details");
+    assert!(v.shown("View details").bottom() + 22. < v.shown("Test Server").top());
     v.absent("Remind me later");
     let dialog = frame("update-dialog", 800, 600)?;
     dialog.horizontal(&["Skip version", "Remind me later", "Download update"]);
@@ -617,6 +670,13 @@ fn profiles_and_game_download_offer_one_next_step() -> Result<()> {
     ]);
     game.shown("Game files from Mojang");
     game.absent("DOWNLOAD CLIENT FIRST");
+    for (width, height) in [(778, 544), (1200, 800)] {
+        let repair = frame("client-repair", width, height)?;
+        repair.shown("Repair needed");
+        repair.shown("Repair files");
+        repair.absent("Ready");
+        repair.absent("Get Minecraft");
+    }
     Ok(())
 }
 
@@ -658,6 +718,24 @@ fn about_fits_without_scrolling_and_is_the_only_settings_tab_with_a_notice() -> 
                 "{name} elides {label}"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn previous_profile_choices_fit_and_the_switcher_stays_clear() -> Result<()> {
+    for (width, height) in [(778, 544), (1200, 800)] {
+        let prompt = frame("legacy-welcome", width, height)?;
+        prompt.shown("We found your previous profiles");
+        prompt.shown("Would you like to bring them into Core Launcher?");
+        prompt.horizontal(&["Skip", "Review profiles"]);
+        prompt.absent("Import from Minecraft Core");
+        let settings = frame("legacy-general", width, height)?;
+        settings.shown("Import from Minecraft Core");
+        settings.vertical(&["Startup and tray", "Import from Minecraft Core", "Done"]);
+        let sidebar = frame("solo-legacy", width, height)?;
+        sidebar.shown("Add profile or server");
+        sidebar.absent("Import from Minecraft Core");
     }
     Ok(())
 }
@@ -1794,8 +1872,34 @@ fn client_transfer_card_has_one_action_and_counts_the_complete_queue() -> Result
         );
         let v = frame("match-queue", width, height)?;
         v.shown("2,300 / 3,890 files");
+        v.shown("26.0 MB received");
         v.absent("26.0 MB / 142.0 MB");
         v.absent("Downloading a-long-file-name.jar");
+        let disk = frame("match-disk-wait", width, height)?;
+        disk.shown("Saving files locally");
+        disk.shown("No progress for 16 s");
+        disk.absent("Receiving from Mojang");
+        disk.shown("2,300 / 3,890 files");
+        let network = frame("match-network-wait", width, height)?;
+        network.shown("Waiting for files");
+        network.shown("Mojang");
+        network.shown("No progress for 16 s");
+    }
+    Ok(())
+}
+
+#[test]
+fn mod_updates_show_current_and_new_versions_including_disabled_dependencies() -> Result<()> {
+    for (w, h) in [(778, 544), (1200, 800)] {
+        let simple = frame("mods-replace", w, h)?;
+        simple.shown("1.1.0 → 1.2.0");
+        simple.shown("Update files");
+        let linked = frame("mods-dependencies-disabled", w, h)?;
+        linked.shown("1.1.0 → 1.2.0");
+        linked.shown("Update & enable  ·  1.0 → 2.0");
+        linked.shown("Cloud Textures");
+        linked.absent("cloud123");
+        linked.shown("Enable and update");
     }
     Ok(())
 }
@@ -1813,7 +1917,7 @@ fn dependency_review_names_the_parent_and_separates_support_from_destination() -
         view.shown("Cloud Library");
         view.shown("Both");
         view.shown("Client only");
-        view.shown("Optional files");
+        view.shown("Optional add-ons");
         view.shown("Cloud-Textures.jar");
         view.horizontal(&["Cancel", "Install 2 mods"]);
         view.absent("Includes required dependencies");
@@ -1840,10 +1944,86 @@ fn dependency_review_names_the_parent_and_separates_support_from_destination() -
 }
 
 #[test]
+fn disabled_mods_have_a_distinct_section_below_active_rows_even_after_import() -> Result<()> {
+    let host = frame("mods-separated", 1240, 900)?;
+    host.vertical(&["Ember", "Willow", "Disabled mods (1)", "Alpine"]);
+    let client = frame("client-imported-extra", 1240, 900)?;
+    client.vertical(&["My Mods", "Willow", "Disabled mods (1)", "Alpine"]);
+    client.shown("2 extra mods");
+    client.absent("Up to date");
+    let solo = frame("manual-mods", 1240, 900)?;
+    solo.vertical(&["Blue Skies", "Disabled mods (1)", "Iron Tools"]);
+    Ok(())
+}
+
+#[test]
+fn sorted_mod_headers_and_folded_rows_fit_the_library() -> Result<()> {
+    for (width, height) in [(778, 544), (1200, 800), (1920, 1080)] {
+        let view = frame("mods-folded", width, height)?;
+        view.horizontal(&["Mod Name (4)", "Location", "Current", "Update", "Actions"]);
+        view.shown("Enabled mods (3)");
+        view.absent("Litematica");
+        if width >= 1200 {
+            view.vertical(&["Architectury", "Balm", "BlueMap", "Disabled mods (1)"]);
+            assert!(view.shown("BlueMap").right() < view.shown("5.30-fabric").left());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn matching_required_files_are_counted_once_in_imported_profiles() -> Result<()> {
+    for (w, h) in [(778, 544), (1200, 800)] {
+        let client = frame("lower-client-imported", w, h)?;
+        client.horizontal(&["My Mods", "0 extra mods", "Show required (2)"]);
+        assert_eq!(client.count("Core Library"), 1);
+        client.absent("Disabled mods (");
+    }
+    Ok(())
+}
+
+#[test]
+fn category_badges_sum_to_the_dock_total_and_fit_compact_layouts() -> Result<()> {
+    for (w, h) in [(778, 544), (980, 680), (1440, 900)] {
+        let notice = frame("overview-pack-update", w, h)?;
+        let action = notice.shown("View modpack update");
+        let heading = notice.shown("Updates available");
+        assert!(!action.intersects(heading));
+        notice.shown("1.0.0 → 1.2.3");
+        for (name, resources, total) in [
+            ("content-badges", "4", "7"),
+            ("content-large-badges", "128", "131"),
+        ] {
+            let v = frame(name, w, h)?;
+            v.horizontal(&[
+                "Mods",
+                "Shaders",
+                "2",
+                "Resource Packs",
+                resources,
+                "Modpack",
+                "1",
+            ]);
+            let dock = v.shown("Content");
+            let count = v.shown(total);
+            assert!(
+                count.bottom() < dock.top() && (count.center().x - dock.center().x).abs() < 33.
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn managed_mods_explain_how_to_customize_without_offering_an_unsafe_edit() -> Result<()> {
     for (w, h) in [(800, 600), (1200, 800), (1920, 1080)] {
         let view = frame("mods-managed", w, h)?;
         view.shown("Customize mods");
+        view.absent("Server Only");
+        if h >= 800 {
+            view.shown("Both packs");
+            view.shown("Files differ");
+        }
         view.absent("Choose files");
         view.absent("Drop .jar files here");
         let normal = frame("mods-installed", w, h)?;
@@ -1881,6 +2061,7 @@ fn large_packs_show_a_memory_choice_and_heap_crashes_offer_an_action() -> Result
     for (w, h) in [(778, 544), (1200, 800)] {
         let view = frame("match-memory", w, h)?;
         view.shown("Max RAM (GB)");
+        view.shown("274 mods  ·  1 config file");
         view.shown("Suggested 8 GB");
         view.shown("Install client pack");
         let normal = frame("match-review", w, h)?;
@@ -1894,13 +2075,120 @@ fn large_packs_show_a_memory_choice_and_heap_crashes_offer_an_action() -> Result
 }
 
 #[test]
+fn player_gallery_and_pack_repairs_fit_compact_and_desktop_layouts() -> Result<()> {
+    for (width, height) in [(778, 544), (1200, 800)] {
+        let page = |view| frame(view, width, height);
+        let gallery = page("gallery-grid")?;
+        gallery.dock(true);
+        let open = gallery.shown("Open folder");
+        assert!(gallery.labels.iter().any(|(name, r)| name == "Screenshots"
+            && (r.center().y - open.center().y).abs() < 6.
+            && r.right() < open.left()));
+        gallery.horizontal(&["2026-12-26_21.14.03.png", "2026-12-26_17.45.28.png"]);
+        let single = page("gallery-single")?;
+        single.shown("2026-12-26_21.14.03.png");
+        single.absent("All screenshots");
+        let viewer = page("gallery-preview")?;
+        viewer.horizontal(&["All screenshots", "2 of 3", "Open folder"]);
+        viewer.shown("2026-12-26_17.45.28.png");
+        let empty = page("gallery-empty")?;
+        empty.vertical(&["No screenshots yet", "Press F2 in Minecraft to take one."]);
+        let damaged = page("paired-repair")?;
+        damaged.shown("Client pack needs repair");
+        damaged.shown("mods/core-library.jar");
+        damaged.shown("resourcepacks/landscape.zip");
+        damaged.horizontal(&["Review repair", "Verify files", "Refresh"]);
+        damaged.absent("Download & review");
+    }
+    Ok(())
+}
+
+#[test]
+fn upgrades_keep_the_main_action_and_download_source_visible() -> Result<()> {
+    for (w, h) in [(778, 544), (1200, 800)] {
+        let host = frame("pack-update-summary", w, h)?;
+        host.shown("Review files");
+        host.absent("Search files");
+        host.horizontal(&["Test startup before updating", "Start server after update"]);
+        let action = host.shown("Update modpack");
+        assert!(
+            action.bottom() + 12. < host.shown("Content").top() - 48.,
+            "Server action obscured by the dock: {action:?}"
+        );
+        let client = frame("paired-update", w, h)?;
+        client.shown("Review files");
+        client.absent("Search files");
+        client.horizontal(&["Back", "Update client pack"]);
+        let source = frame("paired-source", w, h)?;
+        let select = source.shown("Server");
+        let note = source
+            .labels
+            .iter()
+            .find(|(s, _)| s.ends_with("from the publisher."))
+            .unwrap()
+            .1;
+        assert!(
+            note.right() + 20. < select.left(),
+            "Download note overlaps the selector"
+        );
+        source.shown("Remove client…");
+        for (view, from, switch) in [
+            (
+                "paired-provider",
+                "Download from Modrinth · abc",
+                "Switch to server",
+            ),
+            (
+                "paired-download",
+                "Download from your server",
+                "Switch to Modrinth",
+            ),
+        ] {
+            let page = frame(view, w, h)?;
+            page.horizontal(&[from, switch]);
+            page.shown("Download & review");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn paired_players_can_see_personal_content_and_the_original_pack_controls() -> Result<()> {
+    for (width, height) in [(778, 544), (1200, 800)] {
+        let page = |view| frame(view, width, height);
+        let mods = page("paired-content")?;
+        mods.horizontal(&["Mods", "Shaders", "Resource Packs", "Modpack"]);
+        mods.horizontal(&["Library", "Browse", "Updates", "Watchlist"]);
+        mods.horizontal(&["Browse Modrinth", "Choose files"]);
+        mods.shown("Included in modpack");
+        mods.absent("Client pack ready");
+        let bundled = page("paired-expanded")?;
+        bundled.shown("Search pack files");
+        for row in ["Core Library", "Landscape", "World Tools"] {
+            bundled.shown(row);
+        }
+        bundled.absent("Disable");
+        let status = page("match-ready")?;
+        status.shown("Client pack ready");
+        status.horizontal(&["Verify files", "Refresh"]);
+        let files = page("paired-files")?;
+        files.horizontal(&["Move folder…", "Import data…"]);
+        files.shown("Remove client…");
+        files.shown("Open Modpack");
+        let confirm = page("paired-move")?;
+        confirm.shown("Move the entire profile?");
+        confirm.horizontal(&["Cancel", "Move folder"]);
+    }
+    frame("server-downloads-off", 1200, 800)?.absent("Move folder…");
+    Ok(())
+}
+
+#[test]
 fn download_access_is_visible_where_players_and_owners_can_act() -> Result<()> {
     for (w, h) in [(778, 544), (1200, 800)] {
         let server = frame("server-downloads-off", w, h)?;
         server.shown("Allow downloads from this server");
-        server.shown(
-            "Players need a Modrinth match or a local copy. Modpack downloads stay separate.",
-        );
+        server.shown("Players need a local copy or a download from the publisher.");
         let host = frame("mods-no-downloads", w, h)?;
         host.shown("2 shared files have no Modrinth match");
         host.horizontal(&["Show files", "Allow downloads…"]);
@@ -1937,6 +2225,36 @@ fn download_access_is_visible_where_players_and_owners_can_act() -> Result<()> {
         extras.horizontal(&["New Lights.zip", "Ask host"]);
         extras.absent("Sync Shaders");
         extras.absent("Downloads from your server");
+    }
+    Ok(())
+}
+
+#[test]
+fn repairing_old_server_copies_never_prompts_for_another_download() -> Result<()> {
+    for (w, h) in [(800, 600), (1200, 800)] {
+        let view = frame("play-repair-mods", w, h)?;
+        view.shown("Repair mods (2)");
+        view.shown("Duplicate server mods");
+        view.absent("Download mods (2)");
+        view.absent("Review download (2)");
+        view.absent("Client updates");
+        view.absent("Downloads from your server with your approval");
+    }
+    Ok(())
+}
+
+#[test]
+fn server_overview_compares_game_and_loader_versions_without_hiding_start() -> Result<()> {
+    for (w, h) in [(800, 600), (1200, 800)] {
+        let view = frame("server-updates", w, h)?;
+        view.shown("Minecraft");
+        view.shown("Fabric Loader");
+        view.shown("1.21.1 → 1.21.3");
+        view.shown("0.16.1 → 0.17.2");
+        view.shown("Review versions");
+        view.shown("Start server");
+        view.shown("Console");
+        view.shown("Invite players");
     }
     Ok(())
 }

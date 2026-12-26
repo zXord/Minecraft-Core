@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     auth::{self, Account},
-    client,
+    client::{self, GameFiles},
     control::{Client, Source},
     management::{self, Changes, Invite, Session},
     packs::state,
@@ -53,14 +53,15 @@ pub(super) struct Friend {
     pub info: Value,
     pub browser: Option<String>,
     pub managed: bool,
-    pub ready: bool,
+    pub files: GameFiles,
     launch_failure: Option<(String, u64)>,
     dismissed_exit: bool,
     pub changes: Changes,
     pub assets: [Changes; 2],
+    pub asset_updates: content::Pending,
     asset_offers: [Vec<Value>; 2],
     pub verified: bool,
-    pub modified: bool,
+    pub pack_problems: Vec<state::ClientProblem>,
     pub checked: Option<String>,
     loaded: bool,
     profile_pairing: bool,
@@ -72,6 +73,8 @@ pub(super) struct Friend {
     invite: String,
     pub(super) editing_invite: bool,
     account: Option<String>,
+    avatar: Option<(uuid::Uuid, Option<String>)>,
+    retry_saved: bool,
     expires_at: i64,
     accounts: Vec<(String, String, String)>,
     problem: Option<String>,
@@ -99,6 +102,10 @@ pub(super) fn saved_source(data: &crate::profile::Data, item: &Instance) -> Opti
     serde_json::from_value(config["downloadPreferences"]["primarySource"].clone()).ok()
 }
 impl Friend {
+    pub(super) fn ready(&self) -> bool {
+        self.files == GameFiles::Ready
+    }
+
     pub(super) fn forget_account(&mut self, id: &str) {
         self.accounts.retain(|(other, _, _)| other != id);
     }
@@ -113,7 +120,7 @@ impl Friend {
         self.inherited_source = saved_source(data, item);
         self.set_config(Client::load(&root)?);
         let local = if self.standalone {
-            self.ready = false;
+            self.files = GameFiles::Missing;
             Some(self.config.local_runtime(item)?)
         } else {
             ensure!(
@@ -132,8 +139,10 @@ impl Friend {
                 == Some("https");
         self.managed = state::active(&root, Kind::Client)?;
         let saved = Account::load(&hub.profile, &item.id)?;
+        self.avatar = saved.as_ref().map(|a| (a.login.uuid, a.skin.clone()));
         self.expires_at = saved.as_ref().map_or(0, |a| a.expires_at);
         self.account = saved.map(|a| a.login.name);
+        self.retry_saved &= self.account.is_some() && self.name().is_none();
         self.accounts = hub
             .instances()
             .into_iter()
@@ -146,11 +155,9 @@ impl Friend {
         // Keep the saved account available for repair even if Minecraft's
         // version files cannot be read.
         if let Some(rt) = local {
-            self.ready = client::installed(&root, &rt)
-                .context(
-                    "Can’t read the installation. Open Settings → Game files to restore Minecraft.",
-                )?
-                .is_some();
+            self.files = client::game_files(&root, &rt).context(
+                "Can’t read the installation. Open Settings → Game files to restore Minecraft.",
+            )?;
         } else if !self.loaded {
             self.compatibility.remember(&root);
             self.loaded = true;
@@ -219,7 +226,15 @@ impl Friend {
             .as_deref()
             .filter(|_| self.expires_at > chrono::Utc::now().timestamp().saturating_add(120))
     }
+    pub(super) fn avatar(&self) -> Option<(uuid::Uuid, Option<&str>)> {
+        self.name()?;
+        self.avatar
+            .as_ref()
+            .map(|(id, skin)| (*id, skin.as_deref()))
+    }
     fn set_player(&mut self, account: Account) {
+        self.retry_saved = false;
+        self.avatar = Some((account.login.uuid, account.skin));
         self.expires_at = account.expires_at;
         self.account = Some(account.login.name);
     }
@@ -244,12 +259,12 @@ pub(super) struct Connection {
     session: Session,
     info: Value,
     managed: bool,
-    ready: bool,
+    files: GameFiles,
     changes: Changes,
     assets: [Changes; 2],
     asset_offers: [Vec<Value>; 2],
     verified: bool,
-    modified: bool,
+    pack_problems: Vec<state::ClientProblem>,
     problem: Option<String>,
 }
 impl Connection {
@@ -261,21 +276,20 @@ impl Connection {
             session,
             info,
             managed: current.is_some(),
-            ready: false,
+            files: GameFiles::Missing,
             changes: Changes::default(),
             assets: Default::default(),
             asset_offers: Default::default(),
             verified: false,
-            modified: false,
+            pack_problems: Vec::new(),
             problem: None,
         };
-        let inspect = || -> Result<(bool, Changes)> {
+        let inspect = || -> Result<Changes> {
             let rt = management::reported_runtime(&result.info)?;
-            let ready = client::installed(root, &rt)?.is_some();
+            result.files = client::game_files(root, &rt)?;
             if result.info["appVersion"] != management::VERSION {
                 // Status is read-only. Any launch or sync still requires the
                 // current application version via required_runtime.
-                result.ready = ready;
                 management::required_runtime(&result.info)?;
             }
             if let Some(pack) = current {
@@ -284,9 +298,10 @@ impl Connection {
                         && rt == pack.runtime,
                     "Update the matching client pack first."
                 );
-                result.modified = state::client_needs_repair(root, &pack, job)?;
-                result.verified = ready && !result.modified;
-                Ok((ready, Changes::default()))
+                result.pack_problems = state::client_problems(root, &pack, job)?;
+                result.verified =
+                    result.files == GameFiles::Ready && result.pack_problems.is_empty();
+                Ok(Changes::default())
             } else {
                 ensure!(
                     result.info["clientModpack"].is_null(),
@@ -313,14 +328,11 @@ impl Connection {
                         result.asset_offers[i] = offered;
                     }
                 }
-                Ok((ready, changes))
+                Ok(changes)
             }
         };
         match inspect() {
-            Ok((ready, changes)) => {
-                result.ready = ready;
-                result.changes = changes;
-            }
+            Ok(changes) => result.changes = changes,
             Err(e) => result.problem = Some(format!("{e:#}")),
         }
         job.check()?;
@@ -345,8 +357,15 @@ impl Desktop {
         }
         if self.friend.name().is_none() {
             if self.friend.account.is_some()
-                && !self.hub.active(&self.id())
-                && matches!(self.page, Page::Play | Page::Settings)
+                && !self.friend.retry_saved
+                // The launch/error card and launch options take precedence
+                // over the account card. Do not start a hidden blocking check.
+                && ((self.page == Page::Play
+                    && self.play_panel != PlayPanel::Launch
+                    && self.launch_card(&self.id()).is_none())
+                    || (self.page == Page::Settings
+                        && self.profile_tab == ProfileTab::Connection
+                        && !self.hub.active(&self.id())))
             {
                 self.refresh_saved_login();
             }
@@ -460,13 +479,13 @@ impl Desktop {
         self.content.clear_offers();
         self.friend.session = None;
         self.friend.info = Value::Null;
-        self.friend.ready = false;
+        self.friend.files = GameFiles::Missing;
         self.friend.problem = None;
         self.friend.changes = Changes::default();
         self.friend.assets = Default::default();
         self.friend.asset_offers = Default::default();
         self.friend.verified = false;
-        self.friend.modified = false;
+        self.friend.pack_problems.clear();
         self.friend.last_status = Some(Instant::now());
         self.friend.last_inspection = None;
     }
@@ -479,7 +498,7 @@ impl Desktop {
         }
         self.connect_peer(c.session, c.info);
         self.friend.managed = c.managed;
-        self.friend.ready = c.ready;
+        self.friend.files = c.files;
         self.friend.problem = c.problem;
         self.friend.changes = c.changes;
         self.friend.assets = c.assets;
@@ -488,7 +507,7 @@ impl Desktop {
             self.play_panel = PlayPanel::Home;
         }
         self.friend.verified = c.verified;
-        self.friend.modified = c.modified;
+        self.friend.pack_problems = c.pack_problems;
         self.track_client_target(false);
         if load_pack {
             if self.friend.matching() {
@@ -500,7 +519,7 @@ impl Desktop {
     }
     fn accept_connection(&mut self, c: Connection) -> Result<()> {
         self.apply_connection(c, true);
-        if self.page == Page::Mods && !self.friend.matching() {
+        if self.page == Page::Mods && !self.client_content_blocked() {
             self.refresh_content();
         }
         Ok(())
@@ -648,10 +667,11 @@ impl Desktop {
             "Checking client files",
             move |_, job| client::check_files(&root, &rt, &job),
             |app, report| {
-                app.friend.ready = report.ready();
                 if report.incomplete {
+                    app.friend.files = GameFiles::Missing;
                     app.notify("Client installation incomplete.");
                 } else if !report.ready() {
+                    app.friend.files = GameFiles::Repair;
                     let sample = report
                         .missing
                         .iter()
@@ -661,12 +681,13 @@ impl Desktop {
                         .collect::<Vec<_>>()
                         .join(", ");
                     app.error(anyhow::anyhow!(
-                        "{} missing, {} damaged. Use Repair Client. {}",
+                        "{} missing, {} damaged. Choose Repair files. {}",
                         report.missing.len(),
                         report.damaged.len(),
                         sample
                     ));
                 } else {
+                    app.friend.files = GameFiles::Ready;
                     app.notify(format!("{} client files checked.", report.checked));
                 }
                 Ok(())
@@ -684,8 +705,13 @@ impl Desktop {
         };
         let settings = self.friend.config.clone();
         ensure!(!self.friend.matching(), "Use Matching client pack");
+        let repair = !full && self.friend.files == GameFiles::Repair;
         self.run(
-            "Downloading Minecraft Client",
+            if repair {
+                "Repairing Minecraft files"
+            } else {
+                "Downloading Minecraft Client"
+            },
             move |hub, job| {
                 if let Some(session) = &session {
                     let info = session.info_with(&job)?;
@@ -715,7 +741,9 @@ impl Desktop {
                 } else {
                     app.refresh();
                 }
-                app.notify("Client files ready.");
+                if app.friend.ready() {
+                    app.notify("Client files ready.");
+                }
                 Ok(())
             },
         );
@@ -791,8 +819,12 @@ impl Desktop {
             .cloned();
         let session = self.friend.host()?;
         self.friend.fallback = None;
+        let repairing =
+            changes.repairs() > 0 && changes.repairs() == changes.count() && updates.is_none();
         self.run_download(
-            if server_files || updates.is_some() {
+            if repairing {
+                "Repairing duplicate mods"
+            } else if server_files || updates.is_some() {
                 "Downloading Mods"
             } else {
                 "Updating mods"
@@ -817,7 +849,11 @@ impl Desktop {
                     app.reset_client_checks();
                     app.accept_connection(c)?;
                     app.track_client_target(true);
-                    app.notify("Mods updated.");
+                    app.notify(if repairing {
+                        "Older copies saved outside the mods folder."
+                    } else {
+                        "Mods updated."
+                    });
                     Ok(())
                 }
                 Err(e) => {
@@ -956,7 +992,7 @@ impl Desktop {
                     app.friend.set_player(account);
                 }
                 if app.standalone() && app.id() == id {
-                    app.friend.ready = true;
+                    app.friend.files = GameFiles::Ready;
                 }
                 app.friend.dismissed_exit = false;
                 if debug {
@@ -1010,12 +1046,12 @@ impl Desktop {
                     return Ok(());
                 }
             }
-            if page == Page::Mods && !item.is_standalone() {
-                section(ui, f32::MAX, 16., |ui| self.client_pack_panel(ui))?;
-                if self.client_content_blocked() {
-                    return Ok(());
-                }
-            } else if files {
+            if files
+                || (page == Page::Mods
+                    && !item.is_standalone()
+                    && (self.client_content_blocked()
+                        || self.friend.managed && self.content.pack_tab))
+            {
                 return section(ui, f32::MAX, 16., |ui| self.client_pack_panel(ui));
             }
             let outcome = section(ui, f32::MAX, 16., |ui| {

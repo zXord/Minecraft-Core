@@ -15,6 +15,10 @@ pub struct Traffic {
     pub bytes_per_second: u64,
     /// Files staged out of the entire scheduled group, including cache hits.
     pub files: Option<(u64, u64)>,
+    /// Bytes received in this file batch, including completed responses.
+    pub batch_received: u64,
+    pub quiet_seconds: u64,
+    pub local_writes: usize,
     /// Only the live responses contribute bytes towards the current step.
     pub current: u64,
     unknown: usize,
@@ -58,6 +62,32 @@ pub(super) struct Meter {
     batches: usize,
     sources: BTreeMap<&'static str, usize>,
     last: Option<(Instant, u64)>,
+    batch_start: Option<(Instant, u64)>,
+    movement: Option<Instant>,
+    longest_gap: Duration,
+    local_gap: bool,
+}
+impl Meter {
+    fn moved(&mut self) {
+        if let Some(previous) = self.movement.as_mut() {
+            let now = Instant::now();
+            let gap = now.duration_since(*previous);
+            if gap > self.longest_gap {
+                self.longest_gap = gap;
+                self.local_gap = self.totals.local_writes != 0;
+            }
+            *previous = now;
+        }
+    }
+}
+
+pub(crate) struct LocalWrite(Arc<Mutex<Meter>>);
+impl Drop for LocalWrite {
+    fn drop(&mut self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.moved();
+        state.totals.local_writes -= 1;
+    }
 }
 struct CachedReader<T> {
     source: T,
@@ -75,12 +105,12 @@ impl<T: std::io::Read> std::io::Read for CachedReader<T> {
         if let Some(tracker) = &self.tracker {
             tracker.current(|item| item.bytes = self.read);
         }
-        if let Some(meter) = &self.meter {
-            meter
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .totals
-                .local_current += delta;
+        if let Some(meter) = &self.meter
+            && delta > 0
+        {
+            let mut state = meter.lock().unwrap_or_else(|e| e.into_inner());
+            state.totals.local_current += delta;
+            state.moved();
         }
         Ok(n)
     }
@@ -110,14 +140,59 @@ impl Drop for Batch {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.batches -= 1;
         if state.batches == 0 {
+            state.moved();
+            #[cfg(feature = "desktop")]
+            if let Some((done, total)) = state.totals.files
+                && let Some((started, initial)) = state.batch_start
+                && total >= 100
+                && state
+                    .diagnostics
+                    .get("batchFiles")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(0)
+                    <= total
+            {
+                // Keep one compact summary for the largest batch. No URLs,
+                // local file names or per-object entries go into the log.
+                let bytes = state.totals.received.saturating_sub(initial);
+                let gap = state.longest_gap.as_millis();
+                let local = state.local_gap;
+                let facts = &mut state.diagnostics;
+                facts.insert("batchFiles".into(), total.into());
+                facts.insert("batchStaged".into(), done.into());
+                facts.insert("batchReceivedBytes".into(), bytes.into());
+                facts.insert(
+                    "batchElapsedMs".into(),
+                    serde_json::json!(started.elapsed().as_millis()),
+                );
+                facts.insert("longestPauseMs".into(), serde_json::json!(gap));
+                facts.insert("localWriteDuringPause".into(), local.into());
+            }
+            state.movement = None;
+            state.batch_start = None;
             state.totals.files = None;
         }
     }
 }
 impl Job {
+    /// Only track local cache-to-destination writes, including the final
+    /// flush and rename. No application lock is held while disk I/O runs.
+    pub(crate) fn placing_file(&self) -> Option<LocalWrite> {
+        let meter = self.meter.as_ref().filter(|_| self.counted_download)?;
+        let mut state = meter.lock().unwrap_or_else(|e| e.into_inner());
+        state.totals.local_writes += 1;
+        Some(LocalWrite(meter.clone()))
+    }
     pub(super) fn batch(&self, count: usize) -> Option<Batch> {
         let meter = self.meter.as_ref().filter(|_| count > 1)?;
         let mut state = meter.lock().unwrap_or_else(|e| e.into_inner());
+        if state.batches == 0 {
+            let now = Instant::now();
+            state.batch_start = Some((now, state.totals.received));
+            state.movement = Some(now);
+            state.longest_gap = Duration::ZERO;
+            state.local_gap = false;
+        }
         state.batches += 1;
         let (_, total) = state.totals.files.get_or_insert((0, 0));
         *total += count as u64;
@@ -128,6 +203,7 @@ impl Job {
             let mut state = meter.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((done, total)) = state.totals.files.as_mut() {
                 *done = (*done + 1).min(*total);
+                state.moved();
             }
         }
     }
@@ -241,6 +317,10 @@ impl Job {
             .map(|s| {
                 let m = s.lock().unwrap_or_else(|e| e.into_inner());
                 let mut totals = m.totals;
+                if let Some((_, base)) = m.batch_start {
+                    totals.batch_received = totals.received.saturating_sub(base);
+                    totals.quiet_seconds = m.movement.map_or(0, |last| last.elapsed().as_secs());
+                }
                 if totals.active == 0 || m.last.is_none_or(|(last, _)| last.elapsed() >= SILENCE) {
                     totals.bytes_per_second = 0;
                 }
@@ -264,6 +344,7 @@ impl ResponseProgress {
             return;
         }
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.moved();
         let n = bytes as u64;
         s.totals.received = s.totals.received.saturating_add(n);
         s.totals.current = s.totals.current.saturating_add(n);
@@ -306,14 +387,58 @@ impl ResponseProgress {
     // A deterministic sample for paint tests without sleeping on an active download.
     pub(crate) fn sample_rate(&self, rate: u64) {
         let mut meter = self.state.lock().unwrap();
+        meter.moved();
         meter.last = Some((Instant::now(), meter.totals.received));
         meter.totals.bytes_per_second = rate;
+    }
+    pub(crate) fn sample_pause(&self, duration: Duration) {
+        let mut meter = self.state.lock().unwrap();
+        meter.movement = Some(Instant::now() - duration);
+        meter.last = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn batch_meter_keeps_partial_bytes_and_records_a_local_pause_without_file_names() {
+        use crate::job::downloads::{Origin, Stage};
+        let job = Job::observed();
+        let mut prior = job.response(Some(4), "Mojang").unwrap();
+        prior.received(4);
+        drop(prior);
+        let queue = job.schedule(3577, |_| {
+            ("private/asset", Origin::Provider("Mojang"), None)
+        });
+        let first = queue.claim().unwrap().1;
+        let mut response = first.response(Some(65_536), "Mojang").unwrap();
+        response.received(1024);
+        assert_eq!(job.traffic().batch_received, 1024);
+        assert_eq!(job.traffic().files, Some((0, 3577)));
+        let write = first.placing_file().unwrap();
+        response.sample_pause(Duration::from_secs(16));
+        let paused = job.traffic();
+        assert_eq!(paused.local_writes, 1);
+        assert!(paused.quiet_seconds >= 16);
+        drop(write);
+        assert_eq!(job.traffic().local_writes, 0);
+        response.received(64512);
+        assert!(job.traffic().quiet_seconds < 3);
+        drop(response);
+        first.stage_file(Stage::Staged);
+        assert_eq!(job.traffic().batch_received, 65536);
+        drop(queue);
+        assert_eq!(job.traffic().batch_received, 0);
+        let summary = job.facts();
+        assert_eq!(summary["batchStaged"], 1);
+        assert_eq!(summary["batchFiles"], 3577);
+        assert_eq!(summary["localWriteDuringPause"], true);
+        assert!(summary["longestPauseMs"].as_u64().unwrap() >= 16_000);
+        assert!(!serde_json::to_string(&summary).unwrap().contains("private"));
+    }
 
     #[cfg(feature = "desktop")]
     #[test]
@@ -371,6 +496,28 @@ mod tests {
         assert_eq!(job.traffic().fraction(), Some(0.1));
         drop(second);
         assert_eq!(job.traffic().fraction(), None);
+    }
+
+    #[test]
+    fn single_file_order_does_not_finish_a_parallel_download_group() {
+        use crate::job::downloads::Origin;
+        let job = Job::observed();
+        let assets = job.schedule(2, |_| ("asset", Origin::Provider("Mojang"), None));
+        let (_, first) = assets.claim().unwrap();
+        first.stage_file(crate::job::downloads::Stage::Staged);
+        assert_eq!(job.traffic().files, Some((1, 2)));
+        job.schedule(1, |_| ("loader", Origin::Provider("Fabric"), None))
+            .run(1, |_| "loader", |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(job.traffic().files, Some((1, 2)));
+        assets
+            .claim()
+            .unwrap()
+            .1
+            .stage_file(crate::job::downloads::Stage::Staged);
+        assert_eq!(job.traffic().files, Some((2, 2)));
+        drop(assets);
+        assert!(!job.traffic().transferring());
     }
 
     #[test]

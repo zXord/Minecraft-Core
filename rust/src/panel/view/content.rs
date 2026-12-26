@@ -21,6 +21,87 @@ fn content_type(location: Location) -> &'static str {
     }
 }
 
+#[cfg(test)]
+#[test]
+#[ignore = "Real catalog and files, isolated server, no browser listener"]
+fn panel_linked_update_keeps_filtered_peers_and_requires_confirmation() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = Root::open(temp.path())?;
+    let root = base.dir("server")?;
+    Server {
+        version: Some("26.1.2".into()),
+        loader: Some("fabric".into()),
+        loader_version: Some("0.19.3".into()),
+        ..Default::default()
+    }
+    .save(&root)?;
+    let item = Instance::new(Kind::Server, "Host", root.path())?;
+    let service = Service {
+        hub: Hub::new(&base.dir("profile")?, std::slice::from_ref(&item))?,
+        cfg: Config::default(),
+        token: String::new(),
+        digest: [0; 32],
+        failed: Default::default(),
+        job: Job::default(),
+        active: Default::default(),
+        pending_settings: Default::default(),
+    };
+    let offers = mods::fixtures::seed_linked_updates(&root, &service.hub.web)?;
+    let page = Page {
+        service: &service,
+        item: &item,
+        cfg: Server::load(&root)?,
+        root,
+        tab: "mods",
+    };
+    let mut html = String::new();
+    page.mods(
+        &mut html,
+        &json!({"updates":"true", "filter":offers[0].0.name}),
+    )?;
+    let fields = |html: &str| -> Result<Value> {
+        let form = html
+            .split("<form")
+            .filter_map(|piece| piece.split_once("</form>"))
+            .map(|(form, _)| form)
+            .find(|form| form.contains("name='linked'"))
+            .context("No linked update form")?;
+        let mut data = json!({});
+        for input in form.split("<input type=hidden name='").skip(1) {
+            let (name, value) = input.split_once("' value='").context("Missing input")?;
+            data[name] = json!(value.split_once('\'').context("Missing value")?.0);
+        }
+        Ok(data)
+    };
+    let data = fields(&html)?;
+    ensure!(api::selected_content(&service, &page.root, &data)?.len() == 2);
+    let review = page.install(&data)?.context("No review")?;
+    ensure!(review.contains("Update together") && review.contains("Linked updates"));
+    let mut confirm = fields(&review)?;
+    ensure!(api::selected_content(&service, &page.root, &confirm)?.len() == 2);
+    let mut stale = confirm.clone();
+    stale["pick.1"] = json!("changed");
+    stale["confirm"] = json!("yes");
+    ensure!(page.install(&stale).is_err());
+    let store = Store::new(&page.root, Kind::Server);
+    let before = store.list(Location::Shared, &service.job)?;
+    ensure!(
+        offers
+            .iter()
+            .all(|(m, _)| before.iter().any(|i| mods::rows::same(i, m)))
+    );
+    confirm["confirm"] = json!("yes");
+    ensure!(page.install(&confirm)?.is_none());
+    let after = store.list(Location::Shared, &service.job)?;
+    ensure!(
+        after.len() == 5
+            && offers
+                .iter()
+                .all(|(_, r)| after.iter().any(|i| i.version_id == r.id))
+    );
+    Ok(())
+}
+
 impl Page<'_> {
     pub(super) fn content_tabs(
         &self,
@@ -78,7 +159,7 @@ impl Page<'_> {
         let link = self.link("mods");
         self.content_tabs(html, kind, find, has_pack)?;
         let items = api::content_items(self.service, &self.root, location)?;
-        let mut rows = mods::rows::group(&items);
+        let mut rows = mods::rows::library(&items);
         if !find && rows.is_empty() {
             let lower = title.to_lowercase();
             if managed {
@@ -182,6 +263,18 @@ impl Page<'_> {
         } else {
             Vec::new()
         };
+        let linked = mods::rows::linked_groups(&self.service.hub.web, &items, &updates);
+        // Collect peers before the search filter hides any of them. Only
+        // these rows need fresh catalog histories during review and submit.
+        let mut peers = BTreeMap::<usize, String>::new();
+        for (n, row) in rows.iter().enumerate() {
+            if let Some(&group) = linked.get(&row.key) {
+                peers
+                    .entry(group)
+                    .or_default()
+                    .push_str(&hidden(&format!("pick.{n}"), &row.review(&items)?));
+            }
+        }
         let all = data["select"] == "all";
         let next = if all { "none" } else { "all" };
         let pick = if all { "Clear selection" } else { "Select all" };
@@ -244,7 +337,19 @@ impl Page<'_> {
                 "<tr><td colspan=6>No matching files. <a href='{link}&amp;contentType={category}'>Clear search</a></td></tr>"
             )?;
         }
+        let split = if kind == "mod" {
+            rows.partition_point(|r| items[r.index].enabled)
+        } else {
+            rows.len()
+        };
         for (index, row) in rows.iter().enumerate() {
+            if index == split {
+                write!(
+                    html,
+                    "</tbody><tbody aria-label='Disabled mods'><tr><td colspan=6><strong>Disabled mods ({})</strong></td></tr>",
+                    rows.len() - split
+                )?;
+            }
             let item = &items[row.index];
             let category = if row.category == 2 {
                 "both"
@@ -328,19 +433,21 @@ impl Page<'_> {
                 let version = hidden("versionId", &release.id);
                 if editable {
                     let enable = !item.enabled && item.location.kind() == "mod";
-                    let label = if enable {
-                        "Enable and update"
+                    let (action, label, anchor) = if let Some(group) = linked.get(&row.key) {
+                        (
+                            "mods/update-all",
+                            "Update together",
+                            hidden("linked", &review) + &peers[group],
+                        )
+                    } else if enable {
+                        ("mods/enable-and-update", "Enable and update", String::new())
                     } else {
-                        "Update"
+                        ("mods/install", "Update", String::new())
                     };
                     write!(
                         html,
-                        "{}{}{}<button class=primary>{label} {}</button></form>",
-                        self.form(if enable {
-                            "mods/enable-and-update"
-                        } else {
-                            "mods/install"
-                        }),
+                        "{}{anchor}{}{}<button class=primary>{label} {}</button></form>",
+                        self.form(action),
                         hidden("contentType", category),
                         version,
                         esc(&release.number)
@@ -460,15 +567,14 @@ impl Page<'_> {
     }
 
     fn updates(&self, items: &[mods::Item]) -> Result<Vec<(mods::Item, catalog::Release)>> {
-        let projects = mods::rows::project_rows(items);
-        if projects.is_empty() {
+        if !items.iter().any(|m| !m.managed && !m.project_id.is_empty()) {
             return Ok(vec![]);
         }
         let rt = control::runtime(&self.root, &self.cfg)?;
         mods::updates(
             &self.root,
             &self.service.hub.web,
-            &projects,
+            items,
             &rt.minecraft_version,
             &rt.loader_family,
             &self.service.job,
@@ -477,8 +583,26 @@ impl Page<'_> {
 
     fn propose_all(&self, data: &Value) -> Result<(mods::Request, mods::Proposal)> {
         api::check_revision(data, &self.cfg)?;
-        let items = api::content_items(self.service, &self.root, api::location(data)?)?;
-        let updates = self.updates(&items)?;
+        let linked = data.get("linked").is_some();
+        let items = if linked {
+            api::selected_content(self.service, &self.root, data)?
+        } else {
+            api::content_items(self.service, &self.root, api::location(data)?)?
+        };
+        let mut updates = self.updates(&items)?;
+        if linked {
+            updates = mods::rows::review_linked(
+                &self.service.hub.web,
+                &items,
+                &updates,
+                api::text(data, "linked")?,
+                api::text(data, "versionId")?,
+            )?;
+            ensure!(
+                updates.len() == mods::rows::group(&items).len(),
+                "Linked updates changed. Check for updates again."
+            );
+        }
         let rt = control::runtime(&self.root, &self.cfg)?;
         let requests =
             mods::rows::update_requests(&items, &updates, &rt.minecraft_version, &rt.loader_family);
@@ -488,6 +612,14 @@ impl Page<'_> {
             &requests,
             &self.service.job,
         )?;
+        ensure!(
+            !plan.conflicts.is_empty()
+                || updates
+                    .iter()
+                    .zip(&requests)
+                    .all(|((item, _), request)| plan.covers_update(item, request)),
+            "The mod list changed. Check for updates again."
+        );
         Ok((first.clone(), plan))
     }
 
@@ -527,7 +659,10 @@ impl Page<'_> {
         }
         let mut html = head(false);
         self.header(&mut html)?;
-        let title = if all {
+        let linked = data["linked"].as_str().filter(|_| all);
+        let title = if linked.is_some() {
+            "Linked updates".into()
+        } else if all {
             "Update All".into()
         } else {
             format!(
@@ -555,6 +690,15 @@ impl Page<'_> {
             ),
             hidden("review", &review)
         )?;
+        if let Some(token) = linked {
+            html.push_str(&hidden("linked", token));
+            for (name, value) in data.as_object().context("Invalid selection")? {
+                if name.starts_with("pick.") {
+                    html.push_str(&hidden(name, value.as_str().context("Invalid row")?));
+                }
+            }
+            html.push_str("<p>These mods need the same library. Review the changes together.</p>");
+        }
         if data["confirm"] == "yes" && data["review"] != review {
             html.push_str("<p class=warning>The file list changed. Check the updated list before installing.</p>");
         }
@@ -566,6 +710,20 @@ impl Page<'_> {
             for (i, item) in group.files.iter().enumerate() {
                 if i == 1 {
                     html.push_str("<h4>Required dependencies</h4>");
+                }
+                if let Some(old) = plan.dependency_replacement(group.location, &item.project) {
+                    let change = if old.enabled {
+                        "Update"
+                    } else {
+                        "Update and enable"
+                    };
+                    write!(
+                        html,
+                        "<p class=warning>{change} {} ({} → {})</p>",
+                        esc(&old.file),
+                        esc(&old.version),
+                        esc(&item.number)
+                    )?;
                 }
                 write!(
                     html,
@@ -608,7 +766,15 @@ impl Page<'_> {
         }
         write!(html, "<footer><a href='{}'>Cancel</a>", self.link("mods"))?;
         if plan.conflicts.is_empty() && !active {
-            html.push_str("<button class=primary name=confirm value=yes>Confirm</button>");
+            let label = if linked.is_some() {
+                "Update together"
+            } else {
+                "Confirm"
+            };
+            write!(
+                html,
+                "<button class=primary name=confirm value=yes>{label}</button>"
+            )?;
         }
         html.push_str("</footer></form></section></div></main></body></html>");
         Ok(Some(html))

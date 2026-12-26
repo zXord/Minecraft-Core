@@ -108,7 +108,11 @@ impl Desktop {
                 (width(ui, button, medium(16.)) + 40.).clamp(102., (body_w - 120.).max(102.));
             let positive = at(r.right() - 24. - width, r.bottom() - 56., width, 42.);
             let negative = at(positive.left() - 116., positive.top(), 104., 42.);
-            let no = choice(ui, negative, "Cancel", ActionStyle::Secondary, false);
+            let secondary = match &dialog.action {
+                ConfirmAction::Choice { secondary, .. } => *secondary,
+                _ => "Cancel",
+            };
+            let no = choice(ui, negative, secondary, ActionStyle::Secondary, false);
             let yes = choice(ui, positive, button, style, true);
             if first || (!yes.has_focus() && !no.has_focus() && !option_focused) {
                 no.request_focus();
@@ -121,13 +125,14 @@ impl Desktop {
             if let Some(id) = dialog.focus_before {
                 ctx.memory_mut(|m| m.request_focus(id));
             }
-            if confirm && !cancel {
-                let result = match dialog.action {
-                    ConfirmAction::Plain(action) => action(self),
-                    ConfirmAction::WithOption { apply, checked, .. } => apply(self, checked),
-                };
-                self.handle(result);
-            }
+            let accepted = confirm && !cancel;
+            let result = match dialog.action {
+                ConfirmAction::Choice { apply, .. } => apply(self, accepted),
+                _ if !accepted => return,
+                ConfirmAction::Plain(action) => action(self),
+                ConfirmAction::WithOption { apply, checked, .. } => apply(self, checked),
+            };
+            self.handle(result);
         } else {
             self.confirm = Some(dialog);
         }
@@ -140,23 +145,50 @@ pub(super) type Notice = (String, Option<u64>, Instant);
 fn waiting(ctx: &Context, task: &Task) {
     let age = task.started.elapsed();
     ctx.request_repaint_after(Duration::from_millis(100));
-    if age < Duration::from_millis(500) {
+    if age < Duration::from_millis(500) && !super::data_import::operation(&task.label) {
         return;
     }
     let progress = task.job.progress();
     let traffic = task.job.traffic();
     let source = transfer_summary(&task.job);
-    let label = if source.is_empty() {
+    let fraction = if progress.backup.is_none() && traffic.transferring() {
+        traffic.fraction()
+    } else {
+        (progress.total > 0).then(|| progress.fraction())
+    };
+    let label = if let Some((phase, detail)) = backup_summary(&progress) {
+        match progress.percent() {
+            Some(pct)
+                if task.label == "Creating backup"
+                    && matches!(progress.backup, Some(crate::job::BackupStep::Write { .. })) =>
+            {
+                format!("{pct}%  ·  {detail}")
+            }
+            Some(pct) => format!("{phase}  ·  {pct}%  ·  {detail}"),
+            None => detail,
+        }
+    } else if task.label == "Moving profile folder" && progress.total > 0 {
+        format!(
+            "{}   ·   {}%   ·   {} / {}",
+            progress.label,
+            (100. * progress.fraction()).floor(),
+            human_bytes(progress.completed),
+            human_bytes(progress.total)
+        )
+    } else if (super::data_import::operation(&task.label) || task.label == "Finishing folder move")
+        && progress.total > 0
+    {
+        format!(
+            "{}   ·   {}%   ·   {} / {}",
+            progress.label,
+            (100. * progress.fraction()).floor(),
+            number(progress.completed),
+            number(progress.total)
+        )
+    } else if source.is_empty() {
         progress.label
     } else {
         source
-    };
-    let fraction = if traffic.transferring() {
-        traffic.fraction()
-    } else if progress.total > 0 {
-        Some((progress.completed as f32 / progress.total as f32).min(1.))
-    } else {
-        None
     };
     let size = vec2(
         (ctx.content_rect().width() - 32.).min(500.),
@@ -189,6 +221,11 @@ fn waiting(ctx: &Context, task: &Task) {
             }
             let stopped = task.job.check().is_err();
             let active = task.job.committing();
+            let finishing = active
+                && matches!(
+                    label.as_str(),
+                    crate::backup::FINISHING_RESTORE | crate::backup::FINISHING_CLEANUP
+                );
             let label = if stopped {
                 "Cancelling…"
             } else if active {
@@ -196,14 +233,16 @@ fn waiting(ctx: &Context, task: &Task) {
             } else {
                 "Cancel"
             };
-            if ActionStyle::Secondary.button(
-                ui,
-                at(r.right() - 106., r.top() + 12., 94., 31.),
-                None,
-                label,
-                !stopped && !active,
-                13.6,
-            ) {
+            if !finishing
+                && ActionStyle::Secondary.button(
+                    ui,
+                    at(r.right() - 106., r.top() + 12., 94., 31.),
+                    None,
+                    label,
+                    !stopped && !active,
+                    13.6,
+                )
+            {
                 task.job.request_cancel();
             }
             let bar = at(r.left() + 14., r.bottom() - 13., r.width() - 28., 5.);

@@ -200,6 +200,40 @@ fn no_catalog_work_for_single_files_or_when_switching_back_to_a_previous_target(
 }
 
 #[test]
+fn optional_names_share_the_dependency_lookup_even_without_other_files() -> Result<()> {
+    let (request, mut plan, _) = sample(&[Location::Shared]);
+    plan.groups[0].files.truncate(1);
+    plan.optional.push(catalog::Dependency {
+        project_id: Some("extra".into()),
+        dependency_type: "optional".into(),
+        ..Default::default()
+    });
+    let guide = Guide::with_metadata(
+        &mods::Copies::default(),
+        &plan,
+        &request,
+        Kind::Server,
+        Projects::new(),
+        &Job::default(),
+        |ids| {
+            assert_eq!(ids, ["extra"]);
+            Ok(vec![Project {
+                id: "extra".into(),
+                title: "Optional Library".into(),
+                project_type: "mod".into(),
+                ..Default::default()
+            }])
+        },
+    )?;
+    assert_eq!(
+        guide.projects.get("extra").map(|p| p.title.as_str()),
+        Some("Optional Library")
+    );
+    assert!(guide.rows.is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_failed_or_unrelated_catalog_response_cannot_change_the_install_plan() -> Result<()> {
     let (request, plan, mut projects) = sample(&[Location::Shared]);
     projects.remove("library");

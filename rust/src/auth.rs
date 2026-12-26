@@ -108,6 +108,8 @@ use crate::storage::Root;
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Account {
     pub login: Login,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin: Option<String>,
     pub refresh_token: String,
     pub expires_at: i64,
     pub client_id: String,
@@ -214,13 +216,14 @@ impl Account {
         if self.due(Utc::now().timestamp()) {
             return self.refresh_with(transport, profile, id, job);
         }
-        let (uuid, name) = java_identity(transport, job, &self.login.access_token)?;
+        let (uuid, name, skin) = java_identity(transport, job, &self.login.access_token)?;
         ensure!(
             uuid == self.login.uuid,
             "Different Minecraft profile. Sign in again."
         );
-        if self.login.name != name {
+        if self.login.name != name || self.skin != skin {
             self.login.name = name;
+            self.skin = skin;
             job.check()?;
             self.save(profile, id)?;
         }
@@ -292,20 +295,46 @@ impl Transport for Client {
         self
     }
     fn fetch(&self, request: RequestBuilder, job: &Job, error: &str) -> Result<Value> {
-        let response = send(request, job).with_context(|| error.to_owned())?;
-        let status = response.status();
-        if !status.is_success() {
-            #[cfg(feature = "desktop")]
-            job.annotate(json!({"httpStatus":status.as_u16()}));
-            if status == reqwest::StatusCode::FORBIDDEN && error == GAME_ERROR {
-                return Err(denial::minecraft_sign_in(response, job));
-            }
-            bail!("{error} ({})", status.as_u16());
+        #[cfg(feature = "desktop")]
+        let started = std::time::Instant::now();
+        let result = identity_response(request, job, error);
+        #[cfg(feature = "desktop")]
+        {
+            // Only fixed stage names and durations, including timeouts and
+            // cancellations. Do not log addresses, headers or responses.
+            let fields = job.facts();
+            let key = match (
+                fields.get("provider").and_then(Value::as_str),
+                fields.get("step").and_then(Value::as_str),
+            ) {
+                (Some("Microsoft"), Some("refresh")) => "microsoftRefreshMs",
+                (Some("Xbox"), Some("sign-in")) => "xboxSignInMs",
+                (Some("Xbox"), Some("authorization")) => "xboxAccessMs",
+                (Some("Minecraft"), Some("sign-in")) => "minecraftSignInMs",
+                (Some("Minecraft"), Some("ownership")) => "ownershipMs",
+                (Some("Minecraft"), Some("profile")) => "playerProfileMs",
+                _ => return result,
+            };
+            job.annotate(json!({(key): started.elapsed().as_millis()}));
         }
-        // Never attach an identity provider's response payload or OAuth error description to a log.
-        serde_json::from_slice(&read_transfer(response, 1 << 20)?)
-            .map_err(|_| anyhow::anyhow!("Invalid sign-in response"))
+        result
     }
+}
+
+fn identity_response(request: RequestBuilder, job: &Job, error: &str) -> Result<Value> {
+    let response = send(request, job).with_context(|| error.to_owned())?;
+    let status = response.status();
+    if !status.is_success() {
+        #[cfg(feature = "desktop")]
+        job.annotate(json!({"httpStatus":status.as_u16()}));
+        if status == reqwest::StatusCode::FORBIDDEN && error == GAME_ERROR {
+            return Err(denial::minecraft_sign_in(response, job));
+        }
+        bail!("{error} ({})", status.as_u16());
+    }
+    // Never attach an identity provider's response payload or OAuth error description to a log.
+    serde_json::from_slice(&read_transfer(response, 1 << 20)?)
+        .map_err(|_| anyhow::anyhow!("Invalid sign-in response"))
 }
 
 fn stage(job: &Job, provider: &'static str, step: &'static str) {
@@ -315,7 +344,28 @@ fn stage(job: &Job, provider: &'static str, step: &'static str) {
     let _ = (job, provider, step);
 }
 
-fn java_identity(transport: &impl Transport, job: &Job, mc: &str) -> Result<(Uuid, String)> {
+/// Retain only a texture identifier. The image loader constructs its own
+/// HTTPS request and never sees account credentials or a profile-supplied URL.
+pub(crate) fn skin_id(url: &str) -> Option<&str> {
+    let hash = url
+        .strip_prefix("https://textures.minecraft.net/texture/")
+        .or_else(|| url.strip_prefix("http://textures.minecraft.net/texture/"))?;
+    ((32..=64).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
+}
+
+fn active_skin(profile: &Value) -> Option<String> {
+    profile["skins"]
+        .as_array()?
+        .iter()
+        .filter(|v| v["state"] == "ACTIVE")
+        .find_map(|v| skin_id(v["url"].as_str()?).map(str::to_string))
+}
+
+fn java_identity(
+    transport: &impl Transport,
+    job: &Job,
+    mc: &str,
+) -> Result<(Uuid, String, Option<String>)> {
     job.check()?;
     ensure!(
         !mc.trim().is_empty() && mc != "0",
@@ -355,7 +405,7 @@ fn java_identity(transport: &impl Transport, job: &Job, mc: &str) -> Result<(Uui
         "Invalid Java Edition profile"
     );
     job.check()?;
-    Ok((uuid, name.to_owned()))
+    Ok((uuid, name.to_owned(), active_skin(&profile)))
 }
 
 fn exchange(
@@ -403,8 +453,9 @@ fn exchange(
         .filter(|t| *t > 0)
         .context("Minecraft returned an expired session. Sign in again.")?;
     let expires_at = Utc::now().timestamp() + expires.min(86400);
-    let (uuid, name) = java_identity(transport, job, mc)?;
+    let (uuid, name, skin) = java_identity(transport, job, mc)?;
     Ok(Account {
+        skin,
         login: Login {
             name,
             uuid,
@@ -427,6 +478,7 @@ mod tests;
 #[cfg(test)]
 pub(crate) fn test_account() -> Account {
     Account {
+        skin: None,
         login: Login {
             name: "TestPlayer".into(),
             uuid: Uuid::new_v4(),

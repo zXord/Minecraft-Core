@@ -21,6 +21,7 @@ distribution = [
 ]
 desktop = [
     "dep:windows",
+    "windows/Win32_UI_Shell",
     "dep:egui",
     "dep:egui-winit",
     "dep:softbuffer",

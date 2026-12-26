@@ -24,9 +24,7 @@ pub(crate) struct DownloadsDisabled;
 
 impl std::fmt::Display for DownloadsDisabled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "The host disabled direct downloads. Refresh to see which files are on Modrinth.",
-        )
+        f.write_str("The host disabled direct downloads. Refresh to see available sources.")
     }
 }
 impl std::error::Error for DownloadsDisabled {}

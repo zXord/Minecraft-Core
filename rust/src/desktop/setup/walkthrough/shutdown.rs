@@ -1,5 +1,6 @@
 //! Shutdown warnings must outlive the bounded console, including on quit.
 use super::*;
+use crate::desktop::{Page, ProfileTab};
 use crate::profile::{Instance, Profile};
 
 fn failing_host() -> Result<(tempfile::TempDir, Window, String)> {
@@ -108,5 +109,36 @@ fn panel_reports_failed_stops_while_java_is_stuck_and_after_exit() -> Result<()>
     ensure!(off.contains("Changes may not have saved") && off.contains("server/start"));
     let logs = get(&format!("ui?instanceId={id}&tab=logs"))?.text()?;
     ensure!(logs.contains(crate::process::STOP_ERROR));
+    Ok(())
+}
+
+#[test]
+fn failed_boot_is_actionable_even_after_the_server_console_is_cleared() -> Result<()> {
+    let (_temp, mut w, id) = failing_host()?;
+    w.app.hub.fixture_online(id.clone(), &[
+        "[main/ERROR]: Failed to start the minecraft server",
+        "Caused by: java.lang.RuntimeException: Mixin transformation of game.TestSpawner failed",
+        "[Server thread/INFO]: <Player> PRIVATE-CHAT",
+    ]);
+    let process = w.app.hub.process(&id).unwrap();
+    process.fixture_startup_failure(&w.app.hub.server(&id)?);
+    process.clear();
+    let before = w.app.logs.latest_id();
+    w.settle();
+    w.expect("Server couldn't start");
+    w.expect("Check versions");
+    w.click("View log");
+    ensure!(w.app.host_tools && w.app.server.tools_tab == 2);
+    w.click("Back");
+    w.click("Check versions");
+    ensure!(w.app.page == Page::Settings && w.app.profile_tab == ProfileTab::Versions);
+    ensure!(w.app.logs.latest_id() == before + 1);
+    let logged = w.app.logs.entries().back().unwrap();
+    ensure!(
+        logged.error
+            && logged.text.contains("TestSpawner")
+            && !logged.text.contains("PRIVATE-CHAT")
+            && !logged.text.contains("exit code 0")
+    );
     Ok(())
 }

@@ -20,6 +20,8 @@ pub enum Edit {
 }
 #[derive(Default, Clone, Debug)]
 pub struct Metadata {
+    #[cfg(feature = "desktop")]
+    pub icon: Option<String>,
     pub provides: Vec<String>,
     pub suggested_location: Option<&'static str>,
     pub loader: String,
@@ -35,10 +37,12 @@ pub struct Installation {
     pub last_updated: Option<String>,
     // Only server mods can come from the legacy disabled folder.
     legacy_file: Option<String>,
+    #[cfg(feature = "desktop")]
+    icon: Option<std::sync::Arc<icons::Source>>,
 }
 
 impl Installation {
-    fn read(data: &Value, legacy_file: Option<String>) -> Self {
+    fn read(data: &Value) -> Self {
         let stamp = |name: &str| {
             data[name]
                 .as_str()
@@ -50,7 +54,7 @@ impl Installation {
         Self {
             installed_at,
             last_updated,
-            legacy_file,
+            ..Self::default()
         }
     }
 }
@@ -71,6 +75,58 @@ pub struct Item {
     pub matched: bool,
     pub bytes: u64,
 }
+
+impl Item {
+    pub(crate) fn matches_dependency(&self, dep: &catalog::Dependency) -> bool {
+        !self.project_id.is_empty() && dep.project_id.as_ref() == Some(&self.project_id)
+            || dep.pin() == Some(self.version_id.as_str())
+    }
+
+    fn from_manifest(
+        location: Location,
+        name: &str,
+        digest: String,
+        info: Metadata,
+        bytes: u64,
+        data: &Value,
+    ) -> Self {
+        let value = |k: &str| data[k].as_str().filter(|s| !s.is_empty());
+        let stored = value("name").filter(|label| {
+            // Imported Modrinth records sometimes used the local filename as
+            // the title. Prefer the author's name only for those placeholders.
+            let placeholder = data["source"] == "modrinth"
+                && data["releaseName"].is_null()
+                && (*label == name || name.strip_suffix(".jar") == Some(*label))
+                && mod_title(&info).is_some();
+            location.kind() != "mod" || !(release_as_name(data) || placeholder)
+        });
+        let title = stored.or_else(|| mod_title(&info)).unwrap_or(name).into();
+        let version = version::recorded(data).unwrap_or(&info.version).into();
+        Self {
+            location,
+            file: name.into(),
+            sha256: digest,
+            matched: data["beforeManualMatch"].is_object(),
+            enabled: true,
+            installation: Installation::read(data),
+            name: title,
+            version,
+            managed: false,
+            project_id: value("projectId").unwrap_or_default().into(),
+            version_id: value("versionId").unwrap_or_default().into(),
+            info,
+            bytes,
+        }
+    }
+}
+
+/// The exact items from a successful batch, in the same form as a fresh listing.
+#[cfg(any(feature = "desktop", test))]
+pub(crate) struct FileChange {
+    pub previous: Option<Item>,
+    pub installed: Item,
+}
+
 /// Only the enabled player copy matters. A "both" mod has a separate
 /// server copy and should be counted once, even if the two versions differ.
 pub(crate) fn unmatched_shared_file_indices(items: &[Item]) -> impl Iterator<Item = usize> {
@@ -159,6 +215,9 @@ fn dependency(info: &mut Metadata, id: &str, optional: bool) {
 }
 
 mod bundles;
+#[cfg(feature = "desktop")]
+mod icons;
+mod paired;
 pub(crate) mod version;
 impl Metadata {
     pub(crate) fn ids(&self) -> impl Iterator<Item = &String> {
@@ -168,6 +227,16 @@ impl Metadata {
     }
 }
 pub fn inspect_jar(file: &Path) -> Result<Metadata> {
+    jar_metadata(file, true)
+}
+
+/// Sync compares primary identities only. A bundled dependency must never
+/// make two independent mods look like replacements for one another.
+pub(crate) fn primary(file: &Path) -> Result<Metadata> {
+    jar_metadata(file, false)
+}
+
+fn jar_metadata(file: &Path, include_bundles: bool) -> Result<Metadata> {
     let mut info = Metadata::default();
     let mut providers = bundles::Providers::default();
     let mut jar = archive::Metadata::open(file)?;
@@ -205,6 +274,10 @@ pub fn inspect_jar(file: &Path) -> Result<Metadata> {
                 }
             }
             info.name = get("displayName");
+            #[cfg(feature = "desktop")]
+            {
+                info.icon = icons::member(&get("logoFile"));
+            }
             info.version = version::forge(get("version"), &mut jar);
             if let Some(deps) = doc
                 .get("dependencies")
@@ -242,6 +315,10 @@ pub fn inspect_jar(file: &Path) -> Result<Metadata> {
                 "forge" if doc["modList"].is_array() => &doc["modList"][0],
                 _ => &doc,
             };
+            #[cfg(feature = "desktop")]
+            {
+                info.icon = icons::from_json(row);
+            }
             info.id = row["id"]
                 .as_str()
                 .or(row["modid"].as_str())
@@ -253,7 +330,7 @@ pub fn inspect_jar(file: &Path) -> Result<Metadata> {
                 .unwrap_or_default()
                 .into();
             info.version = row["version"].as_str().unwrap_or_default().into();
-            if loader != "forge" {
+            if include_bundles && loader != "forge" {
                 providers.json(&mut jar, &doc, 0);
             }
             for field in ["depends", "recommends", "suggests"] {
@@ -274,6 +351,13 @@ pub fn inspect_jar(file: &Path) -> Result<Metadata> {
                     }
                 }
             }
+        }
+        #[cfg(feature = "desktop")]
+        if info.icon.is_none() {
+            info.icon = jar
+                .names()
+                .find(|name| matches!(*name, "icon.png" | "logo.png"))
+                .map(str::to_owned);
         }
         if info.name.is_empty() {
             info.name = info.id.clone();
@@ -399,9 +483,8 @@ impl<'a> Store<'a> {
         let manifest = self.manifest(Location::Mods, file)?;
         let path = self.root.child(&format!("mods/{file}"))?;
         let mut data = json!({"fileName":file,"sha256":sha256(&path)?});
-        apply_match(&mut data, release);
-        // Prefer the actual mod name in the JAR over a catalog release title.
-        data.as_object_mut().unwrap().remove("name");
+        // The JAR title will be read with the rest of its metadata.
+        apply_match(&mut data, release, None);
         crate::storage::write_json(&self.root.child(&manifest)?, &data)
     }
 
@@ -414,23 +497,33 @@ impl<'a> Store<'a> {
             location.folder()
         ))?)
     }
+}
+impl paired::Writer<'_> {
     fn check_writable(&self, location: Location, name: &str) -> Result<()> {
         location.validate(name)?;
-        if crate::packs::state::active(self.root, self.kind)? {
+        if self.kind == Kind::Server && crate::packs::state::active(self.root, self.kind)? {
             // A server pack owns JARs, never the separate client/ asset folders.
+            ensure!(location.kind() != "mod", "Manage this file in Modpack");
+        }
+        if let Some(pack) = &self.pack {
             ensure!(
-                self.kind == Kind::Server && location.kind() != "mod",
-                "Manage this file in Modpack"
+                !paired::owns(pack, location, name),
+                "{name} belongs to the client pack. Manage it in Modpack."
             );
         }
         self.check_owned(location, name)
     }
+}
+impl Store<'_> {
     fn check_owned(&self, location: Location, name: &str) -> Result<()> {
         ensure!(
             !self
                 .synced(location)?
                 .keys()
-                .any(|s| s.eq_ignore_ascii_case(name)),
+                .any(|s| s.eq_ignore_ascii_case(name))
+                && (self.kind != Kind::Client
+                    || location != Location::Mods
+                    || !crate::management::legacy::owns(self.root, name)?),
             "This file is managed by your host"
         );
         Ok(())
@@ -451,6 +544,16 @@ impl<'a> Store<'a> {
         job: &Job,
         digest: impl Fn(&str, &Path) -> Result<String> + Sync,
     ) -> Result<Vec<Item>> {
+        let pack = self.client_pack()?;
+        self.list_for_pack(location, job, digest, pack.as_ref())
+    }
+    pub(crate) fn list_for_pack(
+        &self,
+        location: Location,
+        job: &Job,
+        digest: impl Fn(&str, &Path) -> Result<String> + Sync,
+        pack: Option<&crate::packs::state::Installed>,
+    ) -> Result<Vec<Item>> {
         let dir = self.dir(location)?;
         let mut names = vec![];
         let legacy = self.kind == Kind::Server && location == Location::Mods;
@@ -462,9 +565,15 @@ impl<'a> Store<'a> {
                 }
             }
         }
-        let ownership = self
-            .synced(location)?
+        let ledger = self.synced(location)?;
+        let imported = if self.kind == Kind::Client && location == Location::Mods {
+            crate::management::legacy::imports(self.root, &ledger, job)?
+        } else {
+            BTreeMap::new()
+        };
+        let ownership = ledger
             .keys()
+            .chain(imported.keys())
             .map(|v| v.to_ascii_lowercase())
             .collect::<std::collections::HashSet<_>>();
         let rows = job.map_files(names.len(), "Reading installed content", |i| {
@@ -482,7 +591,10 @@ impl<'a> Store<'a> {
                 return Ok(None);
             }
             let data: Value = read_or_default(&self.root.child(&self.manifest(location, name)?)?)?;
-            let digest = digest(&file, &path)?;
+            let digest = match imported.get(&file) {
+                Some(receipt) => receipt.digest.clone(),
+                None => digest(&file, &path)?,
+            };
             // A manual replacement can reuse a file name, but must not
             // inherit the previous binary's project or version.
             let data = if data["sha256"]
@@ -498,39 +610,23 @@ impl<'a> Store<'a> {
             } else {
                 Metadata::default()
             };
-            let value = |k: &str| data[k].as_str().filter(|s| !s.is_empty());
-            let title = value("name")
-                .unwrap_or(if info.name.is_empty() {
-                    name
-                } else {
-                    &info.name
-                })
-                .into();
-            let version = version::recorded(&data).unwrap_or(&info.version).into();
-            let managed = !ownership.is_empty() && ownership.contains(&name.to_ascii_lowercase());
-            Ok(Some(Item {
-                location,
-                file: name.into(),
-                sha256: digest,
-                matched: data["beforeManualMatch"].is_object(),
-                enabled: *folder != "mods_disabled" && file == name,
-                installation: Installation::read(
-                    &data,
-                    (*folder == "mods_disabled").then(|| file.clone()),
-                ),
-                name: title,
-                version,
-                managed,
-                project_id: value("projectId").unwrap_or_default().into(),
-                version_id: value("versionId").unwrap_or_default().into(),
-                info,
-                bytes: path.metadata()?.len(),
-            }))
+            let mut item =
+                Item::from_manifest(location, name, digest, info, path.metadata()?.len(), &data);
+            item.managed = (!ownership.is_empty()
+                && ownership.contains(&name.to_ascii_lowercase()))
+                || pack.is_some_and(|p| paired::owns(p, location, name));
+            item.enabled = *folder != "mods_disabled" && file == name;
+            item.installation.legacy_file = (*folder == "mods_disabled").then(|| file.clone());
+            #[cfg(feature = "desktop")]
+            item.locate_icon(self.root, || format!("{folder}/{file}"));
+            Ok(Some(item))
         })?;
         let mut items: Vec<_> = rows.into_iter().flatten().collect();
         items.sort_by_cached_key(|r| r.name.to_lowercase());
         Ok(items)
     }
+}
+impl paired::Writer<'_> {
     fn verify(&self, item: &Item) -> Result<String> {
         self.check_writable(item.location, &item.file)?;
         let old = self.verify_bytes(item)?;
@@ -548,6 +644,8 @@ impl<'a> Store<'a> {
         }
         Ok(old)
     }
+}
+impl Store<'_> {
     fn verify_bytes(&self, item: &Item) -> Result<String> {
         let name = self.rel(item)?;
         ensure!(
@@ -565,10 +663,14 @@ impl<'a> Store<'a> {
     pub fn edit_many(&self, items: &[Item], action: Edit, job: &Job) -> Result<()> {
         ensure!(!items.is_empty(), "Select at least one file");
         let mut batch = self.batch()?;
+        let writer = self.writer(job)?;
         for item in items {
             job.check()?;
-            let old = self.verify(item)?;
+            let old = writer.verify(item)?;
             if action == Edit::Toggle {
+                if !item.enabled && item.location == Location::Mods && writer.pack.is_some() {
+                    writer.check_identity(&primary(&self.root.child(&old)?)?)?;
+                }
                 let mut toggled = item.clone();
                 toggled.enabled = !toggled.enabled;
                 let new = self.rel(&toggled)?;
@@ -587,6 +689,8 @@ impl<'a> Store<'a> {
         }
         batch.commit(job)
     }
+}
+impl paired::Writer<'_> {
     fn add(
         &self,
         batch: &mut Batch,
@@ -595,13 +699,14 @@ impl<'a> Store<'a> {
         release: Option<&Release>,
         replace: Option<&Item>,
         enable: bool,
-    ) -> Result<()> {
+    ) -> Result<Item> {
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
             .context("Invalid filename")?;
         self.check_writable(location, name)?;
-        ensure!(path.metadata()?.len() <= 2 << 30, "File is too large");
+        let bytes = path.metadata()?.len();
+        ensure!(bytes <= 2 << 30, "File is too large");
         if let Some(ver) = release {
             ver.validate()?;
             ensure!(
@@ -638,7 +743,9 @@ impl<'a> Store<'a> {
             }
         }
         let info = if location.kind() == "mod" {
-            inspect_jar(path)?
+            let info = inspect_jar(path)?;
+            self.check_identity(&info)?;
+            info
         } else {
             archive::inspect(path, &Job::default())?;
             Metadata::default()
@@ -647,10 +754,16 @@ impl<'a> Store<'a> {
         let installed = replace
             .and_then(|old| old.installation.installed_at.as_deref())
             .unwrap_or(&now);
-        let mut meta = json!({"fileName":name,"name":info.name,"versionNumber":info.version,"source":"manual","sha256":sha256(path)?,
+        let digest = sha256(path)?;
+        let mut meta = json!({"fileName":name,"name":info.name,"versionNumber":info.version,"source":"manual","sha256":digest,
             "installedAt":installed, "lastUpdated":now});
         if let Some(version) = release {
-            apply_match(&mut meta, version);
+            let title = mod_title(&info).or_else(|| {
+                replace
+                    .filter(|item| item.project_id == version.project && item.name != item.file)
+                    .map(|item| item.name.as_str())
+            });
+            apply_match(&mut meta, version, title.or(Some(name)));
         }
         let manifest = self.manifest(location, name)?;
         if replace.is_none_or(|item| item.file != name) {
@@ -660,8 +773,15 @@ impl<'a> Store<'a> {
             );
         }
         batch.copy(&target, path)?;
-        batch.json(&manifest, &meta)
+        batch.json(&manifest, &meta)?;
+        let mut item = Item::from_manifest(location, name, digest, info, bytes, &meta);
+        item.enabled = enabled;
+        #[cfg(feature = "desktop")]
+        item.locate_icon(self.root, || target);
+        Ok(item)
     }
+}
+impl Store<'_> {
     pub fn import(
         &self,
         target: &[Location],
@@ -671,9 +791,10 @@ impl<'a> Store<'a> {
     ) -> Result<()> {
         ensure!(!target.is_empty(), "Select a location");
         let mut batch = self.batch()?;
+        let writer = self.writer(job)?;
         for location in target {
             job.check()?;
-            self.add(&mut batch, *location, path, release, None, false)?;
+            writer.add(&mut batch, *location, path, release, None, false)?;
         }
         batch.commit(job)
     }
@@ -722,6 +843,7 @@ impl<'a> Store<'a> {
     pub fn associate_many(&self, items: &[Item], release: &Release, job: &Job) -> Result<()> {
         ensure!(!items.is_empty(), "Select a file to match");
         let mut batch = self.batch()?;
+        let writer = self.writer(job)?;
         release.validate()?;
         for item in items {
             job.check()?;
@@ -729,7 +851,7 @@ impl<'a> Store<'a> {
                 // A match changes our manifest only. Never copy a replacement JAR.
                 self.verify_bytes(item)?;
             } else {
-                self.verify(item)?;
+                writer.verify(item)?;
             }
             ensure!(
                 release.kind == item.location.kind(),
@@ -764,7 +886,7 @@ impl<'a> Store<'a> {
                     .collect();
                 meta["beforeManualMatch"] = Value::Object(before);
             }
-            apply_match(&mut meta, release);
+            apply_match(&mut meta, release, Some(&item.name));
             meta["fileName"] = json!(item.file);
             meta["sha256"] = json!(item.sha256);
             batch.json(&name, &meta)?;
@@ -777,12 +899,13 @@ impl<'a> Store<'a> {
     pub fn reset_matches(&self, items: &[Item], job: &Job) -> Result<()> {
         ensure!(!items.is_empty(), "Select a file to reset");
         let mut batch = self.batch()?;
+        let writer = self.writer(job)?;
         for item in items {
             job.check()?;
             if self.kind == Kind::Server {
                 self.verify_bytes(item)?;
             } else {
-                self.verify(item)?;
+                writer.verify(item)?;
             }
             let name = self.manifest(item.location, &item.file)?;
             let mut data: Value = crate::storage::read_json(&self.root.child(&name)?)?;
@@ -812,21 +935,53 @@ impl<'a> Store<'a> {
     }
 }
 
-const MATCH_FIELDS: [&str; 6] = [
+const MATCH_FIELDS: [&str; 7] = [
     "source",
     "projectId",
     "versionId",
     "versionNumber",
     "name",
+    "releaseName",
     "datePublished",
 ];
 
-fn apply_match(data: &mut Value, version: &Release) {
+pub(crate) fn mod_title(info: &Metadata) -> Option<&str> {
+    let name = info.name.trim();
+    (!name.is_empty() && !name.chars().any(char::is_control)).then_some(name)
+}
+
+// Older native installs copied the Modrinth release label into "name".
+// Identify those records by their provenance, not by guessing which digits
+// belong to a title. Preserve names imported from the original launcher.
+fn release_as_name(data: &Value) -> bool {
+    data["source"] == "modrinth"
+        && data["name"].is_string()
+        && data["releaseName"].is_null()
+        && (data["name"] == data["versionNumber"]
+            || (data["datePublished"].is_string() && data["sha256"].is_string()))
+}
+
+pub(crate) fn shared_title(data: &Value, title: &str, file: &str) -> Value {
+    if !release_as_name(data) {
+        return data["name"].clone();
+    }
+    json!(if title.is_empty() { file } else { title })
+}
+
+fn apply_match(data: &mut Value, version: &Release, local_name: Option<&str>) {
     data["source"] = json!("modrinth");
     data["projectId"] = json!(version.project);
     data["versionId"] = json!(version.id);
     data["versionNumber"] = json!(version.number);
-    data["name"] = json!(version.name);
+    data["releaseName"] = json!(version.name);
+    let project_title = version.project_title.trim();
+    if version.kind != "mod" && !project_title.is_empty() {
+        data["name"] = json!(project_title);
+    } else if let Some(name) = local_name {
+        data["name"] = json!(name);
+    } else if version.kind != "mod" {
+        data["name"] = json!(version.name);
+    }
     data["datePublished"] = json!(version.published);
 }
 mod availability;
@@ -915,27 +1070,81 @@ pub fn updates(
     loader: &str,
     job: &Job,
 ) -> Result<Vec<(Item, Release)>> {
-    let ignored = ignored(root)?;
-    let mut results = vec![];
+    updates_with(root, items, job, |project, kind| {
+        pins::versions(web, items, project, kind, mc, loader)
+    })
+}
+
+fn scan_projects(items: &[Item]) -> BTreeMap<(&str, &str), Vec<usize>> {
+    let mut projects = BTreeMap::<_, Vec<usize>>::new();
     for (i, item) in items.iter().enumerate() {
-        job.check()?;
-        if item.managed || item.project_id.is_empty() {
-            continue;
-        }
-        job.report(
-            format!("Checking {}", item.name),
-            i as u64,
-            items.len() as u64,
-        );
-        let versions = catalog::versions(web, &item.project_id, item.location.kind(), mc, loader)?;
-        if let Some(first) = versions.first()
-            && first.id != item.version_id
-            && !ignored_update(&ignored, &item.file, &first.id, &first.number)
-        {
-            results.push((item.clone(), first.clone()));
+        if !item.managed && !item.project_id.is_empty() {
+            projects
+                .entry((item.project_id.as_str(), item.location.kind()))
+                .or_default()
+                .push(i);
         }
     }
-    Ok(results)
+    projects
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn project_count(items: &[Item]) -> u64 {
+    scan_projects(items).len() as u64
+}
+
+fn updates_with(
+    root: &Root,
+    items: &[Item],
+    job: &Job,
+    mut versions_for: impl FnMut(&str, &str) -> Result<Vec<Release>>,
+) -> Result<Vec<(Item, Release)>> {
+    let ignored = ignored(root)?;
+    let projects = scan_projects(items);
+    // Check both sides before grouping identical files into one visible row.
+    // Keep only version IDs and proposed releases, not entire changelogs.
+    let count = projects.len() as u64;
+    let mut offers = vec![None; items.len()];
+    let mut pins = pins::Pins::default();
+    for (i, ((project, kind), indices)) in projects.into_iter().enumerate() {
+        job.check()?;
+        job.catalog_step(
+            format!("Checking {}", items[indices[0]].name),
+            i as u64,
+            count,
+        );
+        let versions = versions_for(project, kind)?;
+        job.check()?;
+        let Some(first) = versions.first() else {
+            continue;
+        };
+        if kind == "mod" {
+            pins.history(project, &versions);
+        }
+        for index in indices {
+            let item = &items[index];
+            let current = versions.iter().find(|v| v.id == item.version_id);
+            let updating = first.id != item.version_id
+                && !ignored_update(&ignored, &item.file, &first.id, &first.number);
+            pins.observe(item, &versions, current, updating, &ignored);
+            if updating {
+                offers[index] = Some(first.clone());
+            }
+        }
+    }
+    pins.finish(items, &mut offers, job)?;
+    job.catalog_step("Checked for updates".into(), count, count);
+    Ok(rows::group(items)
+        .into_iter()
+        .filter_map(|row| {
+            let i = *row.members.iter().find(|&&i| offers[i].is_some())?;
+            let release = offers[i].take()?;
+            row.members
+                .iter()
+                .all(|&j| pins.allows(items[j].location, &release))
+                .then(|| (items[i].clone(), release))
+        })
+        .collect())
 }
 
 pub fn issues(items: &[Item], loader: &str) -> Vec<String> {
@@ -986,7 +1195,14 @@ pub struct Proposal {
     pub groups: Vec<Group>,
     pub optional: Vec<catalog::Dependency>,
     pub conflicts: Vec<String>,
+    /// Current copies explicitly reviewed for replacement. Only disabled
+    /// copies will be re-enabled.
+    pub(crate) dependency_replacements: Vec<Item>,
+    /// Recheck the bundled files which satisfied this plan before staging.
+    pub(crate) included_dependencies: Vec<Item>,
 }
+mod pins;
+mod review;
 impl Store<'_> {
     pub fn import_files(&self, target: &[Location], paths: &[PathBuf], job: &Job) -> Result<()> {
         ensure!(
@@ -994,6 +1210,7 @@ impl Store<'_> {
             "Choose files and an installation folder"
         );
         let mut batch = self.batch()?;
+        let writer = self.writer(job)?;
         for (index, file) in paths.iter().enumerate() {
             job.check()?;
             job.report(
@@ -1005,13 +1222,25 @@ impl Store<'_> {
                 paths.len() as u64,
             );
             for &location in target {
-                self.add(&mut batch, location, file, None, None, false)?;
+                writer.add(&mut batch, location, file, None, None, false)?;
             }
         }
         batch.commit(job)
     }
     pub fn propose(&self, web: &Web, request: &Request, job: &Job) -> Result<Proposal> {
-        self.propose_from(web, request, job, &mut std::collections::HashMap::new())
+        self.propose_scoped(web, request, job, |_, _| true)
+    }
+    pub(crate) fn propose_scoped(
+        &self,
+        web: &Web,
+        request: &Request,
+        job: &Job,
+        include: impl Fn(Location, &catalog::Dependency) -> bool,
+    ) -> Result<Proposal> {
+        let mut installed = std::collections::HashMap::new();
+        let mut plan = self.propose_from(web, request, job, &mut installed, &[], include)?;
+        plan.check_constraints(web, &installed, job)?;
+        Ok(plan)
     }
     fn propose_from(
         &self,
@@ -1019,19 +1248,26 @@ impl Store<'_> {
         request: &Request,
         job: &Job,
         installed: &mut std::collections::HashMap<Location, Vec<Item>>,
+        reviewed: &[Release],
+        include: impl Fn(Location, &catalog::Dependency) -> bool,
     ) -> Result<Proposal> {
         let mut result = Proposal::default();
-        let mut release = request.release.clone();
-        for selected in &request.optional {
-            let mut choice = selected.clone();
-            choice.dependency_type = "required".into();
-            release.dependencies.push(choice);
-        }
         for &location in &request.target {
+            let mut release = std::borrow::Cow::Borrowed(&request.release);
+            for selected in &request.optional {
+                if include(location, selected) {
+                    let mut choice = selected.clone();
+                    choice.dependency_type = "required".into();
+                    release.to_mut().dependencies.push(choice);
+                }
+            }
             let items = match installed.entry(location) {
                 std::collections::hash_map::Entry::Occupied(v) => v.into_mut(),
                 std::collections::hash_map::Entry::Vacant(v) => v.insert(self.list(location, job)?),
             };
+            if let Some(item) = self.included_artifact(items, &release, job)? {
+                anyhow::bail!("{} is already included by your host.", item.name);
+            }
             let replace = items
                 .iter()
                 .find(|item| item.project_id == release.project)
@@ -1052,12 +1288,38 @@ impl Store<'_> {
                 .map(|item| (item.project_id.clone(), item.version_id.clone()))
                 .collect::<Vec<_>>();
             let deps = if release.kind == "mod" {
-                catalog::dependencies(web, &release, &present, &request.mc, &request.loader, job)?
+                let mut included = |release: &Release| {
+                    let Some(item) = self.included_artifact(items, release, job)? else {
+                        return Ok(false);
+                    };
+                    result.included_dependencies.push(item.clone());
+                    Ok(true)
+                };
+                let existing = if self.kind == Kind::Client && items.iter().any(|i| i.managed) {
+                    catalog::Installed::WithPack(&present, &mut included)
+                } else {
+                    catalog::Installed::Review(&present)
+                };
+                catalog::dependencies_for(
+                    web,
+                    &[&release],
+                    reviewed,
+                    existing,
+                    &request.mc,
+                    &request.loader,
+                    job,
+                )?
             } else {
                 catalog::Dependencies::default()
             };
             result.conflicts.extend(deps.conflicts);
             for dep in deps.optional {
+                if present.iter().any(|(project, version)| {
+                    dep.project_id.as_ref() == Some(project)
+                        || (!version.is_empty() && dep.version_id.as_ref() == Some(version))
+                }) {
+                    continue;
+                }
                 if !result.optional.iter().any(|existing| {
                     existing.project_id == dep.project_id && existing.version_id == dep.version_id
                 }) {
@@ -1066,29 +1328,35 @@ impl Store<'_> {
             }
             let mut files = vec![request.release.clone()];
             files.extend(deps.required);
-            for file in &files {
-                if let Some(other) = items.iter().find(|item| {
-                    item.project_id != release.project
-                        && (item.file.eq_ignore_ascii_case(&file.file)
-                            || item.project_id == file.project)
-                }) {
-                    result.conflicts.push(format!(
-                        "{} is already installed in {}",
-                        other.file,
-                        location.title()
-                    ));
-                }
-            }
-            result.groups.push(Group {
-                location,
-                files,
-                replace,
-            });
+            result.review_group(
+                Group {
+                    location,
+                    files,
+                    replace,
+                },
+                items,
+            );
         }
         ensure!(
             !result.groups.is_empty(),
             "This release is already installed"
         );
+        // Optional projects are suggestions, not instructions to mirror the
+        // other side. A later group must not add back an installed suggestion.
+        result.optional.retain(|dep| {
+            !request
+                .target
+                .iter()
+                .filter_map(|side| installed.get(side))
+                .flatten()
+                .any(|item| item.matches_dependency(dep))
+                && (request.optional.iter().any(|selected| {
+                    selected.project_id == dep.project_id && selected.version_id == dep.version_id
+                }) || !result.groups.iter().flat_map(|g| &g.files).any(|file| {
+                    dep.project_id.as_ref() == Some(&file.project)
+                        || dep.pin() == Some(file.id.as_str())
+                }))
+        });
         Ok(result)
     }
     /// Plan all updates against the same directory snapshots. Identical
@@ -1097,10 +1365,21 @@ impl Store<'_> {
         let mut installed = std::collections::HashMap::new();
         let mut combined = Proposal::default();
         let mut projects = std::collections::HashMap::new();
+        let mut reviewed = requests
+            .iter()
+            .map(|r| r.release.clone())
+            .collect::<Vec<_>>();
         for request in requests {
             job.check()?;
-            let plan = self.propose_from(web, request, job, &mut installed)?;
+            let plan =
+                self.propose_from(web, request, job, &mut installed, &reviewed, |_, _| true)?;
             combined.conflicts.extend(plan.conflicts);
+            combined
+                .included_dependencies
+                .extend(plan.included_dependencies);
+            for item in plan.dependency_replacements {
+                combined.include_replacement(item);
+            }
             for mut group in plan.groups {
                 let primary = &group.files[0];
                 let key = (group.location, primary.project.clone());
@@ -1126,16 +1405,16 @@ impl Store<'_> {
                         true
                     }
                 });
+                reviewed.extend(group.files.iter().skip(1).cloned());
                 combined.groups.push(group);
             }
         }
         ensure!(!combined.groups.is_empty(), "No files to update");
+        combined.check_constraints(web, &installed, job)?;
         Ok(combined)
     }
     pub fn apply(&self, web: &Web, proposal: &Proposal, job: &Job) -> Result<()> {
-        let mut batch = self.batch()?;
-        self.stage(web, proposal, &mut batch, job)?;
-        batch.commit(job)
+        self.apply_with(web, proposal, job, false, |_, _| {})
     }
 
     pub(crate) fn stage(
@@ -1145,7 +1424,7 @@ impl Store<'_> {
         batch: &mut Batch,
         job: &Job,
     ) -> Result<()> {
-        self.stage_plan(web, proposal, batch, job, false)
+        self.stage_plan(web, proposal, batch, job, false, |_, _| {})
     }
 
     pub(crate) fn enable_and_update(
@@ -1154,18 +1433,52 @@ impl Store<'_> {
         proposal: &Proposal,
         job: &Job,
     ) -> Result<()> {
+        self.apply_with(web, proposal, job, true, |_, _| {})
+    }
+
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn apply_review(
+        &self,
+        web: &Web,
+        proposal: &Proposal,
+        job: &Job,
+        enable: bool,
+    ) -> Result<Vec<FileChange>> {
+        let mut changes = Vec::new();
+        self.apply_with(web, proposal, job, enable, |old, installed| {
+            changes.push(FileChange {
+                previous: old.cloned(),
+                installed,
+            });
+        })?;
+        Ok(changes)
+    }
+
+    fn apply_with(
+        &self,
+        web: &Web,
+        proposal: &Proposal,
+        job: &Job,
+        enable: bool,
+        record: impl FnMut(Option<&Item>, Item),
+    ) -> Result<()> {
         ensure!(
-            self.kind == Kind::Server
-                && proposal.groups.iter().all(|g| g
-                    .replace
-                    .as_ref()
-                    .is_some_and(|item| !item.enabled)
-                    && g.location.kind() == "mod"),
+            !enable
+                || self.kind == Kind::Server
+                    && proposal.groups.iter().all(|g| g
+                        .replace
+                        .as_ref()
+                        .is_some_and(|item| !item.enabled)
+                        && g.location.kind() == "mod"),
             "Disabled mod changed. Refresh and try again."
         );
         let mut batch = self.batch()?;
-        self.stage_plan(web, proposal, &mut batch, job, true)?;
-        batch.commit(job)
+        self.stage_plan(web, proposal, &mut batch, job, enable, record)?;
+        batch.commit(job)?;
+        for file in proposal.groups.iter().flat_map(|g| &g.files) {
+            web.requirements.remember(file);
+        }
+        Ok(())
     }
 
     fn stage_plan(
@@ -1175,6 +1488,7 @@ impl Store<'_> {
         batch: &mut Batch,
         job: &Job,
         enable: bool,
+        mut record: impl FnMut(Option<&Item>, Item),
     ) -> Result<()> {
         ensure!(
             proposal.conflicts.is_empty() && !proposal.groups.is_empty(),
@@ -1182,41 +1496,47 @@ impl Store<'_> {
         );
         let temp = tempfile::tempdir()?;
         let stage = Root::open(temp.path())?;
+        let writer = self.writer(job)?;
+        for item in &proposal.included_dependencies {
+            job.check()?;
+            self.verify_bytes(item)?;
+        }
         let mut files = vec![];
         for group in &proposal.groups {
             ensure!(!group.files.is_empty(), "Empty installation plan");
             for version in &group.files {
                 version.validate()?;
-                self.check_writable(group.location, &version.file)?;
+                writer.check_writable(group.location, &version.file)?;
                 files.push((version.file.clone(), version.artifact.clone()));
             }
         }
         web.download_many(&stage, &files, job)?;
+        let mut changes = Vec::new();
         for group in &proposal.groups {
             for (i, version) in group.files.iter().enumerate() {
                 job.check()?;
-                self.add(
+                let dep = proposal.dependency_replacement(group.location, &version.project);
+                let old = if i == 0 { group.replace.as_ref() } else { dep };
+                if let Some(item) = old {
+                    self.confirm_replacement(item)?;
+                }
+                let activate = enable || dep.is_some_and(|old| !old.enabled);
+                let installed = writer.add(
                     batch,
                     group.location,
                     &stage.child(&version.file)?,
                     Some(version),
-                    if i == 0 { group.replace.as_ref() } else { None },
-                    enable,
+                    old,
+                    activate,
                 )?;
+                record(old, installed);
+                if let Some(old) = old.filter(|item| !item.enabled) {
+                    changes.push((group.location, old.file.as_str(), false));
+                    changes.push((group.location, version.file.as_str(), !activate));
+                }
             }
         }
         if self.kind == Kind::Server {
-            let changes = proposal
-                .groups
-                .iter()
-                .filter_map(|group| {
-                    let old = group.replace.as_ref().filter(|item| !item.enabled)?;
-                    Some([
-                        (group.location, old.file.as_str(), false),
-                        (group.location, group.files[0].file.as_str(), !enable),
-                    ])
-                })
-                .flatten();
             self.stage_disabled_changes(batch, changes)?;
         }
         Ok(())
@@ -1237,7 +1557,7 @@ pub(crate) use copies::{Copies, Inventory};
 pub mod compatibility;
 pub(crate) mod dependencies;
 #[cfg(test)]
-mod fixtures;
+pub(crate) mod fixtures;
 pub(crate) mod rows;
 
 pub fn categories(profile: &Root) -> Result<BTreeMap<String, bool>> {
@@ -1271,7 +1591,7 @@ impl Store<'_> {
         category: &str,
         job: &Job,
     ) -> Result<()> {
-        self.check_writable(Location::Mods, file)?;
+        self.writer(job)?.check_writable(Location::Mods, file)?;
         let targets = match category {
             "server-only" => vec![(Location::Mods, true)],
             "client-only" => vec![(Location::Shared, true)],

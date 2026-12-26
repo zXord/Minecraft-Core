@@ -9,12 +9,13 @@ use crate::{
     storage::fingerprint,
 };
 use serde_json::Value;
+mod available;
 mod console;
 mod dashboard;
 mod invites;
 mod players;
 mod settings;
-pub(super) use settings::VersionChoices;
+pub(super) use available::{Catalog, VersionChoices};
 
 struct InviteState {
     checked: Instant,
@@ -28,6 +29,7 @@ pub(super) struct ServerView {
     pub config: Server,
     pub pending: content::Pending,
     pub managed: bool,
+    pub pack_watch: Option<crate::packs::notices::Watch>,
     pack_label: Option<String>,
     props: Properties,
     stamp: Option<String>,
@@ -37,6 +39,7 @@ pub(super) struct ServerView {
     copied: Option<Instant>,
     maintenance: bool,
     version_notice: Option<String>,
+    manual_check: Option<available::Key>,
     issues: Vec<String>,
     pub invite_settings: bool,
     accepted: bool,
@@ -65,17 +68,24 @@ impl ServerView {
         let root = item.root()?;
         let managed = std::mem::replace(&mut self.managed, true);
         self.pack_label = None;
+        self.pack_watch = None;
         let header = crate::packs::state::active_server_header(&root)?;
         self.managed = header.is_some();
         self.pack_label = header.as_ref().and_then(pack_label);
+        self.pack_watch = header
+            .as_ref()
+            .and_then(|value| crate::packs::notices::Watch::from_header(&item.id, value));
         let next = Server::load(&root)?;
+        // Port, RAM and backup edits also increment the settings revision.
+        // Content refreshes validate each actual row in Pending::adopt_updates.
         if managed != self.managed
             || next.version != self.config.version
             || next.loader != self.config.loader
             || next.loader_version != self.config.loader_version
-            || next.content_revision != self.config.content_revision
         {
             self.pending = Default::default();
+            self.manual_check = None;
+            self.version_notice = None;
         }
         self.config = next;
         self.dashboard_dirty = false;

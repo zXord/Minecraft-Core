@@ -5,6 +5,24 @@ use std::{cell::RefCell, collections::VecDeque};
 
 const ID: &str = CLIENT_ID;
 const ACCOUNT: &str = "ea953eb9938a4d1cb99d87957c4ac77a";
+
+#[test]
+fn skin_face_comes_only_from_the_verified_active_texture() {
+    let hash = "ce".repeat(32);
+    let link = format!("https://textures.minecraft.net/texture/{hash}");
+    let skin = |url: &str| {
+        active_skin(&json!({"skins":[
+        {"state":"INACTIVE","url":"https://textures.minecraft.net/texture/invalid"},
+        {"state":"ACTIVE","url":url}]}))
+    };
+    assert_eq!(skin(&link), Some(hash.clone()));
+    assert_eq!(skin(&link.replace("https:", "http:")), Some(hash));
+    assert!(skin(&link.replace(".net/", ".net.example.org/")).is_none());
+    assert!(skin(&format!("{link}?unexpected")).is_none());
+    assert!(skin("data:image/png,no").is_none());
+    assert!(active_skin(&json!({"skins":[{"state":"INACTIVE","url":link}]})).is_none());
+    assert!(active_skin(&json!({})).is_none());
+}
 struct Scenario {
     http: Client,
     remaining: RefCell<VecDeque<(&'static str, Value)>>,
@@ -108,10 +126,65 @@ fn exchange_steps(id: &'static str) -> Vec<(&'static str, Value)> {
             json!({"access_token":"test-game","expires_in":86400}),
         ),
         ("ownership", json!({"items":[{"name":"game_minecraft"}]})),
-        ("profile", json!({"id":id,"name":"TestPlayer"})),
+        (
+            "profile",
+            json!({"id":id,"name":"TestPlayer","skins":[{"state":"ACTIVE","url":format!("https://textures.minecraft.net/texture/{}","ca".repeat(32))}]}),
+        ),
     ]
 }
 mod browser;
+
+#[cfg(feature = "desktop")]
+#[test]
+fn saved_login_stalled_request_is_cancellable_and_records_only_stage_timing() -> Result<()> {
+    use std::{io::Read, net::TcpListener, sync::mpsc, thread, time::Instant};
+    crate::net::tls_provider();
+    let http = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/private-marker", listener.local_addr()?);
+    let (connected, ready) = mpsc::channel();
+    let (stop, wait) = mpsc::channel();
+    let server = thread::spawn(move || -> Result<()> {
+        let (mut socket, _) = listener.accept()?;
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        assert_ne!(socket.read(&mut [0; 2048])?, 0);
+        connected.send(())?;
+        let _ = wait.recv_timeout(Duration::from_secs(4));
+        Ok(())
+    });
+    let job = Job::observed();
+    let work = job.clone();
+    let request = thread::spawn(move || {
+        stage(&work, "Microsoft", "refresh");
+        http.fetch(
+            http.post(url).bearer_auth("sample-credential"),
+            &work,
+            "Checking session",
+        )
+    });
+    ready.recv_timeout(Duration::from_secs(3))?;
+    let started = Instant::now();
+    assert!(job.request_cancel());
+    let result = request.join().unwrap();
+    let _ = stop.send(());
+    server.join().unwrap()?;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(
+        result
+            .unwrap_err()
+            .root_cause()
+            .to_string()
+            .contains("cancelled")
+    );
+    let facts = job.facts();
+    assert!(facts.get("microsoftRefreshMs").is_some_and(Value::is_u64));
+    let info = serde_json::to_string(&facts)?;
+    assert!(!info.contains("private-marker") && !info.contains("sample-credential"));
+    Ok(())
+}
 
 #[test]
 fn only_minecraft_exchange_denials_report_a_fixed_private_reason() -> Result<()> {
@@ -238,6 +311,7 @@ fn refresh_persists_only_the_original_account_and_survives_a_missing_replacement
         assert!(flow.remaining.borrow().is_empty());
         let stored = Account::load(&root, "guest")?.unwrap();
         assert_eq!(stored.login.uuid, Uuid::parse_str(ACCOUNT)?);
+        assert_eq!(stored.skin, Some("ca".repeat(32)));
         assert_eq!(stored.refresh_token, "test-refresh");
         assert_eq!(stored.due(Utc::now().timestamp()), !success);
     }
@@ -265,7 +339,7 @@ fn a_current_login_rechecks_ownership_and_cannot_change_players() -> Result<()> 
             ("ownership", json!({"items":[{"name":"product_minecraft"}]})),
             (
                 "profile",
-                json!({"id":uuid.simple().to_string(),"name":"NewName"}),
+                json!({"id":uuid.simple().to_string(),"name":"NewName","skins":[{"state":"ACTIVE","url":format!("https://textures.minecraft.net/texture/{}","fe".repeat(32))}]}),
             ),
         ])?;
         assert_eq!(
@@ -278,6 +352,7 @@ fn a_current_login_rechecks_ownership_and_cannot_change_players() -> Result<()> 
         let stored = Account::load(&root, "play")?.unwrap();
         assert_eq!(stored.login.uuid, id);
         assert_eq!(stored.login.name, if ok { "NewName" } else { "TestPlayer" });
+        assert_eq!(stored.skin, ok.then(|| "fe".repeat(32)));
     }
     Ok(())
 }

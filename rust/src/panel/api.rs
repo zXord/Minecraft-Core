@@ -46,6 +46,7 @@ pub(super) fn status(service: &Service, id: &str) -> Value {
     json!({"success":true,"id":id,"instanceId":id,"isRunning":snap.state.active(),"status":snap.state.label(),"players":snap.players,
         "uptimeMs":snap.uptime().as_millis(),"uptime":snap.elapsed_label(),"cpuPct":snap.cpu,"memUsedMB":snap.memory/(1<<20),"playerCount":snap.players.len(),"pid":snap.pid,
         "shutdownFailed": snap.shutdown_failed,
+        "serverFailure": snap.server_failure.as_ref().map(|f| f.summary()),
         "managementRunning":service.hub.hosting(id),"connectedClients":service.hub.peers(id)})
 }
 pub(super) fn text<'a>(data: &'a Value, key: &str) -> Result<&'a str> {
@@ -397,6 +398,7 @@ fn save_clock(
     } else {
         schedule.enabled = yes(data, "enabled", schedule.enabled)?;
         schedule.run_on_launch = yes(data, "runOnLaunch", schedule.run_on_launch)?;
+        schedule.only_after_play = yes(data, "onlyAfterPlay", schedule.only_after_play)?;
         schedule.scope = scope(data, schedule.scope)?;
         schedule.frequency = number(data, "frequency", schedule.frequency)?;
         schedule.retention_count = number(data, "retentionCount", schedule.retention_count)?;
@@ -637,7 +639,7 @@ pub(super) fn mutate(
             check_revision(data, &cfg)?;
             let (clock, _) = Schedule::resolve(&service.hub.profile, &root, &cfg)?;
             let policy = retention(data, &clock)?;
-            let inventory = backup::list(&root)?;
+            let inventory = backup::list_with_job(&root, job)?;
             let expired = policy.preview(&inventory, chrono::Local::now().timestamp_millis())?;
             let dry = yes(data, "dryRun", true)?;
             if let Some(review) = data["review"].as_str() {
@@ -936,6 +938,19 @@ pub(super) fn install_review(
         &request.loader,
         &request.optional,
         groups,
+        plan.dependency_replacements
+            .iter()
+            .map(|v| {
+                (
+                    v.location.title(),
+                    &v.project_id,
+                    &v.version_id,
+                    &v.file,
+                    &v.sha256,
+                    v.enabled,
+                )
+            })
+            .collect::<Vec<_>>(),
         &plan.optional,
         &plan.conflicts,
     );

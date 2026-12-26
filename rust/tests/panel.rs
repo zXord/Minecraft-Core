@@ -288,6 +288,7 @@ fn visible_instance_only_browser_actions_are_pinned_and_require_proof_of_origin(
             "backups",
             &[
                 "Backup Automation",
+                "Only after player activity",
                 "Back up now",
                 "Retention Policies",
                 "No backups yet",
@@ -433,6 +434,21 @@ fn visible_instance_only_browser_actions_are_pinned_and_require_proof_of_origin(
     );
     fs::remove_file(local_jar)?;
     sharing(true, Server::load(&game)?.content_revision)?.error_for_status()?;
+    for active in [false, true] {
+        write("/api/backups/automation")
+            .json(&json!({"instanceId":item.id, "onlyAfterPlay":active}))
+            .send()?
+            .error_for_status()?;
+        let clock = get("/api/backups/automation")
+            .send()?
+            .error_for_status()?
+            .json::<Value>()?;
+        assert_eq!(clock["settings"]["onlyAfterPlay"], active);
+        assert_eq!(
+            minecraft_core::schedule::Schedule::read(&Server::load(&game)?)?.only_after_play,
+            active
+        );
+    }
     let policy = json!({"sizeRetentionEnabled":false,"maxSizeValue":7,"maxSizeUnit":"TB",
         "ageRetentionEnabled":true,"maxAgeValue":3,"maxAgeUnit":"weeks",
         "countRetentionEnabled":true,"maxCountValue":4});
@@ -629,8 +645,19 @@ fn visible_instance_only_browser_actions_are_pinned_and_require_proof_of_origin(
         game.child("mods/x.jar.disabled")?.is_file()
             && game.child("client/mods/x.jar.disabled")?.is_file()
     );
+    let z = game.child("mods/z.jar")?;
+    fs::write(&z, b"enabled")?;
+    let mixed = table()?;
+    let (active, disabled) = mixed
+        .split_once("Disabled mods (1)")
+        .expect("No separate disabled section");
+    assert!(active.contains("title='z.jar'") && !active.contains("title='x.jar'"));
+    assert!(disabled.contains("title='x.jar'") && !disabled.contains("title='z.jar'"));
+    fs::remove_file(z)?;
+    assert!(table()?.contains("Disabled mods (1)"));
     edit(&table()?, "mods/enable-selected")?.error_for_status()?;
     assert!(game.child("mods/x.jar")?.is_file() && twin.is_file());
+    assert!(!table()?.contains("Disabled mods ("));
     fs::remove_file(twin)?;
     let updates = get(&format!("/ui?instanceId={}&tab=mods&updates=true", item.id))
         .send()?

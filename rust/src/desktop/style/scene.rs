@@ -7,14 +7,12 @@ pub mod motion;
 pub mod sky;
 
 const ART: &[u8] = include_bytes!("../../../assets/alpenglow.png");
-const LEAF: &[u8] = include_bytes!("../../../assets/profile-leaf.png");
 
 #[derive(Clone)]
 struct Scene {
     sky: sky::View,
     shade: TextureHandle,
     header: TextureHandle,
-    leaf: TextureHandle,
 }
 fn key() -> egui::Id {
     egui::Id::new("alpenglow")
@@ -43,10 +41,6 @@ fn current(ctx: &Context, now: Option<sky::Moment>) -> Scene {
         }
         return scene;
     }
-    let leaf = image::load_from_memory(LEAF)
-        .expect("profile image")
-        .thumbnail(96, 96)
-        .into_rgba8();
     // A tiny feathered mask also works on the software renderer's fast
     // rectangle path, which can flatten gradients made of adjacent triangles.
     let shade = image::RgbaImage::from_fn(96, 64, |x, y| {
@@ -64,7 +58,6 @@ fn current(ctx: &Context, now: Option<sky::Moment>) -> Scene {
         header: upload(ctx, "Title bar shade", &header),
         sky: sky::View::build(ctx, now.unwrap_or(sky::Moment::Still), None),
         shade: upload(ctx, "Shade", &shade),
-        leaf: upload(ctx, "Profile", &leaf),
     };
     ctx.data_mut(|d| d.insert_temp(key(), scene.clone()));
     scene
@@ -113,15 +106,13 @@ pub fn current_moment(ctx: &Context) -> sky::Moment {
 pub fn preview(ui: &Ui, rect: Rect, frame: motion::Frame) {
     load(ui.ctx()).paint(ui, rect, frame, false);
 }
-pub fn avatar(ui: &Ui, r: Rect) {
-    glass(ui, r, 8);
-    let leaf = load(ui.ctx()).leaf;
-    ui.painter().image(
-        leaf.id(),
-        r.shrink(r.width() * 0.055),
-        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-        WHITE,
-    );
+pub fn avatar(ui: &Ui, r: Rect, player: Option<(uuid::Uuid, Option<&str>)>) {
+    if let Some((id, skin)) = player
+        && media::player_face(ui, r.shrink(r.width() * 0.095), id, skin)
+    {
+        return;
+    }
+    glyph(ui, r.center(), Icon::UserRound, r.width() * 0.64, WHITE);
 }
 pub fn glass(ui: &Ui, r: Rect, radius: u8) {
     if ui.is_rect_visible(r) {
@@ -259,9 +250,16 @@ pub fn stage(ui: &mut Ui, width: f32, height: f32) -> Rect {
 
 pub struct WorldInfo<'a> {
     pub icon: Icon,
+    pub title_help: Option<&'a str>,
     pub version: &'a str,
     pub state: &'a str,
     pub good: bool,
+}
+
+pub(in crate::desktop) fn world_width(ui: &Ui, caption: &str) -> f32 {
+    let s = scale(ui);
+    let version = width(ui, caption, medium(25. * s));
+    (version + 330. * s).clamp(598. * s, 746. * s).max(419.)
 }
 
 /// Use the same layout on the player and host home screens. Reserve a
@@ -276,8 +274,7 @@ pub fn world(
     info: WorldInfo<'_>,
 ) -> Rect {
     let s = scale(ui);
-    let version = width(ui, info.version, medium(25. * s));
-    let sheet = (version + 330. * s).clamp(598. * s, 746. * s).max(419.);
+    let sheet = world_width(ui, info.version);
     let mut r = stage(ui, (920. * s).max(sheet), 415. * s + extra);
     r = r.translate(vec2(
         0.,
@@ -304,9 +301,9 @@ pub fn world(
         glyph(ui, dot, Icon::Gamepad2, 38. * s, WHITE);
     }
     truncate(ui, caption, status, font, WHITE, Align::Min);
-    if width(ui, title_text, display(105. * s)) > r.width() {
+    if info.title_help.is_some() || width(ui, title_text, display(105. * s)) > r.width() {
         ui.interact(title_r, ui.id().with("world-name"), egui::Sense::hover())
-            .on_hover_text(title_text);
+            .on_hover_text(info.title_help.unwrap_or(title_text));
     }
     let pane = at(
         r.left(),
@@ -496,6 +493,25 @@ pub fn back(ui: &mut Ui, r: Rect, label: &str, enabled: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_face_leaves_the_landscape_visible_around_it() {
+        let ctx = Context::default();
+        let player = uuid::Uuid::new_v4();
+        media::sample_face(&ctx, player);
+        let slot = Rect::from_min_size(pos2(12., 12.), vec2(43., 43.));
+        let frame = ctx.run(Default::default(), |ctx| {
+            let ui = Ui::new(ctx.clone(), egui::Id::new("avatar"), Default::default());
+            avatar(&ui, slot, Some((player, None)));
+        });
+        let mut painted = Rect::NOTHING;
+        for shape in frame.shapes {
+            painted = painted.union(shape.shape.visual_bounding_rect());
+        }
+        assert!(painted.contains(slot.center()) && painted.width() >= 32.);
+        assert!(slot.shrink(2.).contains_rect(painted), "{painted:?}");
+    }
+
     #[test]
     fn the_panel_samples_the_same_region_of_the_landscape_as_the_canvas() {
         for dims in [vec2(1200., 800.), vec2(800., 1200.), vec2(2560., 1080.)] {

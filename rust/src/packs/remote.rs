@@ -533,6 +533,36 @@ fn download(web: &Web, assets: &[Asset], side: Kind, job: &Job) -> Result<(Bundl
         });
     }
     let hash = hex::encode(Sha256::digest(serde_json::to_vec(&parts)?));
+    if side == Kind::Client && assets.len() == 1 {
+        if let Some(key) = &first.artifact.sha512 {
+            // The cache is optional. A read-only cache cannot invalidate
+            // a provider download which already passed all integrity checks.
+            let _ = super::companion::remember_archive(
+                &web.profile,
+                &bundle.sha256,
+                &key.to_ascii_lowercase(),
+            );
+        } else if first.artifact.sha256.is_none() {
+            // Some releases do not supply a SHA-256. Preserve this exact
+            // inspected copy for the host before the temporary file goes away.
+            let pinned = crate::net::Artifact {
+                sha256: Some(bundle.sha256.clone()),
+                size: first.artifact.size,
+                ..Default::default()
+            };
+            let target = web
+                .profile
+                .child(&format!("cache/objects/{}", bundle.sha256))?;
+            if !target.try_exists()? {
+                let _ = pinned.store(
+                    std::fs::File::open(stage.child(&first.file)?)?,
+                    &target,
+                    job,
+                );
+                job.check()?;
+            }
+        }
+    }
     #[cfg(feature = "desktop")]
     let bundle = {
         let mut inspected = bundle;

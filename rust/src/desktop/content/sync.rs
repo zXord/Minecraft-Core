@@ -3,6 +3,43 @@
 use super::*;
 use crate::management::Session;
 
+#[test]
+#[ignore = "Set MC_QA_PAIRED_FOLDER to an installed paired client. Only reads its content inventory."]
+fn paired_library_inventory_read_only() -> Result<()> {
+    let path = std::env::var_os("MC_QA_PAIRED_FOLDER").context("Set MC_QA_PAIRED_FOLDER")?;
+    let root = Root::open(std::path::Path::new(&path))?;
+    let job = Job::default();
+    for location in [Location::Mods, Location::Shaders, Location::Resources] {
+        let start = Instant::now();
+        let listing = Listing::paired(&root, location, &job)?;
+        let count = listing.items.len();
+        let included = listing.items.iter().filter(|i| i.managed).count();
+        let personal = count - included;
+        ensure!(listing.items.iter().all(|i| i.location == location));
+        eprintln!(
+            "{} | {count} files | {included} included | {personal} personal | {:.2?}",
+            location.title(),
+            start.elapsed()
+        );
+        let start = Instant::now();
+        let verified = Store::new(&root, Kind::Client).list(location, &job)?;
+        ensure!(
+            verified.len() == count
+                && listing
+                    .items
+                    .iter()
+                    .zip(verified)
+                    .all(|(row, actual)| row.file == actual.file
+                        && row.name == actual.name
+                        && row.managed == actual.managed
+                        && row.sha256 == actual.sha256),
+            "This client differs from its pack receipt"
+        );
+        eprintln!("Full digest comparison passed in {:.2?}", start.elapsed());
+    }
+    Ok(())
+}
+
 pub(in crate::desktop) struct Snapshot {
     pub(super) data: Listing,
     location: Location,
@@ -56,6 +93,48 @@ impl Offers {
 }
 
 impl Listing {
+    /// A paired player's personal files live entirely on this PC. A host
+    /// request would delay opening each tab and can discard a valid session.
+    /// Host status and the launch check still validate the required pack.
+    pub(super) fn paired(root: &Root, location: Location, job: &Job) -> Result<Self> {
+        let mut data = Self::settings(root, Kind::Client)?;
+        data.read_client_files(root, location, job)?;
+        ensure!(
+            data.managed && data.rt.is_some(),
+            "The client pack changed. Reopen this profile."
+        );
+        Ok(data)
+    }
+
+    fn read_client_files(&mut self, root: &Root, location: Location, job: &Job) -> Result<()> {
+        let pack = state::read(root, Kind::Client)?;
+        if let Some(installed) = &pack {
+            self.rt = Some(installed.runtime.clone());
+        }
+        // Display the installed identity for locked entries. Selecting a tab
+        // does not need to hash all of the pack's ZIPs and JARs. Play, repair,
+        // dependency matching and writes still validate actual files.
+        let display_digest = |file: &str, path: &std::path::Path| {
+            let key = format!("{}/{}", location.folder(), file.to_lowercase());
+            if let Some(owned) = pack.as_ref().and_then(|p| p.entries.get(&key))
+                && !owned.preserve
+                && !owned.seed
+                && path.metadata()?.len() == owned.bytes
+            {
+                return Ok(owned.hash.clone());
+            }
+            crate::storage::sha256(path)
+        };
+        self.items = Store::new(root, Kind::Client).list_for_pack(
+            location,
+            job,
+            display_digest,
+            pack.as_ref(),
+        )?;
+        self.index();
+        Ok(())
+    }
+
     pub(super) fn local(root: &Root, kind: Kind, location: Location, job: &Job) -> Result<Self> {
         Ok(Self {
             items: Store::new(root, kind).list(location, job)?,
@@ -97,7 +176,7 @@ impl Snapshot {
                 if let Err(error) = other {
                     data.unavailable = Some(crate::diagnostics::scrub(&format!("{error:#}")));
                 }
-                data.items = Store::new(root, Kind::Client).list(location, job)?;
+                data.read_client_files(root, location, job)?;
             }
         }
         data.issues = mods::issues(
@@ -190,13 +269,61 @@ impl Desktop {
                 self.log(format!("Failed to connect to server: {error}"), true);
             }
         }
+        if background
+            && self.content.update_scan.is_some()
+            && !self.content.data.same_update_input(&snapshot.data)
+        {
+            self.content.update_scan = None;
+            self.content.checked_at = None;
+        }
         if background && self.content.data.rt != snapshot.data.rt {
             self.content.updates = None;
             self.content.local_versions.clear();
+            self.friend.asset_updates = Default::default();
             self.reset_client_checks();
         }
         self.content.data = snapshot.data;
+        if let Err(e) = self.adopt_updates() {
+            self.record(&e.to_string(), crate::diagnostics::Level::Debug);
+        }
     }
+}
+
+#[test]
+fn a_refresh_drops_an_unfinished_catalog_scan_only_if_its_files_changed() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = Root::open(tmp.path())?;
+    let mut app = Desktop::open(root.dir("profile")?.path(), &Context::default())?;
+    let game = root.dir("game")?;
+    app.register(Instance::new(Kind::Client, "Player", game.path())?)?;
+    app.page = Page::Mods;
+    app.content.location = Location::Shaders;
+    let file = game.dir("shaderpacks")?.child("a.zip")?;
+    std::fs::write(&file, b"old")?;
+    let read = || Listing::local(&game, Kind::Client, Location::Shaders, &Job::default());
+    app.content.checked = true;
+    app.content.data = read()?;
+    let job = Job::default();
+    let (_sender, result) = mpsc::channel();
+    app.content.update_scan = Some(super::checks::Scan {
+        job: job.clone(),
+        result,
+    });
+    for (bytes, same) in [(b"old", true), (b"new", false)] {
+        std::fs::write(&file, bytes)?;
+        app.apply_sync(
+            Snapshot {
+                data: read()?,
+                location: Location::Shaders,
+                local_pack: false,
+                peer: None,
+            },
+            true,
+        );
+        assert_eq!(app.content.update_scan.is_some(), same);
+        assert_eq!(job.check().is_ok(), same);
+    }
+    Ok(())
 }
 
 #[test]

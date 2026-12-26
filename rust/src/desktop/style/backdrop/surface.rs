@@ -114,25 +114,42 @@ fn axis(n: usize, src: usize, start: f32, end: f32) -> impl Iterator<Item = (usi
 fn resize(src: &ColorImage, uv: Rect, [w, h]: [usize; 2], dst: &mut [[u8; 4]]) {
     let [sw, sh] = src.size;
     let columns: Vec<_> = axis(w, sw, uv.left(), uv.right()).collect();
-    let mut line = vec![0; sw];
-    let rows = axis(h, sh, uv.top(), uv.bottom());
-    for (row, (top, bottom, fy)) in dst.chunks_exact_mut(w).zip(rows) {
-        let a = &src.pixels[top * sw..][..sw];
-        let b = &src.pixels[bottom * sw..][..sw];
-        for ((value, &p), &q) in line.iter_mut().zip(a).zip(b) {
-            *value = mix(lanes(p), lanes(q), fy);
+    let rows: Vec<_> = axis(h, sh, uv.top(), uv.bottom()).collect();
+    super::stripes(dst, w, |start, band| {
+        let mut line = vec![0; sw];
+        for (row, &(top, bottom, fy)) in band.chunks_exact_mut(w).zip(&rows[start..]) {
+            let a = &src.pixels[top * sw..][..sw];
+            let b = &src.pixels[bottom * sw..][..sw];
+            for ((value, &p), &q) in line.iter_mut().zip(a).zip(b) {
+                *value = mix(lanes(p), lanes(q), fy);
+            }
+            for (pixel, &(left, right, fx)) in row.iter_mut().zip(&columns) {
+                let rgb = mix(line[left], line[right], fx);
+                *pixel = [rgb as u8, (rgb >> 16) as u8, (rgb >> 32) as u8, 255];
+            }
         }
-        for (pixel, &(left, right, fx)) in row.iter_mut().zip(&columns) {
-            let rgb = mix(line[left], line[right], fx);
-            *pixel = [rgb as u8, (rgb >> 16) as u8, (rgb >> 32) as u8, 255];
-        }
-    }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::{pos2, vec2};
+
+    #[test]
+    fn uneven_stripes_use_global_row_coordinates_and_visit_each_pixel_once() {
+        for (width, height) in [(11, 9), (126, 87), (1511, 1041), (1921, 1081), (320, 4087)] {
+            let mut pixels = vec![0_u32; width * height];
+            super::super::stripes(&mut pixels, width, |row, data| {
+                assert_eq!(data.len() % width, 0);
+                for (offset, pixel) in data.iter_mut().enumerate() {
+                    assert_eq!(*pixel, 0);
+                    *pixel = (row * width + offset + 1) as u32;
+                }
+            });
+            assert!(pixels.iter().enumerate().all(|(i, &n)| n == i as u32 + 1));
+        }
+    }
 
     #[test]
     fn opaque_crop_tracks_clock_changes_and_window_resizes() {

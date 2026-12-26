@@ -5,7 +5,7 @@ use crate::storage::optional_meta;
 use std::io::Write;
 
 const RECEIPT: &str = "createdFolder";
-const MARKER: &str = ".minecraft-core-state/folder-owner";
+pub(super) const MARKER: &str = ".minecraft-core-state/folder-owner";
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub(crate) struct FolderId {
@@ -16,10 +16,17 @@ pub(crate) struct FolderId {
 
 impl FolderId {
     pub(crate) fn read(path: &Path) -> Result<Self> {
-        ensure!(
-            path.is_absolute() && path.parent().is_some(),
-            "Check the folder path."
-        );
+        ensure!(path.parent().is_some(), "Choose a dedicated folder.");
+        Self::read_parent(path)
+    }
+
+    pub(super) fn same_drive(&self, parent: &Self) -> bool {
+        self.volume == parent.volume
+    }
+
+    // A drive root can be the selected parent, never the game directory.
+    pub(super) fn read_parent(path: &Path) -> Result<Self> {
+        ensure!(path.is_absolute(), "Check the folder path.");
         ensure!(
             optional_meta(path)?.is_some_and(|m| m.is_dir()),
             "Folder unavailable."
@@ -81,6 +88,35 @@ struct Receipt {
 }
 
 impl Instance {
+    /// Transfer an existing creation receipt, never grant one to an imported
+    /// directory. The launcher marker must still belong to the same profile.
+    pub(super) fn at_new_location(
+        &self,
+        path: PathBuf,
+        from: &FolderId,
+        to: &FolderId,
+    ) -> Result<Self> {
+        let mut next = self.clone();
+        next.path = path;
+        ensure!(
+            FolderId::read(&next.path)? == *to,
+            "The destination changed."
+        );
+        if let Some(value) = self.extra.get(RECEIPT) {
+            let mut proof = Receipt::deserialize(value)?;
+            ensure!(
+                proof.path == self.path && proof.folder == *from,
+                "The original folder changed."
+            );
+            proof.path = next.path.clone();
+            proof.folder = to.clone();
+            next.extra
+                .insert(RECEIPT.into(), serde_json::to_value(proof)?);
+            next.created_folder()?;
+        }
+        Ok(next)
+    }
+
     pub(crate) fn has_receipt(&self) -> bool {
         self.extra.contains_key(RECEIPT)
     }

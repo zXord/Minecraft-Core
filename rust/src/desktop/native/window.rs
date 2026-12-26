@@ -225,6 +225,7 @@ impl Driver {
         self.shell.desktop.hidden = true;
         self.next = None;
         view.surface = None;
+        self.shell.desktop.gallery.park();
         view.painter.park(&self.shell.desktop.ctx);
         view.window.set_visible(false);
         #[cfg(all(test, windows))]
@@ -381,7 +382,10 @@ impl ApplicationHandler<Event> for Driver {
             }
             self.shell.restoring = false;
             match View::new(&self.shell, self.icon.clone(), loop_) {
-                Ok(view) => self.view = Some(view),
+                Ok(view) => {
+                    self.shell.desktop.picker_owner = Arc::downgrade(&view.window);
+                    self.view = Some(view);
+                }
                 Err(err) => {
                     self.fail(loop_, err);
                     return;
@@ -431,6 +435,7 @@ impl ApplicationHandler<Event> for Driver {
                 self.hide();
             } else {
                 view.surface = None;
+                self.shell.desktop.gallery.park();
                 view.painter.park(&self.shell.desktop.ctx);
                 self.next = None;
             }

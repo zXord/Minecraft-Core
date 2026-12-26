@@ -62,34 +62,59 @@ pub(super) fn checking(ui: &Ui, r: Rect, task: &Task) {
     );
 }
 
-pub(super) fn updating(ui: &Ui, r: Rect, task: &Task) {
+pub(super) fn updating(ui: &mut Ui, r: Rect, task: &Task) {
     let p = task.job.progress();
     let traffic = task.job.traffic();
-    let progress = if traffic.transferring() {
+    let backup = backup_summary(&p);
+    let progress = if backup.is_none() && traffic.transferring() {
         traffic.fraction()
     } else {
         (p.total > 0).then(|| p.fraction())
     };
     surface(ui, r, 6, PANEL, Stroke::new(1_f32, BUTTON));
     let x = r.left() + 17.;
-    left(
-        ui,
-        pos2(x, r.top() + 30.6),
-        "Update Progress",
-        bold(12.8),
-        TEXT,
-    );
-    if let Some(n) = progress {
+    let cancelling = task.job.check().is_err();
+    let can_cancel = !cancelling && !task.job.committing();
+    let heading = if cancelling {
+        "Cancelling update…"
+    } else {
+        backup
+            .as_ref()
+            .map_or("Updating server", |(title, _)| *title)
+    };
+    left(ui, pos2(x, r.top() + 30.6), heading, bold(16.), TEXT);
+    if can_cancel
+        && ActionStyle::Quiet.button(
+            ui,
+            at(r.right() - 102., r.top() + 12., 88., 36.),
+            None,
+            "Cancel",
+            true,
+            14.,
+        )
+    {
+        task.job.request_cancel();
+    }
+    if let Some(n) = progress
+        && !cancelling
+    {
+        let percent = if backup.is_some() {
+            p.percent().unwrap_or(0)
+        } else {
+            (n * 100.).floor() as u64
+        };
         end(
             ui,
-            pos2(r.right() - 17., r.top() + 30.6),
-            format!("{:.0}%", (n * 100.).floor()),
+            pos2(r.right() - 17., r.top() + 63.),
+            format!("{}%", percent.min(100)),
             medium(14.4),
             BLUE,
         );
     }
     let summary = transfer_summary(&task.job);
-    let message = if !summary.is_empty() {
+    let message = if let Some((_, detail)) = &backup {
+        detail
+    } else if !summary.is_empty() {
         &summary
     } else if p.label.is_empty() {
         "Preparing server runtime"
@@ -98,13 +123,13 @@ pub(super) fn updating(ui: &Ui, r: Rect, task: &Task) {
     };
     truncate(
         ui,
-        at(x, r.top() + 52.2, r.width() - 34., 21.6),
+        at(x, r.top() + 52.2, r.width() - 95., 21.6),
         message,
         regular(14.4),
         LIGHT,
         Align::Min,
     );
-    meter(ui, at(x, r.top() + 81.8, r.width() - 34., 8.), progress);
+    meter(ui, at(x, r.top() + 91., r.width() - 34., 8.), progress);
 }
 pub(super) fn failure_height(ui: &Ui, width: f32, text: Option<&str>) -> f32 {
     text.map_or(0., |message| {

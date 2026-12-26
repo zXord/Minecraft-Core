@@ -7,14 +7,21 @@ impl Guide {
         let icon = at(p.x, p.y + 3., 46., 46.);
         surface(ui, icon, 12, rgb(0x373745), Stroke::NONE);
         glyph(ui, icon.center(), Icon::Blocks, 26., CORAL);
-        let title = match self.required {
-            1 => "1 required dependency".to_owned(),
-            n => format!("{n} required dependencies"),
-        };
-        let by = if multiple {
-            "Needed for these updates".to_owned()
+        let (title, by) = if let Some(note) = &self.linked {
+            ("Review linked updates".to_owned(), note.clone())
+        } else if let Some(note) = &self.missing_copy {
+            ("One more copy needed".to_owned(), note.clone())
         } else {
-            format!("Needed by {}", self.rows[0].title)
+            let title = match self.required {
+                1 => "1 required dependency".to_owned(),
+                n => format!("{n} required dependencies"),
+            };
+            let by = if multiple {
+                "Needed for these updates".to_owned()
+            } else {
+                format!("Needed by {}", self.rows[0].title)
+            };
+            (title, by)
         };
         left(ui, p + vec2(60., 12.), title, bold(22.), WHITE);
         let sub = at(p.x + 60., p.y + 28., bounds.width() - 60., 23.);
@@ -107,6 +114,7 @@ impl Guide {
         ui: &mut Ui,
         editable: bool,
         enabled: bool,
+        installed: &[Item],
     ) -> Option<(String, bool)> {
         let mut changed = None;
         let controls = editable && self.rows.iter().any(|r| r.choice.is_some());
@@ -135,23 +143,51 @@ impl Guide {
             MUTED,
         );
         for (i, item) in self.rows.iter().enumerate() {
-            for file in &item.replaced {
-                file_info(ui, file, "Replace", WARN);
+            let inline = item.inline_change();
+            for change in item.changes.iter().filter(|_| !inline) {
+                let line = row(ui, 26.);
+                truncate(
+                    ui,
+                    line.shrink2(vec2(10., 0.)),
+                    change,
+                    medium(13.),
+                    WARN,
+                    Align::Min,
+                );
+                ui.interact(
+                    line,
+                    ui.next_auto_id().with(("previous", i)),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(format!(
+                    "{change}\n{} → {}",
+                    item.replaces.join(", "),
+                    item.file
+                ));
             }
-            let r = row(ui, 54.);
+            let r = row(ui, if inline { 60. } else { 54. });
             let root = item.role == Role::Requested;
-            let center = r.center().y;
+            let center = if inline { r.top() + 18. } else { r.center().y };
             let color = if root { BUTTON } else { DARK };
             surface(ui, r, 7, color, Stroke::NONE);
-            let icon = if root { Icon::Box } else { Icon::Link };
-            glyph(
-                ui,
-                r.left_center() + vec2(21., 0.),
-                icon,
-                17.,
-                if root { LIGHT } else { MUTED },
-            );
-            let x = r.left() + 40.;
+            let mut x = r.left() + 40.;
+            if let Some(old) = item
+                .installed
+                .and_then(|i| installed.get(i))
+                .filter(|old| old.project_id == item.project)
+            {
+                mod_icon(ui, at(r.left() + 9., r.center().y - 16., 32., 32.), old);
+                x += 10.;
+            } else {
+                let icon = if root { Icon::Box } else { Icon::Link };
+                glyph(
+                    ui,
+                    r.left_center() + vec2(21., 0.),
+                    icon,
+                    17.,
+                    if root { LIGHT } else { MUTED },
+                );
+            }
             let w = support_x - x - 55.;
             let top = if item.detail.is_empty() {
                 center - 10.
@@ -166,7 +202,18 @@ impl Guide {
                 WHITE,
                 Align::Min,
             );
-            if !item.detail.is_empty() {
+            if inline {
+                let change = &item.changes[0];
+                let width = r.right() - x - 10.;
+                truncate(
+                    ui,
+                    at(x, r.top() + 32., width, 20.),
+                    change,
+                    medium(13.2),
+                    if change.contains('→') { GOOD } else { WARN },
+                    Align::Min,
+                );
+            } else if !item.detail.is_empty() {
                 truncate(
                     ui,
                     at(x, top + 21., w, 17.),
@@ -209,7 +256,18 @@ impl Guide {
                 ui.id().with(("review-file", i)),
                 egui::Sense::hover(),
             )
-            .on_hover_text(format!("{}\n{}", item.title, item.file));
+            .on_hover_text(if inline {
+                format!(
+                    "{}\n{}\n{} → {}\n{}",
+                    item.title,
+                    item.changes[0],
+                    item.replaces.join(", "),
+                    item.file,
+                    item.detail
+                )
+            } else {
+                format!("{}\n{}\n{}", item.title, item.file, item.detail)
+            });
             row(ui, 4.);
         }
         changed

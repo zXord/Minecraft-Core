@@ -139,7 +139,9 @@ impl Desktop {
                         egui::TextEdit::store_state(ctx, edit.id, state);
                         rename.focus = false;
                     }
-                    let valid = !rename.draft.trim().is_empty() && !self.busy();
+                    let valid = !rename.draft.trim().is_empty()
+                        && !self.busy()
+                        && self.copies.reading.is_none();
                     let y = y + 182.86;
                     let save = pack_button(
                         ui,

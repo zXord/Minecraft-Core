@@ -18,6 +18,7 @@ use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 mod catalog_ui;
 mod conflicts;
+pub(super) mod coverage;
 mod file_list;
 mod github;
 mod guided;
@@ -62,10 +63,12 @@ pub(super) fn pack_label(title: &Value, repo: &Value, version: &Value) -> Option
 #[derive(Default)]
 pub(super) struct Packs {
     pub choosing: bool,
+    pub open_notifications: bool,
     operation: Option<progress::Operation>,
     memory: Option<memory::Choice>,
     client_issue: Option<String>,
     expanded_sections: std::collections::BTreeSet<String>,
+    additions_summary: String,
     show_changes: bool,
     files_only: bool,
     tab: usize,
@@ -102,6 +105,8 @@ pub(super) struct Packs {
     eula: bool,
     needs_eula: bool,
     start_after: bool,
+    test_before_update: bool,
+    file_browser: conflicts::Browser,
     resolved: bool,
     acknowledge_digest: bool,
     acknowledge_downgrade: bool,
@@ -380,14 +385,23 @@ impl Desktop {
             )
             && !install::eula_accepted(review.root())?;
         self.pack.destination_changed = false;
-        self.pack.resolved = review.changes.conflicts.is_empty();
+        self.pack.decisions = review.recommended_choices();
+        self.pack.resolved = conflicts::answered(&review, &self.pack.decisions);
+        self.pack.test_before_update = false;
+        self.pack.file_browser = conflicts::Browser::new(&self.pack.decisions);
         self.pack.eula = false;
-        self.pack.start_after = self.page == Page::PackSetup && review.action != Action::FilesOnly;
+        self.pack.start_after = self.page == Page::PackSetup
+            && review.action != Action::FilesOnly
+            && !self.setup.import_after;
         self.pack.expanded_sections.clear();
         self.pack.show_changes = review.action == Action::Uninstall;
         self.pack.client_issue = None;
+        self.pack.additions_summary = if review.kind == Kind::Client {
+            file_list::additions_summary(&review.changes.additions)
+        } else {
+            String::new()
+        };
         self.pack.review = Some(Arc::new(review));
-        self.pack.decisions.clear();
         self.pack.allow_world = false;
         self.pack.target = Some(target);
         Ok(())
@@ -541,12 +555,15 @@ impl Desktop {
         } else {
             None
         };
+        let import_before_start = new && self.setup.import_after && plan.action == Action::Install;
         let options = plan::Start {
             new_server: new,
+            test_before_update: !new && plan.kind == Kind::Server && self.pack.test_before_update,
             // Existing acceptance belongs to the folder. Never convert it to
             // fresh consent, even if the file disappears before execution.
             accept: self.pack.needs_eula && self.pack.eula,
-            running: self.pack.start_after,
+            running: self.pack.start_after && !import_before_start,
+            import_before_start,
             allow_world: self.pack.allow_world,
         };
         if plan.kind == Kind::Server && !matches!(plan.action, Action::Detach | Action::Uninstall) {
@@ -616,7 +633,7 @@ impl Desktop {
                 );
                 if !new && (hub.active(&target.id) || hub.hosting(&target.id)) {
                     // Avoid interrupting a live instance for an invalid review.
-                    plan.verify_inputs(&job)?;
+                    plan.verify_for(options, &job)?;
                 }
                 plan.validate_choices(&choices)?;
                 if !new {
@@ -771,6 +788,7 @@ impl Desktop {
     pub(super) fn match_pack(&mut self) -> Result<()> {
         let descriptor = self.client_descriptor()?;
         let session = self.friend.host()?;
+        let from_server = self.friend.source() == control::Source::Server;
         self.discard_client_review();
         self.run(
             "Loading matching client pack",
@@ -781,7 +799,11 @@ impl Desktop {
                     serde_json::to_value(&descriptor)? == latest["clientModpack"],
                     "The host changed the matching pack. Refresh first."
                 );
-                descriptor.resolve(&hub.web, &job)
+                if from_server {
+                    session.download_pack(&descriptor, &latest, &hub.web, &job)
+                } else {
+                    descriptor.resolve(&hub.web, &job)
+                }
             },
             |app, data| {
                 app.choose_pack(data, false)?;

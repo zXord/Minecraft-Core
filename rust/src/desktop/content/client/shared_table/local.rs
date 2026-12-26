@@ -30,10 +30,12 @@ impl Desktop {
         let mods = self.content.location == Location::Mods;
         let mut event = None;
         let mut choose = None;
+        let mut update_row = None;
         let mut expand = None;
         let mut check_updates = false;
         let mut review = false;
-        let scanning = mods && self.checking_client_mods();
+        let paired = self.friend.managed;
+        let scanning = mods && (self.checking_client_mods() || self.content.update_scan.is_some());
         let count = self
             .content
             .data
@@ -41,10 +43,25 @@ impl Desktop {
             .iter()
             .filter(|v| !v.managed)
             .count();
-        let personal = self.standalone();
+        let personal = self.standalone() || paired;
         if count == 0 {
             return Ok(());
         }
+        let connected = mods
+            && !personal
+            && self.friend.session.is_some()
+            && self.content.data.unavailable.is_none();
+        let required = if connected {
+            self.content.data.remote.required_local.len()
+        } else {
+            0
+        };
+        let include_required = required > 0 && self.content.show_required_local;
+        let visible = if include_required {
+            count
+        } else {
+            count.saturating_sub(required)
+        };
         row(ui, 14.);
         let head = row(ui, 60.);
         surface(ui, head, 9, PANEL, Stroke::NONE);
@@ -55,11 +72,17 @@ impl Desktop {
             medium(17.),
             WHITE,
         );
-        let noun = if mods { "mod" } else { "file" };
+        let noun = if required > 0 && !include_required {
+            "extra mod"
+        } else if mods {
+            "mod"
+        } else {
+            "file"
+        };
         let badge = left(
             ui,
             title.right_center() + vec2(14., 0.),
-            format!("{count} {noun}{}", if count == 1 { "" } else { "s" }),
+            format!("{visible} {noun}{}", if visible == 1 { "" } else { "s" }),
             regular(14.),
             MUTED,
         );
@@ -81,18 +104,47 @@ impl Desktop {
             ) {
                 self.import_picker();
             }
-        } else {
+        } else if visible > 0 {
             toggle(ui, r, &mut self.content.collapsed[2]);
         }
-        if mods {
+        if required > 0 {
+            let end = if visible > 0 {
+                r.left() - if count > required { 178. } else { 10. }
+            } else {
+                r.right()
+            };
+            let slot = if end - badge.right() > 188. {
+                at(end - 178., r.top(), 178., 36.)
+            } else {
+                let more = row(ui, 42.);
+                at(more.right() - 178., more.top() + 3., 178., 36.)
+            };
+            let action = if include_required { "Hide" } else { "Show" };
+            if ActionStyle::Secondary.button(
+                ui,
+                slot,
+                None,
+                &format!("{action} required ({required})"),
+                true,
+                14.,
+            ) {
+                self.content.show_required_local = !include_required;
+                self.content.collapsed[2] = false;
+            }
+            if visible == 0 {
+                return Ok(());
+            }
+        }
+        if mods && count > required {
+            let label = if scanning {
+                self.short_check_label()
+            } else {
+                "Check for updates".into()
+            };
             check_updates = pack_button(
                 ui,
                 at(r.left() - 168., r.top(), 158., 36.),
-                if scanning {
-                    "Checking…"
-                } else {
-                    "Check for updates"
-                },
+                &label,
                 false,
                 writable && !scanning,
             );
@@ -108,19 +160,42 @@ impl Desktop {
                 };
                 self.library_search(ui, field);
             }
+            let mut view = self.content.library;
             let report = self.client_mod_check();
             let filter = if personal { &self.content.filter } else { "" };
-            let list = self.content.data.index().matching(filter);
+            let mut list = self.content.data.index().matching(filter);
+            list.retain(|r| {
+                !self.content.data.items[r.index].managed
+                    && (required == 0
+                        || include_required
+                        || !self.content.data.remote.required_local.contains(&r.index))
+            });
             if list.is_empty() {
                 let r = row(ui, 54.);
                 mid(ui, r.center(), "No matching files", regular(15.), DIM);
             } else {
-                column_header(ui, mods);
+                column_header(ui, mods, &mut view);
             }
-            for entry in list {
+            let split = list.partition_point(|r| self.content.data.items[r.index].enabled);
+            if mods {
+                view.arrange(&mut list, split, self.content.updates.as_deref());
+            }
+            for (idx, entry) in list.iter().enumerate() {
                 let item = &self.content.data.items[entry.index];
-                if item.managed {
-                    continue;
+                if mods {
+                    let i = usize::from(idx >= split);
+                    if idx == 0 || idx == split {
+                        let (label, n) = if i == 0 {
+                            ("Enabled mods", split)
+                        } else {
+                            ("Disabled mods", list.len() - split)
+                        };
+                        let r = row(ui, SECTION_HEIGHT);
+                        view.section(ui, r, i, label, n);
+                    }
+                    if view.folded[i] {
+                        continue;
+                    }
                 }
                 let r = row(ui, 53.);
                 let open = self.content.expanded.contains(&item.file);
@@ -160,6 +235,14 @@ impl Desktop {
                     }
                     let title = if mods { &item.name } else { &item.file };
                     let text = hit(ui, cols.title, title, writable).on_hover_text(&item.file);
+                    if mods {
+                        mod_icon(
+                            ui,
+                            at(cols.title.left(), cols.title.center().y - 14., 28., 28.),
+                            item,
+                        );
+                        cols.title.min.x += 36.;
+                    }
                     truncate(ui, cols.title, title, medium(14.4), INK, Align::Min);
                     if writable {
                         text.context_menu(|ui| {
@@ -210,7 +293,24 @@ impl Desktop {
                             format!("Update to {}", update.number)
                         };
                         if ActionStyle::Primary.button(ui, b, None, &label, writable, 12.) {
-                            choose = Some((item.clone(), update.clone()));
+                            if mods {
+                                update_row = Some((item.clone(), update.clone()));
+                            } else {
+                                choose = Some((item.clone(), update.clone()));
+                            }
+                        }
+                    } else if let Some(pair) = self
+                        .content
+                        .data
+                        .linked_update(item, self.content.updates.as_deref())
+                    {
+                        if library::linked_button(
+                            ui,
+                            cols.update.shrink2(vec2(6., 0.)),
+                            &pair.0,
+                            writable,
+                        ) {
+                            update_row = Some(pair.clone());
                         }
                     } else if mods
                         && report
@@ -233,14 +333,15 @@ impl Desktop {
                         })
                     {
                         tag(ui, cols.update, "Unknown", WARN);
-                    } else if personal
-                        && (mods && (!item.enabled || report.is_none())
-                            || !mods
-                                && self.content.updates.is_none()
-                                && self.content.update_scan.is_none())
+                    } else if mods
+                        && !paired
+                        && !report.is_some_and(|r| r.compatible.iter().any(|v| same_entry(v, item)))
+                        || (!mods || paired)
+                            && self.content.updates.is_none()
+                            && self.content.update_scan.is_none()
                     {
                         tag(ui, cols.update, "—", DIM);
-                    } else if !mods
+                    } else if (!mods || paired)
                         && (item.project_id.is_empty() || self.content.update_scan.is_some())
                     {
                         tag(
@@ -290,14 +391,19 @@ impl Desktop {
                     choose = Some((item.clone(), release));
                 }
             }
+            self.content.library = view;
             row(ui, 1.);
         }
         if review {
             self.review_client_mods();
+        } else if check_updates && paired {
+            self.check_updates()?;
         } else if check_updates {
             self.check_client_updates(true)?;
         } else if let Some(op) = event {
             self.handle_row(op)?;
+        } else if let Some((item, release)) = update_row {
+            self.review_update(item, release)?;
         } else if let Some((item, release)) = choose {
             self.content.locations = vec![item.location];
             self.release_selected(release)?;

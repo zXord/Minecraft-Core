@@ -2,35 +2,111 @@
 //! No existing file changes until the user approves the full plan.
 use super::*;
 use egui::{Rect, Stroke};
+mod browser;
+pub(super) use browser::Browser;
 
-fn config_file(path: &str) -> bool {
-    let path = path.to_ascii_lowercase();
-    (path.starts_with("config/") || path.starts_with("defaultconfigs/"))
-        && ![
-            "password",
-            "secret",
-            "token",
-            "credential",
-            "private",
-            "key.pem",
-            "auth.",
-            "/ops.json",
-        ]
-        .iter()
-        .any(|p| path.contains(p))
-        && [
-            ".toml",
-            ".json",
-            ".json5",
-            ".cfg",
-            ".properties",
-            ".yml",
-            ".yaml",
-            ".txt",
-            ".conf",
-        ]
-        .iter()
-        .any(|ext| path.ends_with(ext))
+pub(super) fn optional(plan: &Review) -> bool {
+    matches!(
+        plan.action,
+        Action::Update | Action::Downgrade | Action::Switch
+    )
+}
+
+pub(super) fn summary(
+    ui: &mut Ui,
+    plan: &Review,
+    choices: &mut Decisions,
+    browser: &mut Browser,
+    enabled: bool,
+) {
+    let mut replace = 0;
+    let mut remove = 0;
+    let mut copies = 0;
+    for (path, choice) in choices.iter() {
+        match choice {
+            Decision::UsePack if plan.replaces(path) => replace += 1,
+            Decision::UsePack => remove += 1,
+            Decision::KeepBoth => copies += 1,
+            Decision::KeepMine => (),
+        }
+    }
+    let kept = choices.len() - replace - remove;
+    let note = if choices.is_empty() {
+        let c = &plan.changes;
+        let n = c.additions.len() + c.removals.len() + c.replacements.len();
+        match n {
+            0 => "Pack files match".to_owned(),
+            1 => "1 file change".to_owned(),
+            _ => format!("{} file changes", number(n as u64)),
+        }
+    } else if replace + remove + copies == 0 {
+        if kept == 1 {
+            "Keeping 1 local edit".to_owned()
+        } else {
+            format!("Keeping {kept} local edits")
+        }
+    } else {
+        let mut parts = vec![format!("{kept} kept")];
+        if replace != 0 {
+            parts.push(format!("{replace} replaced"));
+        }
+        if remove != 0 {
+            parts.push(format!("{remove} removed"));
+        }
+        if copies != 0 {
+            parts.push(format!("{copies} copied"));
+        }
+        format!("Local edits  ·  {}", parts.join("  ·  "))
+    };
+    let r = row(ui, 51.);
+    let label = if browser.open { "Done" } else { "Review files" };
+    let b = at(r.right() - 142., r.top() + 6., 142., 39.);
+    let text = at(r.left() + 2., r.top(), r.width() - 160., r.height());
+    truncate(
+        ui,
+        text,
+        &note,
+        medium(16.),
+        if remove + replace > 0 { WARN } else { WHITE },
+        Align::Min,
+    );
+    ui.interact(
+        text,
+        ui.id().with("local-edit-counts"),
+        egui::Sense::hover(),
+    )
+    .on_hover_text(&note);
+    if ActionStyle::Secondary.button(ui, b, None, label, enabled, 15.) {
+        if browser.open {
+            browser.close();
+        } else {
+            browser.open = true;
+        }
+    }
+    if browser.skipped_settings(choices) {
+        let r = row(ui, 47.);
+        truncate(
+            ui,
+            at(r.left(), r.top(), r.width() - 190., r.height()),
+            "Keeping old pack settings can prevent joining.",
+            medium(15.),
+            WARN,
+            Align::Min,
+        );
+        if ActionStyle::Secondary.button(
+            ui,
+            at(r.right() - 179., r.top(), 179., 38.),
+            None,
+            "Reset to suggested",
+            enabled,
+            15.,
+        ) {
+            browser.reset(choices);
+        }
+    }
+    if browser.open {
+        browser.details(ui, plan, choices, enabled);
+    }
 }
 
 pub(super) fn answered(plan: &Review, choices: &Decisions) -> bool {
@@ -119,7 +195,7 @@ fn file(
         };
         let check = selected.then_some(Icon::Check);
         if style.paint(ui, response, text, check, enabled, 15.) {
-            if selected {
+            if selected && !optional(plan) {
                 choices.remove(path);
             } else {
                 choices.insert(path.to_string(), action);
@@ -162,31 +238,14 @@ pub(super) fn choose(ui: &mut Ui, plan: &Review, choices: &mut Decisions, enable
             let r = row(ui, 49.);
             if ActionStyle::Secondary.button(
                 ui,
-                at(r.left(), r.top(), 183., 40.),
+                at(r.left(), r.top(), 228., 40.),
                 None,
-                "Keep all remaining",
+                "Keep remaining local files",
                 enabled,
                 15.,
             ) {
                 for path in paths {
                     choices.entry(path.clone()).or_insert(Decision::KeepMine);
-                }
-            }
-            if plan.kind == Kind::Server
-                && paths
-                    .iter()
-                    .any(|p| !choices.contains_key(p) && config_file(p) && plan.replaces(p))
-                && ActionStyle::Secondary.button(
-                    ui,
-                    at(r.left() + 193., r.top(), 278., 40.),
-                    None,
-                    "Use pack for remaining configs",
-                    enabled,
-                    15.,
-                )
-            {
-                for path in paths.iter().filter(|p| config_file(p) && plan.replaces(p)) {
-                    choices.entry(path.clone()).or_insert(Decision::UsePack);
                 }
             }
         }

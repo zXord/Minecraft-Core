@@ -7,11 +7,13 @@ mod library;
 const CLIENT_DOCK: &[(Page, &str, Icon)] = &[
     (Page::Play, "Play", Icon::Gamepad2),
     (Page::Mods, "Content", Icon::Box),
+    (Page::Screenshots, "Screenshots", Icon::Camera),
     (Page::Settings, "Connection", Icon::Network),
 ];
 const STANDALONE_DOCK: &[(Page, &str, Icon)] = &[
     (Page::Play, "Play", Icon::Gamepad2),
     (Page::Mods, "Content", Icon::Box),
+    (Page::Screenshots, "Screenshots", Icon::Camera),
     (Page::Settings, "Settings", Icon::UserRound),
 ];
 const SERVER_DOCK: &[(Page, &str, Icon)] = &[
@@ -20,6 +22,53 @@ const SERVER_DOCK: &[(Page, &str, Icon)] = &[
     (Page::Mods, "Content", Icon::Box),
     (Page::Backups, "Backups", Icon::Database),
 ];
+
+fn content_meter(
+    ui: &Ui,
+    center: egui::Pos2,
+    progress: &crate::job::Progress,
+    button: &egui::Response,
+) {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    let percent = progress.catalog_percent();
+    let radius = if percent.is_some() { 14. } else { 10. };
+    ui.painter().circle_filled(center, radius + 1.5, DARK);
+    ui.painter()
+        .circle_stroke(center, radius, Stroke::new(2_f32, LINE));
+    let (start, sweep, tip) = if let Some(value) = percent {
+        mid(
+            ui,
+            center,
+            format!("{value}%"),
+            bold(if value >= 100 { 10. } else { 11. }),
+            WHITE,
+        );
+        (
+            -FRAC_PI_2,
+            progress.fraction() * TAU,
+            format!(
+                "Checking for updates  ·  {} of {} projects\n{}",
+                progress.completed, progress.total, progress.label
+            ),
+        )
+    } else {
+        ui.ctx().request_repaint_after(Duration::from_millis(55));
+        (
+            ui.input(|i| (i.time * 4.8) as f32) % TAU,
+            TAU * 0.33,
+            "Reading your content…".to_owned(),
+        )
+    };
+    if sweep > 0. {
+        let points = (0..=32)
+            .map(|i| center + egui::Vec2::angled(start + sweep * i as f32 / 32.) * radius)
+            .collect();
+        ui.painter()
+            .add(egui::Shape::line(points, Stroke::new(2.5_f32, CORAL)));
+    }
+    button.clone().on_hover_text(tip);
+    ui.ctx().request_repaint_after(Duration::from_millis(120));
+}
 
 fn toggle_maximize(ctx: &Context) {
     ctx.send_viewport_cmd(ViewportCommand::Maximized(
@@ -229,6 +278,7 @@ impl Desktop {
                                             self.friend_ui(ui)
                                         }
                                         Page::Mods => self.content_ui(ui),
+                                        Page::Screenshots => self.screenshots_ui(ui),
                                         Page::Settings if self.kind() == Some(Kind::Server) => {
                                             self.server_ui(ui)
                                         }
@@ -271,6 +321,8 @@ impl Desktop {
                 self.host_tools = false;
             } else if page == Page::Play {
                 self.play_panel = PlayPanel::Home;
+            } else if page == Page::Screenshots {
+                self.gallery.back();
             } else if page == Page::Settings
                 && self.kind() == Some(Kind::Client)
                 && matches!(self.profile_tab, ProfileTab::Remove | ProfileTab::Versions)
@@ -421,7 +473,7 @@ impl Desktop {
                 vec2(43., 43.) * s,
             );
             if client {
-                scene::avatar(ui, mark);
+                scene::avatar(ui, mark, self.friend.avatar());
             } else {
                 glyph(ui, mark.center(), Icon::SlidersHorizontal, 31. * s, WHITE);
             }
@@ -463,6 +515,29 @@ impl Desktop {
                 }
             }
             drag_end = profile.left() - 4.;
+        }
+        if self.has_app_update() {
+            let size = (15.5 * s).clamp(13., 18.);
+            let w = (width(ui, "App update", medium(size)) + size * 2.7)
+                .min(drag_end - brand.right() - 10.);
+            if w > 0. {
+                let h = (43. * s).clamp(30., 46.);
+                let area = at(drag_end - w - 5., y - h / 2., w, h);
+                let enabled = !self.busy() && self.recovery.is_none();
+                let res = hit_id(ui, Id::new("launcher-update"), area, "App update", enabled)
+                    .on_hover_text("Review the Core Launcher update");
+                if ActionStyle::Secondary.paint(
+                    ui,
+                    res,
+                    "App update",
+                    Some(Icon::Download),
+                    enabled,
+                    size,
+                ) {
+                    self.open_update();
+                }
+                drag_end = area.left() - 5.;
+            }
         }
         let title = at(
             brand.right(),
@@ -579,16 +654,18 @@ impl Desktop {
                 ui.painter()
                     .circle_filled(pos2(cx, dock.top() + h * 0.87), h * 0.049, CORAL);
             }
-            if page == Page::Mods && !client {
-                let pending = self.server.pending.count()
-                    + self
-                        .inbox
-                        .as_ref()
-                        .map_or(0, |inbox| inbox.unread_for(&self.id()));
-                if pending > 0 {
+            if page == Page::Mods {
+                let pending = if client {
+                    self.client_update_count()
+                } else {
+                    self.server.pending.count() + self.tab_update_count(None)
+                };
+                if let Some(progress) = self.content_progress() {
+                    let center = pos2(cx + icon_size * 0.5 + 14., dock.top() + (h * 0.26).max(16.));
+                    content_meter(ui, center, &progress, &response);
+                } else if pending > 0 {
                     let center = pos2(cx + icon_size * 0.74, dock.top() + h * 0.24);
-                    ui.painter().circle_filled(center, 10., STOP);
-                    mid(ui, center, pending.min(99), bold(11.), WHITE);
+                    content::counter(ui, center, pending);
                 }
             }
             focus(ui, &response);
@@ -617,6 +694,8 @@ impl Desktop {
             self.host_tools = false;
         } else if page == Page::Play {
             self.play_panel = PlayPanel::Home;
+        } else if page == Page::Screenshots {
+            self.gallery.back();
         }
     }
 }

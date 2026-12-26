@@ -49,12 +49,18 @@ impl Desktop {
         self.friend.session.is_some()
             && self.friend.name().is_some()
             && self.signin_height(false).is_none()
-            && self.friend.info["appVersion"] == management::VERSION
+            && self.friend.ready()
+            && self.client_content_ready()
+    }
+
+    /// A local import can precede the first installation of Minecraft itself,
+    /// but it must wait for the host's required files to be in place.
+    pub(in crate::desktop) fn client_content_ready(&self) -> bool {
+        self.friend.info["appVersion"] == management::VERSION
             && self.pack_allows_play()
             && self.friend.problem.is_none()
-            && self.friend.ready
             && if self.friend.matching() {
-                self.friend.verified && !self.friend.modified
+                self.friend.verified && self.friend.pack_problems.is_empty()
             } else {
                 self.friend.changes.ready() && !self.has_client_updates()
             }
@@ -110,7 +116,7 @@ impl Desktop {
         // Optional artwork never blocks Play or the initial game download.
         // Keep unresolved mod and compatibility decisions on the review page.
         if self.client_can_launch()
-            || !self.friend.ready
+            || !self.friend.ready()
                 && !self.friend.matching()
                 && self.friend.changes.ready()
                 && !self.has_client_updates()
@@ -205,7 +211,8 @@ impl Desktop {
             .friend
             .game_build()
             .context("Reopen this profile to load the Minecraft version.")?;
-        let ready = self.friend.ready;
+        let ready = self.friend.ready();
+        let repair = self.friend.files == GameFiles::Repair;
         let enabled = !self.busy();
         let origin = self.friend.config.personal_pack.as_ref().map(|pack| {
             if item.name == pack.title {
@@ -222,13 +229,20 @@ impl Desktop {
             0.,
             scene::WorldInfo {
                 icon: Icon::Box,
+                title_help: None,
                 version: &build,
-                state: if ready { "Ready" } else { "" },
+                state: match self.friend.files {
+                    GameFiles::Ready => "Ready",
+                    GameFiles::Repair => "Repair needed",
+                    GameFiles::Missing => "",
+                },
                 good: ready,
             },
         );
         let main = if ready {
             (Icon::Play, "Play", enabled)
+        } else if repair {
+            (Icon::Wrench, "Repair files", enabled)
         } else {
             (Icon::Download, "Install & play", enabled)
         };
@@ -241,7 +255,9 @@ impl Desktop {
         if options {
             self.play_panel = PlayPanel::Launch;
         }
-        if play {
+        if play && repair {
+            self.download_game(self.friend.config.local_runtime(item)?, false)?;
+        } else if play {
             self.play()?;
         }
         Ok(())
@@ -287,7 +303,7 @@ impl Desktop {
         };
         let s = scene::scale(ui);
         let subtitle = if pack {
-            self.pack_origin().map(|v| format!("Download from {v}"))
+            self.download_source()
         } else if connected && !ready {
             Some(self.game_file_origin())
         } else if connected && !running {
@@ -325,6 +341,8 @@ impl Desktop {
             ("Ready", Icon::Play, "Play")
         } else if pack {
             ("Required", Icon::Download, "Download & review")
+        } else if self.friend.files == GameFiles::Repair {
+            ("Repair needed", Icon::Wrench, "Repair files")
         } else {
             ("Required", Icon::Download, "Get Minecraft")
         };
@@ -336,18 +354,36 @@ impl Desktop {
             extra_h + if subtitle.is_some() { 48. * s } else { 0. },
             scene::WorldInfo {
                 icon: if connected { Icon::Box } else { Icon::Server },
+                title_help: (connected && self.friend.matching())
+                    .then(|| format!("Server message  ·  {headline}\nPaired pack  ·  {file}"))
+                    .as_deref(),
                 version: &file,
                 state,
                 good: ready,
             },
         );
         if let Some(note) = subtitle {
-            let line = at(
+            let mut line = at(
                 pane.left() + 29. * s,
                 pane.top() + 222. * s,
                 pane.width() - 58. * s,
                 44. * s,
             );
+            if pack && self.friend.direct_allowed() {
+                let w = (186. * s).max(160.);
+                let button = at(line.right() - w, line.top(), w, line.height());
+                line.max.x = button.left() - 5.;
+                if ActionStyle::Quiet.button(
+                    ui,
+                    button,
+                    None,
+                    self.friend.switch_label(),
+                    !self.busy(),
+                    (16. * s).max(14.),
+                ) {
+                    self.switch_source()?;
+                }
+            }
             truncate(
                 ui,
                 line,
@@ -663,7 +699,7 @@ impl Desktop {
             return Ok(());
         }
         if !managed {
-            if !self.friend.ready {
+            if !self.friend.ready() {
                 let need = row(ui, 72.);
                 surface(ui, need, 11, PANEL, Stroke::new(1_f32, BORDER));
                 let source = self.game_file_origin();
@@ -679,7 +715,11 @@ impl Desktop {
                 if pack_button(
                     ui,
                     at(need.right() - 257., need.top() + 15., 239., 42.),
-                    "Get Minecraft",
+                    if self.friend.files == GameFiles::Repair {
+                        "Repair files"
+                    } else {
+                        "Get Minecraft"
+                    },
                     true,
                     enabled,
                 ) {

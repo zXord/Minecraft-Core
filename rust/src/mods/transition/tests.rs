@@ -109,3 +109,62 @@ fn incorrect_catalog_data_offline_errors_and_stale_reviews_leave_originals() -> 
     assert_eq!(fs::read(root.child("mods/example.jar")?)?, b"example.jar");
     Ok(())
 }
+
+#[test]
+fn loader_build_change_preserves_both_mod_sets_without_catalog_lookups() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let home = Root::open(t.path())?;
+    let root = home.dir("server")?;
+    let web = Web::new(&home)?;
+    let job = Job::default();
+    let mut server = crate::profile::Server {
+        version: Some("1.21.1".into()),
+        loader: Some("fabric-loader".into()),
+        loader_version: Some("0.16.5".into()),
+        ..Default::default()
+    };
+    server.save(&root)?;
+    seed(&root, "old.jar", "update")?;
+    seed(&root, "manual.jar", "")?;
+    seed(&root, "off.jar.disabled", "off")?;
+    root.dir("client/mods")?;
+    root.dir("client/minecraft-core-manifests")?;
+    for path in ["mods/old.jar", "minecraft-core-manifests/old.jar.json"] {
+        fs::copy(root.child(path)?, root.child(&format!("client/{path}"))?)?;
+    }
+    for build in ["0.16.6", "0.16.4"] {
+        let target = Runtime::new("1.21.1", "fabric", build)?;
+        let review = Transition::build(&root, &target, &web, &job, |id| {
+            anyhow::bail!("Loader change requested a mod update for {id}")
+        })?;
+        assert_eq!(review.rows.len(), 3);
+        assert!(
+            review
+                .rows
+                .iter()
+                .all(|row| matches!(row.decision, Decision::Keep))
+        );
+        assert!(review.required.is_empty());
+        let mut batch = Batch::start(&root)?;
+        batch.put("loader-build.txt", build.as_bytes())?;
+        review.stage(&mut batch, &root, &target, &web, &job)?;
+        batch.commit(&job)?;
+        review.validate(&root, &target, &job)?;
+    }
+    for target in [
+        Runtime::new("1.21.2", "fabric", "0.16.6")?,
+        Runtime::new("1.21.1", "quilt", "0.27.1")?,
+    ] {
+        let mut checked = false;
+        Transition::build(&root, &target, &web, &job, |_| {
+            checked = true;
+            Ok(vec![])
+        })?;
+        assert!(checked, "Game or loader family changes must review mods");
+    }
+    let target = Runtime::new("1.21.1", "fabric", "0.16.6")?;
+    let review = Transition::review(&root, &target, &web, &job)?;
+    fs::write(root.child("client/mods/old.jar")?, b"external edit")?;
+    assert!(review.validate(&root, &target, &job).is_err());
+    Ok(())
+}

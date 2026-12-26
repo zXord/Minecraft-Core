@@ -13,6 +13,39 @@ pub(in crate::desktop) use landscape::Renderer;
 pub(super) use landscape::controls;
 pub(super) use surface::{pane, picture};
 
+// The landscape and the glass are resampled only at a clock change or
+// resize. Divide large images into independent bands. Always work on the
+// calling thread too, including if a helper thread can't be started.
+pub(in crate::desktop::style) fn stripes<T: Send>(
+    pixels: &mut [T],
+    width: usize,
+    paint: impl Fn(usize, &mut [T]) + Sync,
+) {
+    use std::{sync::Mutex, thread};
+    if pixels.len() < 512 * 1024 {
+        return paint(0, pixels);
+    }
+    let workers = thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    if workers == 1 {
+        return paint(0, pixels);
+    }
+    let rows = (pixels.len() / width).div_ceil(workers * 3);
+    let pending = Mutex::new(pixels.chunks_mut(rows * width).enumerate());
+    let draw = || loop {
+        let next = pending.lock().unwrap().next();
+        let Some((i, strip)) = next else { break };
+        paint(i * rows, strip);
+    };
+    thread::scope(|scope| {
+        for _ in 1..workers {
+            if thread::Builder::new().spawn_scoped(scope, draw).is_err() {
+                break;
+            }
+        }
+        draw();
+    });
+}
+
 pub(in crate::desktop) fn paint(
     renderer: &mut Renderer,
     target: &mut BufferMutRef<'_>,

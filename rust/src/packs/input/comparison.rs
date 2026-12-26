@@ -12,6 +12,9 @@ pub struct ModComparison {
     /// Different bytes at the same path, or a file explicitly required on
     /// both sides which cannot be present on the host, even under a new name.
     pub different: Vec<String>,
+    /// Mandatory player files for local display. A remote manifest can give
+    /// us a size without a SHA-256. Never treat size alone as proof of equality.
+    pub(crate) client_files: std::collections::BTreeMap<String, (u64, Option<String>)>,
 }
 
 struct HostMods<'a> {
@@ -69,10 +72,19 @@ impl Bundle {
                 Payload::File(name) => {
                     if let Source::Zip(embedded) = self.source.as_ref() {
                         let file = embedded.get(name).context("Missing embedded client file")?;
+                        result
+                            .client_files
+                            .insert(key.clone(), (file.size, Some(file.hash.clone())));
                         host.check(&mut result, key, file.size, Some(&file.hash), false);
                     }
                 }
-                Payload::Remote(file) if entry.shared_required => {
+                Payload::Remote(file) => {
+                    if let Some(size) = file.size {
+                        result.client_files.insert(key.clone(), (size, None));
+                    }
+                    if !entry.shared_required {
+                        continue;
+                    }
                     // A Modrinth manifest declares sizes and SHA-1/SHA-512.
                     // Don't download hundreds of files to produce a preview.
                     if !omissions.is_empty()
@@ -87,7 +99,6 @@ impl Bundle {
                         host.check(&mut result, key, size, None, true);
                     }
                 }
-                _ => {}
             }
         }
         Ok(result)

@@ -10,6 +10,43 @@ use minecraft_core::{
 include!("fixtures/window.rs");
 
 #[test]
+fn player_activity_and_startup_toggles_persist_and_manual_run_still_works() -> Result<()> {
+    use minecraft_core::{backup, schedule::Schedule};
+    let tmp = tempfile::tempdir()?;
+    let root = Root::open(tmp.path())?;
+    let profile = root.dir("profile")?;
+    let game = root.dir("game")?;
+    std::fs::write(game.dir("world")?.child("level.dat")?, b"idle")?;
+    Server::default().save(&game)?;
+    let item = Instance::new(Kind::Server, "Scheduled", game.path())?;
+    Profile::open(profile.path())?.edit(|data| data.register(item))?;
+    let read = || Schedule::read(&Server::load(&game)?);
+    let mut w = Window::open(&profile)?;
+    w.dock("Backups");
+    w.click("Schedule");
+    w.click("Automatic backups");
+    let active = read()?;
+    assert!(active.enabled && active.only_after_play && !active.run_on_launch);
+    w.click("Only after player activity");
+    assert!(!read()?.only_after_play);
+    w.click("Run on app launch");
+    assert!(read()?.run_on_launch);
+    drop(w);
+    let mut w = Window::open(&profile)?;
+    w.size = egui::vec2(800., 600.);
+    w.dock("Backups");
+    w.click("Schedule");
+    w.click("Only after player activity");
+    assert!(read()?.only_after_play && read()?.run_on_launch);
+    w.click("Run schedule now");
+    let saved = backup::list(&game)?;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].trigger, "manual-auto");
+    assert!(read()?.player_checkpoint.is_some());
+    Ok(())
+}
+
+#[test]
 fn cleanup_requires_the_current_review_and_preserves_manual_backups() -> Result<()> {
     use minecraft_core::{
         backup::{self, Retention, Scope},
@@ -392,6 +429,7 @@ fn play_requires_ownership_before_reconnecting_even_on_a_legacy_offline_server()
     drop(w);
     // This is a synthetic, local UI fixture. Launch independently requires a live license.
     minecraft_core::auth::Account {
+        skin: None,
         login: minecraft_core::auth::Login {
             name: "TestPlayer".into(),
             uuid: uuid::Uuid::new_v4(),
@@ -886,6 +924,7 @@ fn notification_history_survives_restart_and_stale_reviews_cannot_change_an_inst
     );
     window.click("Notifications (1)");
     window.expect("Modpack update available");
+    window.expect("This notice belongs to a previous installation.");
     window.click("Review details");
     window.expect("The installed pack has changed. Open Modpack to review the current version.");
     assert_eq!(Inbox::open(&root)?.unread(), 0);
@@ -896,6 +935,7 @@ fn notification_history_survives_restart_and_stale_reviews_cannot_change_an_inst
     window.click("Modpack");
     window.click("Notifications");
     window.expect("Modpack update available");
+    window.expect("This notice belongs to a previous installation.");
     assert_eq!(
         std::fs::read(game.child(minecraft_core::install::MANAGED)?)?,
         before

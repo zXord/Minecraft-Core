@@ -122,20 +122,6 @@ impl Desktop {
                 }
                 let footer = at(x, top.y + h - 70., width, 48.);
                 let mut list = at(x, top.y + 85., width, (h - 175.).max(100.));
-                if !importing && self.legacy_source.is_some() {
-                    list.max.y -= 53.;
-                    if ActionStyle::Secondary.button(
-                        ui,
-                        footer.translate(vec2(0., -55.)),
-                        Some(Icon::FolderOpen),
-                        "Import from Minecraft Core",
-                        !self.busy(),
-                        15.,
-                    ) {
-                        self.find_legacy();
-                        return;
-                    }
-                }
                 let failure = self.notice.as_ref().filter(|(_, err, when)| {
                     err.is_some() && when.elapsed() < Duration::from_secs(10)
                 });
@@ -199,9 +185,8 @@ impl Desktop {
             && drawer.should_close()
             && (self.rename.take().is_none() || drawer.backdrop_response.clicked())
         {
-            self.sidebar = self.legacy_rows.take().is_some()
-                && !drawer.backdrop_response.clicked()
-                && !self.profile.data.instances.is_empty();
+            self.legacy_rows = None;
+            self.sidebar = false;
         }
     }
 

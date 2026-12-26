@@ -75,6 +75,10 @@ impl Instance {
 
     pub fn root(&self) -> Result<Root> {
         ensure!(
+            !self.extra.contains_key("pendingClientMove"),
+            "A folder move was interrupted. Reconnect the drive and reopen this profile."
+        );
+        ensure!(
             !self.extra.contains_key(PENDING),
             "A world switch was interrupted. Resolve the saves conflict before playing."
         );

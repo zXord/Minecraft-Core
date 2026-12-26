@@ -1,25 +1,20 @@
+use super::library::{Column, SECTION_HEIGHT, View};
 use super::*;
 mod local;
 
-fn column_header(ui: &mut Ui, mods: bool) {
+fn column_header(ui: &mut Ui, mods: bool, view: &mut View) {
     let r = row(ui, 34.);
     surface(ui, r, 0, DARK, Stroke::NONE);
     let c = Columns::new(r, mods);
-    left(
-        ui,
-        c.title.left_center(),
-        if mods { "Mod Name" } else { "File" },
-        medium(14.),
-        DIM,
-    );
     if mods {
+        view.heading(ui, c.title, Column::Name, "Mod Name");
+        view.heading(ui, c.update, Column::Update, "Update");
         mid(ui, c.status.center(), "Status", medium(14.), DIM);
+    } else {
+        left(ui, c.title.left_center(), "File", medium(14.), DIM);
+        mid(ui, c.update.center(), "Update", medium(14.), DIM);
     }
-    for (slot, name) in [
-        (c.version, "Version"),
-        (c.update, "Update"),
-        (c.actions, "Actions"),
-    ] {
+    for (slot, name) in [(c.version, "Version"), (c.actions, "Actions")] {
         mid(ui, slot.center(), name, medium(14.), DIM);
     }
 }
@@ -89,6 +84,7 @@ impl Table {
         ui: &mut Ui,
         c: Controls<'_>,
         collapsed: &mut [bool; 3],
+        views: &mut [View; 2],
         error: Option<&str>,
     ) -> Option<Event> {
         if !c.connected {
@@ -136,6 +132,17 @@ impl Table {
                     "No {} shared by this server",
                     c.location.title().to_lowercase()
                 ),
+            )
+        } else if let Some(changes) = &self.repairs {
+            let n = changes.repairs();
+            (
+                Icon::Info,
+                WARN,
+                if n == 1 {
+                    "One older server copy is still active".into()
+                } else {
+                    format!("{n} older server copies are still active")
+                },
             )
         } else if total == 0 {
             if self
@@ -213,6 +220,31 @@ impl Table {
             requested = Some(Event::Refresh);
         }
         let on = c.writable && c.connected;
+        if self.repairs.is_some() && !c.managed && error.is_none() {
+            let repair = row(ui, 51.);
+            if pack_button(
+                ui,
+                at(repair.left(), repair.top() + 6., 175., 39.),
+                "Review older copies",
+                true,
+                on,
+            ) {
+                return Some(Event::Repair);
+            }
+            truncate(
+                ui,
+                at(
+                    repair.left() + 190.,
+                    repair.top(),
+                    (repair.width() - 195.).max(0.),
+                    repair.height(),
+                ),
+                "Keep the current server files.",
+                regular(14.),
+                DIM,
+                Align::Min,
+            );
+        }
         if let Some(source) = c.retry {
             let r = row(ui, 57.);
             left(
@@ -240,7 +272,8 @@ impl Table {
             if group.items.is_empty() {
                 continue;
             }
-            if let Some(event) = group.show(ui, c.location, i == 0, &mut collapsed[i], on, sources)
+            if let Some(event) =
+                group.show(ui, &c, i == 0, &mut collapsed[i], &mut views[i], sources)
             {
                 requested = Some(event);
             }
@@ -253,12 +286,14 @@ impl Group {
     fn show(
         &self,
         ui: &mut Ui,
-        location: Location,
+        controls: &Controls<'_>,
         required: bool,
         collapsed: &mut bool,
-        on: bool,
+        view: &mut View,
         sources: Sources,
     ) -> Option<Event> {
+        let location = controls.location;
+        let on = controls.writable && controls.connected;
         let mods = location == Location::Mods;
         let label = if required { "Required" } else { "Optional" };
         let count = self.items.len();
@@ -334,10 +369,35 @@ impl Group {
             );
         }
         if !*collapsed {
-            column_header(ui, mods);
-            for item in &self.items {
-                if let Some(op) = item.show(ui, mods, required, on, sources) {
-                    event = Some(Event::Apply(op, vec![item.file.clone()]));
+            column_header(ui, mods, view);
+            let split = self.items.partition_point(|v| v.state != State::Disabled);
+            let mut rows = self.items.iter().collect::<Vec<_>>();
+            let (active, disabled) = rows.split_at_mut(split);
+            for (i, section) in [active, disabled].into_iter().enumerate() {
+                if section.is_empty() {
+                    continue;
+                }
+                // Required and Optional already have a show/hide control.
+                // Add subheadings only when there are disabled copies.
+                if mods && split < self.items.len() {
+                    let label = if i == 1 {
+                        "Disabled mods"
+                    } else if self.missing > 0 {
+                        "Available mods"
+                    } else {
+                        "Enabled mods"
+                    };
+                    let r = row(ui, SECTION_HEIGHT);
+                    view.section(ui, r, i, label, section.len());
+                    if view.folded[i] {
+                        continue;
+                    }
+                }
+                view.arrange_shared(section, |item| item.state == State::Update);
+                for item in section {
+                    if let Some(op) = item.show(ui, mods, required, on, sources) {
+                        event = Some(Event::Apply(op, vec![item.file.clone()]));
+                    }
                 }
             }
         }
@@ -467,6 +527,7 @@ impl EntryRow {
                     State::Disabled => ("Disabled", STEEL),
                     State::Withdrawn => ("Withdrawn", WARN),
                     State::Needed => ("Dependency", LIGHT),
+                    State::Previous => ("Imported", LIGHT),
                     State::Installed => ("Installed", GOOD),
                 };
                 tag(ui, c.status, label, tint);
@@ -498,7 +559,7 @@ impl EntryRow {
                 }
                 State::Missing if !mods => Some(("Missing", WARN)),
                 State::Withdrawn => Some(("To remove", WARN)),
-                State::Missing | State::Needed => Some(("—", MUTED)),
+                State::Missing | State::Needed | State::Previous => Some(("—", MUTED)),
                 _ => Some(("Up to date", GOOD)),
             };
             if let Some((text, color)) = status {
@@ -547,7 +608,7 @@ impl EntryRow {
             State::Withdrawn => ActionStyle::Stop
                 .button(ui, button, None, "Remove", on, 14.)
                 .then_some(SharedAction::Remove),
-            State::Needed => ActionStyle::Secondary
+            State::Needed | State::Previous => ActionStyle::Secondary
                 .button(ui, button, None, "Keep", on, 14.)
                 .then_some(SharedAction::Keep),
             _ if required => {

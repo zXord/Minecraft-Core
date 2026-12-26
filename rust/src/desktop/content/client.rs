@@ -29,6 +29,7 @@ enum State {
     Update,
     Withdrawn,
     Needed,
+    Previous,
 }
 
 struct EntryRow {
@@ -55,16 +56,24 @@ struct Group {
 pub(super) struct Table {
     pub(super) offered: Vec<Value>,
     groups: [Group; 2],
+    repairs: Option<Changes>,
     restore: BTreeSet<String>,
+    // Local files that already appear under Required. A matching import
+    // remains under the user's control, even when hidden from My Mods.
+    required_local: BTreeSet<usize>,
 }
 
 impl Table {
     pub(super) fn new(offered: Vec<Value>, items: &[Item], changes: &Changes) -> Self {
         let mut groups: [Group; 2] = Default::default();
-        let by_name = items
-            .iter()
-            .map(|v| (v.file.to_lowercase(), v))
-            .collect::<BTreeMap<_, _>>();
+        let mut by_name = BTreeMap::new();
+        let mut required_local = BTreeSet::new();
+        for (i, item) in items.iter().enumerate() {
+            let key = item.file.to_lowercase();
+            if item.enabled || !by_name.contains_key(&key) {
+                by_name.insert(key, i);
+            }
+        }
         let mut seen = BTreeSet::new();
         let changed = changes
             .changed
@@ -72,12 +81,14 @@ impl Table {
             .map(String::as_str)
             .collect::<BTreeSet<_>>();
         let dependencies = changes.keep.iter().collect::<BTreeSet<_>>();
+        let previous = changes.previous.iter().collect::<BTreeSet<_>>();
         for data in &offered {
             let Some(name) = data["fileName"].as_str() else {
                 continue;
             };
             let key = name.to_lowercase();
-            let local = by_name.get(&key);
+            let index = by_name.get(&key).copied();
+            let local = index.map(|i| &items[i]);
             let optional = data["required"] == false || key.ends_with(".zip");
             seen.insert(key);
             let group = &mut groups[usize::from(optional)];
@@ -95,17 +106,37 @@ impl Table {
                 }
                 _ => State::Installed,
             };
+            let same_jar = index.filter(|&i| {
+                items[i].location == Location::Mods
+                    && data["sha256"].as_str().is_some_and(|sha| {
+                        sha.len() == 64 && sha.eq_ignore_ascii_case(&items[i].sha256)
+                    })
+            });
+            if !optional
+                && state == State::Installed
+                && let Some(i) = same_jar
+                && !items[i].managed
+            {
+                required_local.insert(i);
+            }
+            let catalog = friend::has_catalog_ids(data);
             let restore = changes.restore.contains(name);
             if matches!(state, State::Update | State::Missing) {
                 if restore {
                     group.local += 1;
-                } else if !friend::has_catalog_ids(data) {
+                } else if !catalog {
                     group.server_only += 1;
                 }
             }
-            let title = data["name"]
-                .as_str()
-                .filter(|s| !s.is_empty())
+            // Older hosts sent the catalog's release label as the title.
+            // Reuse local metadata only when the host advertises those exact bytes.
+            let advertised = data["name"].as_str().filter(|s| !s.is_empty());
+            let title = same_jar
+                .filter(|_| {
+                    catalog || advertised.is_none() || data["name"] == data["versionNumber"]
+                })
+                .and_then(|i| mods::mod_title(&items[i].info))
+                .or(advertised)
                 .unwrap_or(name)
                 .to_owned();
             let version = crate::mods::version::recorded(data)
@@ -123,15 +154,16 @@ impl Table {
                 version,
                 state,
                 owned: local.is_some_and(|v| v.managed),
-                catalog: friend::has_catalog_ids(data),
+                catalog,
                 restore,
                 dependency: None,
             });
         }
-        for item in items
-            .iter()
-            .filter(|v| v.managed && !seen.contains(&v.file.to_lowercase()))
-        {
+        for item in items.iter().filter(|v| {
+            v.managed
+                && !seen.contains(&v.file.to_lowercase())
+                && !changes.replaced.contains_key(&v.file)
+        }) {
             let dependency = dependencies
                 .contains(&item.file)
                 .then(|| "Required as a dependency".into());
@@ -141,6 +173,8 @@ impl Table {
                 version: item.version.clone(),
                 state: if dependency.is_some() {
                     State::Needed
+                } else if previous.contains(&item.file) {
+                    State::Previous
                 } else {
                     State::Withdrawn
                 },
@@ -150,10 +184,22 @@ impl Table {
                 dependency,
             });
         }
+        for group in &mut groups {
+            group.items.sort_by_cached_key(|v| {
+                let name = if v.file.ends_with(".zip") {
+                    &v.file
+                } else {
+                    &v.title
+                };
+                (v.state == State::Disabled, name.to_lowercase())
+            });
+        }
         Self {
             offered,
             groups,
             restore: changes.restore.clone(),
+            repairs: (changes.repairs() > 0).then(|| changes.clone()),
+            required_local,
         }
     }
 }
@@ -171,6 +217,7 @@ pub(super) struct Transfer {
 
 enum Event {
     Refresh,
+    Repair,
     Switch,
     Retry,
     Apply(SharedAction, Vec<String>),
@@ -250,6 +297,45 @@ impl Desktop {
     fn client_action(&mut self, event: Event) -> Result<()> {
         match event {
             Event::Switch => self.switch_source()?,
+            Event::Repair => {
+                let changes = self
+                    .content
+                    .data
+                    .remote
+                    .repairs
+                    .clone()
+                    .context("Refresh the client files first.")?;
+                let root = self.root()?;
+                let id = self.id();
+                let mut body = "The current server files are installed. Older copies will be saved outside the mods folder.\n".to_owned();
+                for (name, pair) in changes.replaced.iter().filter(|(_, pair)| pair.installed) {
+                    body.push_str(&format!("\n{name} → {}", pair.current));
+                }
+                self.confirm(
+                    crate::desktop::Confirmation::Standard,
+                    "Repair duplicate mods",
+                    body,
+                    "Repair mods",
+                    move |app| {
+                        ensure!(
+                            app.id() == id
+                                && app.content.data.remote.repairs.as_ref() == Some(&changes),
+                            "Refresh the client files first."
+                        );
+                        app.run(
+                            "Repairing mods",
+                            move |_, job| crate::management::repair_copies(&root, &changes, &job),
+                            |app, _| {
+                                app.reset_client_checks();
+                                app.refresh_content();
+                                app.notify("Current server mods kept. Older copies saved.");
+                                Ok(())
+                            },
+                        );
+                        Ok(())
+                    },
+                );
+            }
             Event::Refresh => {
                 self.refresh_content();
             }
@@ -288,22 +374,152 @@ impl Desktop {
         Ok(())
     }
 
+    fn pack_contents(&mut self, ui: &mut Ui, count: usize) {
+        let r = row(ui, 50.);
+        let response = hit(ui, r, "Included in modpack", true);
+        surface(
+            ui,
+            r,
+            10,
+            if response.hovered() { BUTTON } else { PANEL },
+            Stroke::NONE,
+        );
+        glyph(
+            ui,
+            r.left_center() + vec2(25., 0.),
+            Icon::LockKeyhole,
+            17.,
+            LIGHT,
+        );
+        let label = left(
+            ui,
+            r.left_center() + vec2(45., 0.),
+            "Included in modpack",
+            medium(16.),
+            WHITE,
+        );
+        left(
+            ui,
+            label.right_center() + vec2(12., 0.),
+            count.to_string(),
+            regular(15.),
+            DIM,
+        );
+        glyph(
+            ui,
+            r.right_center() - vec2(25., 0.),
+            if self.content.show_pack_files {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            },
+            17.,
+            LIGHT,
+        );
+        focus(ui, &response);
+        if response.clicked() {
+            self.content.show_pack_files ^= true;
+            if self.content.show_pack_files {
+                ui.scroll_to_rect(r, Some(Align::Min));
+            }
+        }
+        if !self.content.show_pack_files {
+            return;
+        }
+        row(ui, 8.);
+        let field = row(ui, 38.);
+        Entry {
+            px: 15.,
+            ..Default::default()
+        }
+        .search(
+            ui,
+            field,
+            &mut self.content.pack_filter,
+            "Search pack files",
+        );
+        row(ui, 6.);
+        let data = &self.content.data;
+        let mut files = data.index().matching(&self.content.pack_filter);
+        files.retain(|row| data.items[row.index].managed);
+        if files.is_empty() {
+            let r = row(ui, 42.);
+            mid(ui, r.center(), "No matching files", regular(15.), DIM);
+        } else {
+            // The outer page also scrolls. Reserve five complete rows here
+            // even when the list starts below the fold, then shrink short lists.
+            const ROW_HEIGHT: f32 = 42.;
+            egui::ScrollArea::vertical()
+                .id_salt(("pack-files", self.content.location))
+                .min_scrolled_height(5. * ROW_HEIGHT)
+                .max_height(5. * ROW_HEIGHT)
+                .auto_shrink([false, true])
+                .show_rows(ui, ROW_HEIGHT, files.len(), |ui, range| {
+                    for i in range {
+                        let item = &data.items[files[i].index];
+                        let r = line(ui, ROW_HEIGHT).shrink2(vec2(15., 0.));
+                        let label = if item.enabled {
+                            &item.version
+                        } else {
+                            "Disabled"
+                        };
+                        let version = if label.is_empty() {
+                            0.
+                        } else {
+                            r.width().min(540.) * 0.33
+                        };
+                        truncate(
+                            ui,
+                            at(r.left(), r.top(), r.width() - version, r.height()),
+                            &item.name,
+                            medium(15.),
+                            WHITE,
+                            Align::Min,
+                        );
+                        if version > 0. {
+                            truncate(
+                                ui,
+                                at(r.right() - version + 8., r.top(), version - 8., r.height()),
+                                label,
+                                regular(14.),
+                                MUTED,
+                                Align::Max,
+                            );
+                        }
+                        ui.interact(r, ui.id().with(("file", i)), egui::Sense::hover())
+                            .on_hover_text(&item.file);
+                    }
+                });
+        }
+    }
+
     pub(super) fn client_installed(&mut self, ui: &mut Ui, writable: bool) -> Result<()> {
         let location = self.content.location;
-        if self.standalone() {
+        if self.standalone() || self.friend.managed {
             if location == Location::Shaders {
                 let info = row(ui, 38.);
                 truncate(
                     ui,
                     info,
-                    "Shader packs need a compatible shader mod. Install one from the Mods tab.",
+                    if self.friend.managed {
+                        "Shader packs need a compatible shader mod."
+                    } else {
+                        "Shader packs need a compatible shader mod. Install one from the Mods tab."
+                    },
                     regular(15.),
                     LIGHT,
                     egui::Align::Min,
                 );
             }
-            if self.content.data.items.is_empty() {
-                let (browse, files) = empty_library(ui, location, writable);
+            let included = self
+                .content
+                .data
+                .items
+                .iter()
+                .filter(|item| item.managed)
+                .count();
+            if included == self.content.data.items.len() {
+                let (browse, files) = empty_library(ui, location, writable, self.friend.managed);
                 if browse {
                     self.content.select_mode(Mode::Browse);
                 }
@@ -312,6 +528,10 @@ impl Desktop {
                 }
             } else {
                 self.local_table(ui, writable)?;
+            }
+            if self.friend.managed && included > 0 {
+                row(ui, 14.);
+                self.pack_contents(ui, included);
             }
             return Ok(());
         }
@@ -351,6 +571,7 @@ impl Desktop {
             ui,
             controls,
             &mut self.content.collapsed,
+            &mut self.content.shared_views,
             data.unavailable.as_deref(),
         ) {
             self.client_action(event)?;
@@ -474,6 +695,65 @@ pub(super) fn fixture_manual(content: &mut Content, name: &str) {
                 .collect(),
         );
     }
+}
+
+#[test]
+fn local_and_required_rows_overlap_only_for_identical_enabled_unmanaged_mods() {
+    let mut data = Listing::default();
+    fixture(&mut data, "client-list");
+    let mut offered = std::mem::take(&mut data.remote.offered);
+    let hash = "ab".repeat(32);
+    for (v, item) in offered.iter_mut().zip(&mut data.items) {
+        v["sha256"] = hash.to_uppercase().into();
+        item.managed = false;
+        item.sha256 = hash.clone();
+    }
+    let overlap = |data: &Listing| {
+        Table::new(offered.clone(), &data.items, &Changes::default()).required_local
+    };
+    assert_eq!(overlap(&data), BTreeSet::from([0, 1]));
+    data.items[0].managed = true;
+    data.items[1].enabled = false;
+    assert!(overlap(&data).is_empty());
+    data.items[1].enabled = true;
+    data.items[1].sha256 = "ca".repeat(32);
+    assert!(overlap(&data).is_empty());
+    data.items[1].sha256 = hash;
+    let mut disabled = data.items[1].clone();
+    disabled.enabled = false;
+    data.items.push(disabled);
+    assert_eq!(overlap(&data), BTreeSet::from([1]));
+    let mut changes = Changes::default();
+    changes.changed.push(data.items[1].file.clone());
+    assert!(
+        Table::new(offered, &data.items, &changes)
+            .required_local
+            .is_empty()
+    );
+}
+
+#[test]
+fn shared_titles_recover_from_an_older_host_only_for_the_same_jar() {
+    let mut data = Listing::default();
+    fixture(&mut data, "client-list");
+    let mut offered = data.remote.offered;
+    for (i, (item, row)) in data.items.iter_mut().zip(&mut offered).enumerate() {
+        item.sha256 = format!("{i:064x}");
+        item.info.name = item.name.clone();
+        row["sha256"] = item.sha256.to_uppercase().into();
+        row["name"] = "[Fabric] v1.2".into();
+        row["projectId"] = "example1".into();
+        row["versionId"] = "version1".into();
+    }
+    offered[1]["sha256"] = "ca".repeat(32).into();
+    offered[1]["name"] = "New host title".into();
+    offered[2]["name"] = "1.2".into();
+    data.items[2].enabled = false;
+    let table = Table::new(offered, &data.items, &Changes::default());
+    assert_eq!(table.groups[0].items[0].title, "Core Library");
+    assert_eq!(table.groups[0].items[1].title, "New host title");
+    assert_eq!(table.groups[1].items[0].title, "Optional Utilities");
+    assert!(table.groups[1].items[0].state == State::Disabled);
 }
 
 #[test]

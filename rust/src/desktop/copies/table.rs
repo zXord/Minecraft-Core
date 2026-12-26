@@ -22,7 +22,6 @@ fn command(ui: &mut Ui, r: Rect, kind: (&str, Icon, &str), index: usize, enabled
     }
     glyph(ui, r.center(), icon, 18., ink);
     focus(ui, &action);
-    focus(ui, &action);
     action.clicked() && enabled
 }
 impl Desktop {

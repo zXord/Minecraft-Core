@@ -27,6 +27,11 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio_util::io::ReaderStream;
+mod listing;
+#[cfg(test)]
+mod pack_tests;
+mod packs;
+use listing::Listing;
 
 struct Peer {
     id: String,
@@ -50,7 +55,15 @@ struct Service {
     rates: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     process: Mutex<Option<Process>>,
     // Bound total disk work even when several players connect together.
-    content_scan: Mutex<()>,
+    // Only keep identities for the latest set of verified content hashes.
+    content_scan: Mutex<HashMap<String, (String, String)>>,
+    // Each route has distinct fields and must only share its own response.
+    server_info: Listing,
+    mods: Listing,
+    resources: Listing,
+    shaders: Listing,
+    pack_files: Mutex<Option<packs::Index>>,
+    pack_reads: Arc<tokio::sync::Semaphore>,
 }
 type Shared = Arc<Service>;
 
@@ -70,7 +83,7 @@ impl Service {
     fn content(&self, kind: &str, direct: bool) -> Result<Vec<Value>> {
         let location = crate::mods::Location::shared_folder(kind)?;
         let store = crate::mods::Store::new(&self.root, crate::profile::Kind::Server);
-        let _scan = self.content_scan.lock().unwrap_or_else(|e| e.into_inner());
+        let mut identities = self.content_scan.lock().unwrap_or_else(|e| e.into_inner());
         let dir = self.root.child(&format!("client/{kind}"))?;
         if !dir.try_exists()? {
             return Ok(vec![]);
@@ -94,6 +107,7 @@ impl Service {
             }
         }
         names.sort_unstable();
+        let next = Mutex::new(HashMap::new());
         let rows = crate::job::Job::default().map_files(names.len(), "Reading shared files", |i| {
             let name = names[i].as_str();
             let path = self.root.child(&format!("client/{kind}/{name}"))?;
@@ -102,13 +116,27 @@ impl Service {
             }
             let meta = path.metadata()?;
             let (checksum, sha) = hashes(&path)?;
-            let after = path.metadata()?;
-            ensure!(meta.len() == after.len() && meta.modified()? == after.modified()?, "Shared content changed during inspection");
             let required = kind == "mods" && required_by_name.get(name).copied().unwrap_or(true);
             let data: Value = read_or_default(&self.root.child(&store.manifest(location, name)?)?)?;
             let data = if data["sha256"].as_str().is_some_and(|hash| !hash.is_empty() && !hash.eq_ignore_ascii_case(&sha)) {
                 Value::Null
             } else { data };
+            let (title, primary) = if kind == "mods" {
+                let identity = identities.get(&sha).cloned().unwrap_or_else(|| {
+                    let info = crate::mods::primary(&path).unwrap_or_default();
+                    let title = crate::mods::mod_title(&info).filter(|s|s.len()<=256).unwrap_or_default().to_owned();
+                    let id = if info.id.len() <= 128 {info.id} else {String::new()};
+                    (id,title)
+                });
+                let title = crate::mods::shared_title(&data, &identity.1, name);
+                let id = (!identity.0.is_empty()).then(||identity.0.clone());
+                next.lock().unwrap().insert(sha.clone(),identity);
+                (title,id)
+            } else {
+                (data["name"].clone(),None)
+            };
+            let after = path.metadata()?;
+            ensure!(meta.len() == after.len() && meta.modified()? == after.modified()?, "Shared content changed during inspection");
             let route = direct.then(|| {
                 let encoded = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC);
                 if kind == "mods" {
@@ -119,8 +147,11 @@ impl Service {
             });
             Ok(Some(json!({"fileName":name,"location":"client","size":meta.len(),"checksum":checksum,"sha256":sha,
                 "lastModified":DateTime::<Utc>::from(meta.modified()?).to_rfc3339(),"required":required,"downloadUrl":route,
-                "projectId":data["projectId"],"versionId":data["versionId"],"versionNumber":data["versionNumber"],"name":data["name"]})))
+                "primaryModId":primary,"projectId":data["projectId"],"versionId":data["versionId"],"versionNumber":data["versionNumber"],"name":title})))
         })?;
+        if kind == "mods" {
+            *identities = next.into_inner().unwrap();
+        }
         Ok(rows.into_iter().flatten().collect())
     }
     fn companion(&self) -> Result<(Value, Option<String>)> {
@@ -195,6 +226,13 @@ impl Service {
             Ok((descriptor, title)) => {
                 // The descriptor is compared exactly to verify the pairing.
                 // Older launchers ignore optional server display metadata.
+                if descriptor["status"] == "ready" {
+                    info["clientPackDownload"] = if direct {
+                        packs::offer(&self.profile, &descriptor).unwrap_or_default()
+                    } else {
+                        Value::Null
+                    };
+                }
                 info["clientModpack"] = descriptor;
                 if let Some(title) = title {
                     info["serverInfo"]["packTitle"] = title.into();
@@ -304,20 +342,25 @@ async fn content_response(action: impl FnOnce() -> Result<Value> + Send + 'stati
     }
 }
 async fn server_info(State(service): State<Shared>) -> Response {
-    content_response(move || service.info()).await
+    let reader = service.clone();
+    service.server_info.read(move || reader.info()).await
 }
-async fn mods(State(s): State<Shared>) -> Response {
-    content_response(move||{
+async fn mods(State(service): State<Shared>) -> Response {
+    let s = service.clone();
+    service.mods.read(move || {
         let direct = Server::downloads_enabled(&s.root);
-        let client=s.content("mods", direct)?;
+        let client = s.content("mods", direct)?;
         Ok(json!({"success":true,"allowServerDownloads":direct,"mods":{"server":[],"client":client,"both":[],"total":client.len()}}))
     }).await
 }
-async fn assets(State(s): State<Shared>, Path(kind): Path<String>) -> Response {
-    if !matches!(kind.as_str(), "shaderpacks" | "resourcepacks") {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    content_response(move || {
+async fn assets(State(service): State<Shared>, Path(kind): Path<String>) -> Response {
+    let listing = match kind.as_str() {
+        "shaderpacks" => &service.shaders,
+        "resourcepacks" => &service.resources,
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let s = service.clone();
+    listing.read(move || {
         let direct = Server::downloads_enabled(&s.root);
         Ok(json!({"success":true,"type":kind,"allowServerDownloads":direct,"items":s.content(&kind,direct)?}))
     }).await
@@ -410,6 +453,12 @@ fn app(service: Shared) -> Router {
         .route("/api/mods/download/{name}", get(mod_file))
         .route("/api/assets/list/{kind}", get(assets))
         .route("/api/assets/download/{kind}/{name}", get(asset_file))
+        .route("/api/client-pack/download/{archive}", get(packs::archive))
+        .route("/api/client-pack/files/{archive}", get(packs::files))
+        .route(
+            "/api/client-pack/download/{archive}/{object}",
+            get(packs::file),
+        )
         .route_layer(middleware::from_fn_with_state(
             service.clone(),
             authenticate,
@@ -440,7 +489,13 @@ impl Management {
             peers: Mutex::new(HashMap::new()),
             rates: Mutex::new(HashMap::new()),
             process: Mutex::new(None),
-            content_scan: Mutex::new(()),
+            content_scan: Mutex::default(),
+            server_info: Listing::default(),
+            mods: Listing::default(),
+            resources: Listing::default(),
+            shaders: Listing::default(),
+            pack_files: Mutex::default(),
+            pack_reads: Arc::new(tokio::sync::Semaphore::new(3)),
         });
         let listener = tls::Listener::bind(bind, identity.config, app(service.clone()))
             .context("Cannot start the management server")?;

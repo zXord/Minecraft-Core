@@ -10,6 +10,19 @@ pub struct Space {
     pub available: Option<u64>,
 }
 impl Space {
+    /// A stopped file-only update journals changed paths in place. Only
+    /// running Java needs a separate tree to isolate arbitrary mod writes.
+    pub fn for_start(self, options: Start) -> Self {
+        if options.running || options.test_before_update {
+            return self;
+        }
+        Self {
+            candidate: 0,
+            reserve: 0,
+            ..self
+        }
+        .with_reserve()
+    }
     pub fn required(&self) -> u64 {
         self.staged
             .saturating_add(self.backup)
@@ -67,8 +80,13 @@ impl Space {
                 result.candidate = result.candidate.saturating_add(size);
             }
         }
+        result.available = Self::free_at(root)?;
+        Ok(result.with_reserve())
+    }
+    pub(crate) fn free_at(_root: &Root) -> Result<Option<u64>> {
         #[cfg(windows)]
         {
+            let root = _root;
             use std::os::windows::ffi::OsStrExt;
             use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
             let path = root
@@ -91,9 +109,10 @@ impl Space {
                 return Err(std::io::Error::last_os_error())
                     .context("Could not check available disk space");
             }
-            result.available = Some(free);
+            Ok(Some(free))
         }
-        Ok(result.with_reserve())
+        #[cfg(not(windows))]
+        Ok(None)
     }
 }
 

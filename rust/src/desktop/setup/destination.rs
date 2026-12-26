@@ -112,7 +112,7 @@ impl Wizard {
         self.connection_log.clear();
         self.connection_error = None;
     }
-    pub(super) fn set_parent(&mut self, path: Option<PathBuf>) -> Result<()> {
+    pub(in crate::desktop) fn set_parent(&mut self, path: Option<PathBuf>) -> Result<()> {
         let next = path.as_deref().map(existing_parent).transpose()?;
         if self.folder.is_some() && self.prepared.is_none() {
             // The EULA may have come from the previously opened folder.

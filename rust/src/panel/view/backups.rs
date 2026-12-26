@@ -64,7 +64,7 @@ impl Page<'_> {
         );
         write!(
             html,
-            "<div class=schedule>{}<div>Time (24h)<div class=controls><input type=number min=0 max=23 aria-label=Hour name=hour value='{}' required>:<input type=number min=0 max=59 aria-label=Minute name=minute value='{}' required></div></div><div>Content{} {}</div>{}{}</div></section></form></details>",
+            "<div class=schedule>{}<div>Time (24h)<div class=controls><input type=number min=0 max=23 aria-label=Hour name=hour value='{}' required>:<input type=number min=0 max=59 aria-label=Minute name=minute value='{}' required></div></div><div>Content{} {}</div>{}{}</div>{}</section></form></details>",
             select(
                 "Frequency",
                 "frequency",
@@ -76,7 +76,12 @@ impl Page<'_> {
             toggle("Full server", "full", schedule.scope == Scope::Full),
             toggle("World only", "world", schedule.scope == Scope::World),
             day,
-            checkbox("Run on app launch", "runOnLaunch", schedule.run_on_launch)
+            checkbox("Run on app launch", "runOnLaunch", schedule.run_on_launch),
+            checkbox(
+                "Only after player activity",
+                "onlyAfterPlay",
+                schedule.only_after_play
+            )
         )?;
         write!(
             html,

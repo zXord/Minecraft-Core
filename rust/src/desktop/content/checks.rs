@@ -50,7 +50,74 @@ impl Content {
 }
 
 impl Desktop {
-    pub(super) fn auto_updates(&self) -> bool {
+    pub(in crate::desktop) fn content_progress(&self) -> Option<crate::job::Progress> {
+        if let Some(task) = self
+            .task
+            .as_ref()
+            .filter(|task| task.label == "Checking for updates")
+        {
+            return Some(task.job.progress());
+        }
+        if self.kind() == Some(Kind::Server) {
+            return self.server.pending.progress();
+        }
+        if self.page == Page::Mods
+            && let Some(scan) = &self.content.update_scan
+        {
+            return Some(scan.job.progress());
+        }
+        self.client_check_progress()
+    }
+    pub(in crate::desktop) fn client_update_count(&self) -> usize {
+        [Location::Mods, Location::Shaders, Location::Resources]
+            .into_iter()
+            .map(|loc| self.tab_update_count(Some(loc)))
+            .sum()
+    }
+    pub(in crate::desktop) fn tab_update_count(&self, location: Option<Location>) -> usize {
+        let Some(loc) = location else {
+            if self.kind() != Some(Kind::Server) {
+                return 0;
+            }
+            let Some(watch) = &self.server.pack_watch else {
+                return 0;
+            };
+            return self.inbox.as_ref().map_or(0, |inbox| {
+                inbox.unread_matching(&watch.server, Some(&watch.identity))
+            });
+        };
+        if self.kind() == Some(Kind::Server) {
+            return self.server.pending.count_for(loc);
+        }
+        if self.vanilla_profile() && loc != Location::Resources {
+            return 0;
+        }
+        if self.content.location == loc
+            && let Some(offers) = &self.content.updates
+        {
+            return offers.len();
+        }
+        if loc == Location::Mods && !self.friend.managed {
+            return self
+                .client_mod_check()
+                .map_or(0, |check| check.updates.len());
+        }
+        self.friend.asset_updates.count_for(loc)
+    }
+    pub(super) fn short_check_label(&self) -> String {
+        self.content_progress()
+            .and_then(|p| p.catalog_percent())
+            .map_or_else(|| "Checking…".into(), |p| format!("Checking  ·  {p}%"))
+    }
+    pub(super) fn checking_label(&self) -> String {
+        self.content_progress()
+            .and_then(|p| p.catalog_percent())
+            .map_or_else(
+                || "Checking for updates…".into(),
+                |p| format!("Checking for updates  ·  {p}%"),
+            )
+    }
+    pub(in crate::desktop) fn auto_updates(&self) -> bool {
         self.instance
             .as_ref()
             .is_none_or(|instance| instance.extra.get(AUTO) != Some(&Value::Bool(false)))
@@ -82,13 +149,18 @@ impl Desktop {
         if self.worker.is_none()
             || !self.auto_updates()
             || !self.content.checked
-            || self.content.data.managed && self.content.location == Location::Mods
+            || self.kind() == Some(Kind::Server)
+                && self.content.data.managed
+                && self.content.location == Location::Mods
         {
             return Ok(());
         }
         if let Some(scan) = &self.content.update_scan {
             match scan.result.try_recv() {
-                Ok(Ok(list)) => self.content.updates = Some(list),
+                Ok(Ok(list)) => {
+                    self.content.updates = Some(list);
+                    self.remember_updates()?;
+                }
                 Ok(Err(error)) => self.record(&error.to_string(), crate::diagnostics::Level::Debug),
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),
                 Err(mpsc::TryRecvError::Disconnected) => {}
@@ -102,10 +174,10 @@ impl Desktop {
                 .request_repaint_after(INTERVAL.saturating_sub(last.elapsed()));
             return Ok(());
         }
-        let list = self.content.project_rows();
-        if list.is_empty() || self.busy() {
+        if !self.content.has_projects() || self.busy() {
             return Ok(());
         }
+        let list = self.content.data.items.clone();
         let root = self.root()?;
         let (mc, loader) = self.content.current_target();
         let job = Job::default();
@@ -129,19 +201,19 @@ impl Desktop {
 
 impl Desktop {
     pub(super) fn review_updates(&mut self) -> Result<()> {
+        self.review_set(self.content.updates.clone().unwrap_or_default(), false)
+    }
+
+    fn review_set(&mut self, updates: Vec<(Item, Release)>, linked: bool) -> Result<()> {
         let instance = self.selected()?.clone();
         let (mc, loader) = self.content.current_target();
-        let requests = mods::rows::update_requests(
-            &self.content.data.items,
-            self.content.updates.as_deref().unwrap_or_default(),
-            &mc,
-            &loader,
-        );
+        let requests =
+            mods::rows::update_requests(&self.content.data.items, &updates, &mc, &loader);
         let Some(first) = requests.first().cloned() else {
             return Ok(());
         };
         if requests.len() == 1 {
-            return self.propose_mod(first);
+            return self.propose_for(first, updates.into_iter().next().map(|(item, _)| item));
         }
         self.content.allow_incompatible = false;
         self.run(
@@ -150,7 +222,15 @@ impl Desktop {
                 let root = instance.root()?;
                 let store = Store::new(&root, instance.kind);
                 let combined = store.propose_updates(&hub.web, &requests, &job)?;
-                let guide = review::Guide::load(
+                ensure!(
+                    !combined.conflicts.is_empty()
+                        || updates
+                            .iter()
+                            .zip(&requests)
+                            .all(|((item, _), request)| combined.covers_update(item, request)),
+                    "The mod list changed. Check updates again."
+                );
+                let mut guide = review::Guide::load(
                     &mods::Copies::default(),
                     &combined,
                     &first,
@@ -159,6 +239,11 @@ impl Desktop {
                     &hub.web,
                     &job,
                 )?;
+                if linked && guide.linked.is_none() {
+                    guide.linked = Some(
+                        "These mods need compatible versions of their shared libraries.".into(),
+                    );
+                }
                 Ok(InstallReview {
                     copies: Default::default(),
                     request: first,
@@ -180,6 +265,16 @@ impl Desktop {
     /// An installed update always uses the running instance's target. A
     /// different game version entered on the Find tab is a search filter.
     pub(super) fn review_update(&mut self, item: Item, file: Release) -> Result<()> {
+        let mut linked = mods::rows::linked_updates(
+            &self.hub.web,
+            &self.content.data.items,
+            self.content.updates.as_deref().unwrap_or_default(),
+            (item, file),
+        );
+        if linked.len() > 1 {
+            return self.review_set(linked, true);
+        }
+        let (item, file) = linked.pop().context("Missing update")?;
         let target = self.content.locations_for(&item);
         ensure!(
             !target.is_empty(),
@@ -202,7 +297,10 @@ impl Desktop {
             let panel = row(ui, 76.);
             surface(ui, panel, 12, PANEL, Stroke::new(1_f32, EDGE));
             let empty = self.content.data.items.is_empty();
-            let managed = self.content.data.managed && self.content.location == Location::Mods;
+            let managed = self.content.data.managed
+                && self.content.location == Location::Mods
+                && (self.kind() == Some(Kind::Server)
+                    || self.content.data.items.iter().all(|i| i.managed));
             let note = if managed {
                 "Your modpack manages these updates."
             } else if empty {
@@ -233,7 +331,7 @@ impl Desktop {
                 .as_ref()
                 .is_some_and(|task| task.label == "Checking for updates");
         let title = if scanning {
-            "Checking for updates…".to_owned()
+            self.checking_label()
         } else {
             match count {
                 None => "Modrinth updates".to_owned(),
@@ -275,7 +373,11 @@ impl Desktop {
         for (item, file) in list {
             let r = row(ui, 78.);
             surface(ui, r, 11, PANEL, Stroke::new(1_f32, EDGE));
-            let line = at(r.left() + 18., r.top() + 13., r.width() - 369., 24.);
+            let mut line = at(r.left() + 18., r.top() + 13., r.width() - 369., 24.);
+            if item.location.kind() == "mod" {
+                mod_icon(ui, at(line.left(), r.center().y - 18., 36., 36.), item);
+                line.min.x += 46.;
+            }
             truncate(ui, line, &item.name, medium(16.), WHITE, Align::Min);
             truncate(
                 ui,

@@ -240,9 +240,13 @@ fn saved_server_nbt_preserves_unknown_metadata_and_is_idempotent() -> Result<()>
 #[ignore = "Reads the retained 1.21.1 QA client without launching a game"]
 fn existing_client_can_resolve_all_classpath_entries() -> Result<()> {
     let qa = Root::open(Path::new(&std::env::var("MC_QA_CLIENT")?))?;
-    let v = client::resolved(&qa, "1.21.1")?;
+    check_vanilla_classpath(&qa)
+}
+
+fn check_vanilla_classpath(qa: &Root) -> Result<()> {
+    let v = client::resolved(qa, "1.21.1")?;
     let auth = player();
-    let args = client::args(&qa, &v, &auth, 2, Some(&addr()))?;
+    let args = client::args(qa, &v, &auth, 2, Some(&addr()))?;
     assert!(args.contains(&"net.minecraft.client.main.Main".into()));
     assert!(!args.iter().any(|a| a.contains("\u{24}{")));
     let cp = args.iter().position(|s| s == "-cp").unwrap() + 1;
@@ -360,6 +364,9 @@ fn fresh_vanilla_install_and_a_second_validated_run() -> Result<()> {
     );
     let verified = client::check_files(&client, &rt, &job)?;
     assert!(verified.ready(), "{verified:?}");
+    // Check Quick Play arguments for the same fresh instance. A retained copy of
+    // the full client is unnecessary for the combined QA run.
+    check_vanilla_classpath(&client)?;
     println!("Checked {} installed files", verified.checked);
     let settings = client.child("options.txt")?;
     fs::write(&settings, b"test setting")?;

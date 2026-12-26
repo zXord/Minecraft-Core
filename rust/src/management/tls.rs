@@ -27,7 +27,11 @@ use std::{
     time::Duration,
 };
 use tokio::sync::oneshot;
+use tokio::time::timeout;
 use uuid::Uuid;
+
+#[cfg(all(windows, test))]
+mod tests;
 
 pub fn token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
@@ -156,6 +160,9 @@ pub fn transfer_client(pin: &str) -> Result<reqwest::Client> {
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(45))
+        // Reuse sockets in a download burst. Return idle host slots before
+        // the next periodic client status check.
+        .pool_idle_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .user_agent(crate::net::USER_AGENT)
         .build()?)
@@ -177,11 +184,43 @@ pub struct Listener {
     shutdown: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
+
+async fn serve_peer(
+    acceptor: tokio_rustls::TlsAcceptor,
+    socket: tokio::net::TcpStream,
+    service: axum::Router,
+    age: Duration,
+) {
+    let Ok(Ok(tls)) = timeout(Duration::from_secs(10), acceptor.accept(socket)).await else {
+        return;
+    };
+    let builder = Builder::new(TokioExecutor::new());
+    let connection = builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(service));
+    tokio::pin!(connection);
+    if timeout(age, &mut connection).await.is_err() {
+        // Stop taking new requests, send a clean TLS close on idle sockets
+        // and let a response already in flight finish within its own budget.
+        connection.as_mut().graceful_shutdown();
+        let _ = timeout(super::DOWNLOAD_TIMEOUT, connection).await;
+    }
+}
+
 impl Listener {
     pub fn bind(
         address: SocketAddr,
         config: Arc<rustls::ServerConfig>,
         router: axum::Router,
+    ) -> Result<Self> {
+        // Keep the 15-minute hard cap, including a download that starts
+        // immediately before we retire this pooled connection.
+        let age = Duration::from_secs(900) - super::DOWNLOAD_TIMEOUT;
+        Self::bind_for(address, config, router, age)
+    }
+    fn bind_for(
+        address: SocketAddr,
+        config: Arc<rustls::ServerConfig>,
+        router: axum::Router,
+        age: Duration,
     ) -> Result<Self> {
         ensure!(!address.ip().is_multicast(), "Invalid listen address");
         let listener = TcpListener::bind(address)?;
@@ -193,32 +232,34 @@ impl Listener {
             .max_blocking_threads(8)
             .build()?;
         let (shutdown, mut signal) = oneshot::channel();
-        let worker=thread::Builder::new().name("Minecraft HTTPS".into()).spawn(move||{
-            rt.block_on(async move{
-                let Ok(listener)=tokio::net::TcpListener::from_std(listener) else{return};
-                let acceptor=tokio_rustls::TlsAcceptor::from(config);
-                let permits=Arc::new(tokio::sync::Semaphore::new(64));
-                loop{
-                    tokio::select!{
-                        _=&mut signal=>break,
-                        accepted=listener.accept()=>{
-                            let Ok((socket,peer))=accepted else{break};
-                            let Ok(permit)=permits.clone().try_acquire_owned() else{continue;};
-                            let tls=acceptor.clone();
-                            let service=TowerToHyperService::new(router.clone().layer(axum::Extension(peer)));
-                            tokio::spawn(async move{
-                                let _permit=permit;
-                                let Ok(Ok(tls))=tokio::time::timeout(Duration::from_secs(10),tls.accept(socket)).await else{return};
-                                let builder=Builder::new(TokioExecutor::new());
-                                let connection=builder.serve_connection(TokioIo::new(tls),service);
-                                let _=tokio::time::timeout(Duration::from_secs(900),connection).await;
-                            });
-                        }
+        let worker = thread::Builder::new()
+            .name("Minecraft HTTPS".into())
+            .spawn(move || {
+                rt.block_on(async move {
+                    let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+                        return;
+                    };
+                    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                    let permits = Arc::new(tokio::sync::Semaphore::new(64));
+                    loop {
+                        let accepted = tokio::select! {
+                            _ = &mut signal => break,
+                            accepted = listener.accept() => accepted,
+                        };
+                        let Ok((socket, peer)) = accepted else { break };
+                        let Ok(permit) = permits.clone().try_acquire_owned() else {
+                            continue;
+                        };
+                        let tls = acceptor.clone();
+                        let service = router.clone().layer(axum::Extension(peer));
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            serve_peer(tls, socket, service, age).await;
+                        });
                     }
-                }
-            });
-            rt.shutdown_timeout(Duration::from_secs(2));
-        })?;
+                });
+                rt.shutdown_timeout(Duration::from_secs(2));
+            })?;
         Ok(Self {
             address,
             shutdown: Some(shutdown),
@@ -235,4 +276,49 @@ impl Drop for Listener {
             let _ = worker.join();
         }
     }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn retiring_a_connection_finishes_its_response_then_accepts_the_next_check() -> Result<()> {
+    use axum::{Extension, Router, routing::get};
+    let tmp = tempfile::tempdir()?;
+    let identity = Identity::open(&Root::open(tmp.path())?, "local", false)?;
+    let router = Router::new()
+        .route(
+            "/active",
+            get(|Extension(addr): Extension<SocketAddr>| async move {
+                tokio::time::sleep(Duration::from_millis(850)).await;
+                addr.to_string()
+            }),
+        )
+        .route(
+            "/status",
+            get(|Extension(addr): Extension<SocketAddr>| async move { addr.to_string() }),
+        );
+    let server = Listener::bind_for(
+        "127.0.0.1:0".parse()?,
+        identity.config,
+        router,
+        Duration::from_millis(450),
+    )?;
+    let web = client(&identity.pin)?;
+    let call = |path: &str| -> Result<SocketAddr> {
+        let response = web
+            .get(format!("https://{}/{path}", server.address))
+            .timeout(Duration::from_secs(5))
+            .send()?
+            .error_for_status()?;
+        Ok(response.text()?.parse()?)
+    };
+    let first = call("active")?;
+    let next = call("status")?;
+    assert_ne!(first, next, "the old connection should have drained");
+    thread::sleep(Duration::from_millis(800));
+    assert_ne!(
+        call("status")?,
+        next,
+        "an idle connection should retire too"
+    );
+    Ok(())
 }

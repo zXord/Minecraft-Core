@@ -1,23 +1,31 @@
 use super::*;
 use lifecycle::panel;
 
-fn active_stage(job: &Job, label: &str) -> &'static str {
+fn active_stage(job: &Job, label: &str, flow: crate::job::Traffic) -> &'static str {
     if job.check().is_err() {
         "Cancelling…"
+    } else if label == crate::backup::FINISHING_RESTORE {
+        crate::backup::FINISHING_RESTORE
     } else if job.committing() {
-        if label == "Publishing server files" {
-            "Saving server files"
-        } else {
-            "Checking server startup"
+        match label {
+            "Validating installed server" => "Starting server",
+            "Stopping validation server" => "Stopping test server",
+            "Checking server files" => "Checking server files",
+            s if s.starts_with("Verifying ") => "Checking server files",
+            _ => "Saving server files",
         }
     } else if label == "Verifying the server copy" || label == "Stopping validation server" {
         "Testing server locally"
-    } else if job.traffic().reusing() {
+    } else if label == "Checking server files" {
+        "Checking server files"
+    } else if label == "Applying changes" || label == "Publishing server files" {
+        "Saving server files"
+    } else if flow.reusing() {
         "Checking local copy"
+    } else if flow.transferring() || label.starts_with("Downloading") {
+        "Downloading files"
     } else if label.starts_with("Verifying") {
         "Checking files"
-    } else if label.starts_with("Downloading") {
-        "Downloading files"
     } else if label.starts_with("Back") || label.starts_with("Creating restore") {
         "Creating restore point"
     } else if label.is_empty() {
@@ -25,6 +33,40 @@ fn active_stage(job: &Job, label: &str) -> &'static str {
     } else {
         "Preparing files"
     }
+}
+
+#[test]
+fn final_restore_cleanup_is_not_reported_as_a_startup_check() -> Result<()> {
+    let job = Job::observed();
+    job.begin_commit()?;
+    for phase in ["Checking server files", "Verifying server.jar"] {
+        assert_eq!(
+            active_stage(&job, phase, job.traffic()),
+            "Checking server files"
+        );
+    }
+    assert_eq!(
+        active_stage(&job, crate::backup::FINISHING_RESTORE, job.traffic()),
+        "Finishing restore"
+    );
+    Ok(())
+}
+
+#[test]
+fn active_download_heading_survives_parallel_java_and_file_checks() {
+    let job = Job::observed();
+    let _stream = job.response(Some(100), "Mojang").unwrap();
+    for label in ["Downloading files", "Extracting Java", "Checking assets"] {
+        assert_eq!(
+            active_stage(&job, label, job.traffic()),
+            "Downloading files"
+        );
+    }
+    job.cancel();
+    assert_eq!(
+        active_stage(&job, "Extracting Java", job.traffic()),
+        "Cancelling…"
+    );
 }
 
 fn verification_label(verify: Option<&observations::Summary>) -> &'static str {
@@ -63,14 +105,17 @@ fn activity(ui: &mut Ui, task: &Task) {
     let progress = task.job.progress();
     let flow = task.job.traffic();
     let sources = transfer_summary(&task.job);
-    let fraction = if flow.transferring() {
+    let fraction = if progress.backup.is_none() && flow.transferring() {
         flow.fraction()
-    } else if progress.total > 1 {
+    } else if progress.total > 1 || progress.backup.is_some() && progress.total > 0 {
         Some(progress.fraction())
     } else {
         None
     };
-    let label = if !sources.is_empty() {
+    let backup = backup_summary(&progress);
+    let label = if let Some((_, detail)) = &backup {
+        detail.clone()
+    } else if !sources.is_empty() {
         sources
     } else if matches!(
         progress.label.as_str(),
@@ -94,7 +139,13 @@ fn activity(ui: &mut Ui, task: &Task) {
     truncate(
         ui,
         at(top.left(), top.top(), top.width() - 110., top.height()),
-        active_stage(&task.job, &progress.label),
+        backup
+            .as_ref()
+            .filter(|_| task.job.check().is_ok())
+            .map_or_else(
+                || active_stage(&task.job, &progress.label, flow),
+                |(title, _)| *title,
+            ),
         bold(25.),
         WHITE,
         Align::Min,

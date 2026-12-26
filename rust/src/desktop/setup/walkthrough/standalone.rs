@@ -27,6 +27,174 @@ fn local_client(base: &Root) -> Result<Window> {
     Ok(w)
 }
 
+#[test]
+#[ignore = "Exercises the standalone mod review in a disposable profile with Modrinth files"]
+fn native_personal_mod_update_reviews_its_linked_dependency() -> Result<()> {
+    use crate::{
+        job::Job,
+        mods::{self, Location, Store, compatibility::Review},
+        runtime::Runtime,
+    };
+    let temp = tempfile::tempdir()?;
+    let base = Root::open(temp.path())?;
+    let mut w = Window::open(&base.dir("launcher")?)?;
+    w.size = egui::vec2(1200., 800.);
+    let request = mods::fixtures::seed_pinned_pair(&base, &w.app.hub.web)?;
+    let game = base.dir("client")?;
+    let mut player = Instance::new(Kind::Client, "Local", game.path())?;
+    player
+        .extra
+        .insert("clientMode".into(), json!("standalone"));
+    let target = Runtime::new(&request.mc, &request.loader, "0.19.3")?;
+    write_json(
+        &game.child(CLIENT_CONFIG)?,
+        &json!({
+            "standaloneRuntime": target, "autoConnect":false
+        }),
+    )?;
+    crate::auth::test_account().save(&w.app.hub.profile, &player.id)?;
+    w.app.register(player)?;
+    w.dock("Content");
+    let job = Job::default();
+    let store = Store::new(&game, Kind::Client);
+    let old = store
+        .list(Location::Mods, &job)?
+        .into_iter()
+        .find(|m| m.project_id == request.release.project)
+        .context("Missing test mod")?;
+    let mut report = Review::example(&game, target);
+    report.updates = vec![(old, request.release)];
+    w.app.content.set_client_updates(&report);
+    w.settle();
+    w.click("Linked");
+    w.wait_for_step("Update files")?;
+    w.expect("Needed by Iris Shaders");
+    w.expect("Sodium");
+    w.click("Update files");
+    w.wait_for_step("Mod Name")?;
+    let items = store.list(Location::Mods, &job)?;
+    ensure!(items.len() == 2 && items.iter().all(|m| m.enabled));
+    for id in ["sZbVsl2Q", "tZQ3jqnf"] {
+        ensure!(items.iter().any(|m| m.version_id == id));
+    }
+    ensure!(!game.child("client/mods")?.exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "Isolated standalone profile, real public catalog and files"]
+fn native_personal_linked_update_opens_from_the_library_dependency() -> Result<()> {
+    use crate::{
+        job::Job,
+        mods::{self, Location, Store, compatibility::Review},
+        runtime::Runtime,
+    };
+    let temp = tempfile::tempdir()?;
+    let base = Root::open(temp.path())?;
+    let mut w = Window::open(&base.dir("launcher")?)?;
+    w.size = egui::vec2(1200., 800.);
+    mods::fixtures::seed_linked_updates(&base, &w.app.hub.web)?;
+    let game = base.dir("client")?;
+    let mut player = Instance::new(Kind::Client, "Local", game.path())?;
+    player
+        .extra
+        .insert("clientMode".into(), json!("standalone"));
+    let target = Runtime::new("26.1.2", "fabric", "0.19.3")?;
+    write_json(
+        &game.child(CLIENT_CONFIG)?,
+        &json!({"standaloneRuntime":target,"autoConnect":false}),
+    )?;
+    crate::auth::test_account().save(&w.app.hub.profile, &player.id)?;
+    w.app.register(player)?;
+    w.dock("Content");
+    let job = Job::default();
+    let store = Store::new(&game, Kind::Client);
+    let before = store.list(Location::Mods, &job)?;
+    let report = Review::check(&game, &target, &before, &[], &w.app.hub.web, &job)?;
+    ensure!(
+        report.errors.is_empty()
+            && ["5H9TsVy4", "Zt3LPI0b"]
+                .iter()
+                .all(|id| report.updates.iter().any(|(_, file)| file.id == *id))
+    );
+    w.app.content.set_client_updates(&report);
+    w.settle();
+    w.click("Linked");
+    w.wait_for_step("Update together")?;
+    w.expect("Review linked updates");
+    w.click("Update together");
+    w.wait_for_step("Mod Name")?;
+    let items = store.list(Location::Mods, &job)?;
+    ensure!(items.len() == 5 && items.iter().all(|m| m.enabled));
+    for id in ["5H9TsVy4", "Zt3LPI0b", "vf7UgZpC", "CKhti9T9", "eWibLX0f"] {
+        ensure!(items.iter().any(|m| m.version_id == id));
+    }
+    ensure!(!game.child("client/mods")?.exists());
+    Ok(())
+}
+
+#[test]
+fn personal_library_sorts_titles_and_reveals_a_hidden_search_result() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = Root::open(temp.path())?;
+    let mut w = local_client(&root)?;
+    let game = w.app.root()?;
+    for file in ["Alpine.jar", "Ember.jar", "Birch.jar.disabled"] {
+        std::fs::write(game.dir("mods")?.child(file)?, file)?;
+    }
+    w.dock("Content");
+    w.expect("Mod Name");
+    w.click("Mod Name");
+    assert!(w.locate("Ember.jar").top() < w.locate("Alpine.jar").top());
+    w.click("Enabled mods (2)");
+    assert!(!w.output.iter().any(|(s, _)| s == "Alpine.jar"));
+    w.click("Disabled mods (1)");
+    assert!(!w.output.iter().any(|(s, _)| s == "Birch.jar"));
+    w.press(egui::Key::Slash);
+    w.tick(vec![Event::Text("Birch".into())]);
+    w.settle();
+    w.expect("Birch.jar");
+    w.click("Enable");
+    assert!(game.child("mods/Birch.jar")?.is_file());
+    Ok(())
+}
+
+#[test]
+fn play_offers_repair_for_partial_game_files_and_returns_to_ready() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let mut w = local_client(&base)?;
+    w.expect("Install & play");
+    let root = w.app.root()?;
+    let version = root.dir("versions/1.21.1")?;
+    std::fs::write(version.child("1.21.1.jar")?, b"base")?;
+    write_json(&version.child("1.21.1.json")?, &json!({"id":"1.21.1"}))?;
+    let id = "1.21.1-fabric0.16.12";
+    write_json(
+        &root
+            .dir(&format!("versions/{id}"))?
+            .child(&format!("{id}.json"))?,
+        &json!({"id":id, "inheritsFrom":"1.21.1", "libraries":[{"name":"test:lib:1"}]}),
+    )?;
+    w.app.refresh();
+    w.settle();
+    w.expect("Repair files");
+    no_host(&w);
+    w.dock("Settings");
+    w.click("Game files");
+    w.expect("Repair files");
+    w.expect("Minecraft 1.21.1  ·  Repair needed");
+    std::fs::write(
+        root.dir("libraries/test/lib/1")?.child("lib-1.jar")?,
+        b"library",
+    )?;
+    w.app.refresh();
+    w.dock("Play");
+    w.expect("Ready");
+    assert!(!w.output.iter().any(|(s, _)| s == "Repair files"));
+    Ok(())
+}
+
 fn no_host(w: &Window) {
     for (s, _) in &w.output {
         for host in [
@@ -190,6 +358,56 @@ fn standalone_pack_review_releases_only_the_new_empty_server_folder() -> Result<
     std::fs::write(path.join("note.txt"), "keep")?;
     w.click("Change selection");
     assert_eq!(std::fs::read_to_string(path.join("note.txt"))?, "keep");
+    Ok(())
+}
+
+#[test]
+fn gallery_tracks_new_captures_and_stays_with_its_standalone_profile() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let mut w = local_client(&base)?;
+    let game = w.app.root()?;
+    let first = w.app.id();
+    w.dock("Screenshots");
+    w.wait_for_step("No screenshots yet")?;
+    no_host(&w);
+    let photos = game.dir("screenshots")?;
+    let image = photos.child("New capture.png")?;
+    // Simulate an F2 capture while the gallery remains open.
+    image::RgbImage::new(112, 63).save(&image)?;
+    w.wait_for_step("112 × 63")?;
+    w.expect("New capture.png");
+    w.expect("Open folder");
+    assert!(!w.app.busy());
+    // A corrupt image is isolated to the tile. It never disables navigation.
+    std::fs::write(photos.child("Corrupt.png")?, b"unexpected contents")?;
+    w.wait_for_step("Preview unavailable")?;
+    w.click("Corrupt.png");
+    w.wait_for_step("Preview unavailable")?;
+    w.expect("All screenshots");
+    w.click("All screenshots");
+    w.expect("New capture.png");
+    w.click("New capture.png");
+    w.wait_for_step("112 × 63")?;
+    no_host(&w);
+
+    let other = base.dir("Another game")?;
+    crate::control::Client::standalone(
+        "Another",
+        crate::runtime::Runtime::new("1.21.1", "vanilla", "")?,
+    )
+    .save(&other)?;
+    w.app
+        .register(Instance::standalone("Another", other.path())?)?;
+    w.dock("Screenshots");
+    w.wait_for_step("No screenshots yet")?;
+    assert!(!w.output.iter().any(|(s, _)| s == "New capture.png"));
+    assert!(!other.child("screenshots")?.exists());
+    w.app.select(&first)?;
+    w.dock("Screenshots");
+    w.wait_for_step("New capture.png")?;
+    w.expect("Corrupt.png");
+    assert!(!w.output.iter().any(|(s, _)| s == "All screenshots"));
     Ok(())
 }
 

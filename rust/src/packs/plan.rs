@@ -188,11 +188,10 @@ pub struct Review {
 }
 
 fn validate_folder(root: &Root) -> Result<()> {
-    validate_location(root)?;
+    validate_location(root.path())?;
     transaction::ensure_ready(root)
 }
-fn validate_location(root: &Root) -> Result<()> {
-    let path = root.path();
+pub(crate) fn validate_location(path: &std::path::Path) -> Result<()> {
     ensure!(
         path.parent().and_then(|p| p.parent()).is_some(),
         "Choose a folder inside another folder"
@@ -255,7 +254,7 @@ pub fn check_recovery_location(
     all: &[crate::profile::Instance],
 ) -> Result<()> {
     let root = instance.root()?;
-    validate_location(&root)?;
+    validate_location(root.path())?;
     ensure!(
         root.path() == instance.path,
         "Use a regular instance folder, without links"
@@ -405,7 +404,9 @@ impl Review {
             manifest: None,
             lwjgl: pack.bundle.lwjgl.clone(),
         };
-        Self::prepare(root, &pack.bundle, next.into(), web, job)
+        let mut review = Self::prepare(root, &pack.bundle, next.into(), web, job)?;
+        review.recognize_restored_settings(web, job)?;
+        Ok(review)
     }
 
     fn prepare(
@@ -485,6 +486,7 @@ impl Review {
                 hash,
                 bytes,
                 preserve: false,
+                kept_pack_hash: None,
                 seed,
             };
             ensure!(
@@ -659,7 +661,22 @@ impl Review {
                 }
                 continue;
             }
-            if previous.is_some_and(|p| p.hash == hash && !p.preserve) {
+            // A Windows mod may rewrite every line ending on first launch.
+            // Recognize that exact transformation only on tracked updates.
+            // Keep the raw digest above for the transaction's stale-file check.
+            let unchanged = match previous {
+                Some(p) if !p.preserve && p.hash == hash => true,
+                Some(p) if !p.preserve && self.action == Action::Update => {
+                    let path = root.child(name)?;
+                    state::unchanged_text(&path, &hash, p, job)?
+                        || new
+                            .map(|n| state::unchanged_text(&path, &hash, n, job))
+                            .transpose()?
+                            .unwrap_or(false)
+                }
+                _ => false,
+            };
+            if unchanged {
                 if new.is_some() {
                     self.changes.replacements.push(name.clone());
                 } else {
@@ -731,10 +748,13 @@ impl Review {
     /// Re-check the inputs before stopping an active server, and once more
     /// after stopping it and taking the write lock.
     pub fn verify_inputs(&self, job: &Job) -> Result<()> {
+        self.verify_for(Start::default(), job)
+    }
+    pub fn verify_for(&self, options: Start, job: &Job) -> Result<()> {
         job.check()?;
         validate_folder(&self.root)?;
         if self.kind == Kind::Server {
-            self.estimate(job)?.check()?;
+            self.estimate(job)?.for_start(options).check()?;
         }
         self.verify_files(job)
     }
@@ -839,6 +859,17 @@ impl Review {
     ) -> Result<Installation> {
         job.check()?;
         let validate = !matches!(execution, Execution::Apply);
+        if options.import_before_start {
+            ensure!(
+                matches!(execution, Execution::NewServer(_))
+                    && self.kind == Kind::Server
+                    && self.action == Action::Install
+                    && options.new_server
+                    && !options.running
+                    && !options.test_before_update,
+                "Import before startup requires a new, stopped server."
+            );
+        }
         if self.kind == Kind::Server && self.stage.is_some() && self.action != Action::FilesOnly {
             ensure!(
                 options.accept || self.accept || install::eula_accepted(&self.root)?,
@@ -856,7 +887,7 @@ impl Review {
             if options.new_server {
                 check_destination(root)?;
             }
-            self.estimate(job)?.check()?;
+            self.estimate(job)?.for_start(options).check()?;
         }
         let mut content = self.content.clone();
         let mut batch = Batch::start(root)?;
@@ -940,6 +971,10 @@ impl Review {
             prepared.stage(&mut batch, root, job)?;
         }
         let prepared_java = setup.java;
+        ensure!(
+            !options.import_before_start || prepared_java.is_some(),
+            "Prepare Java before importing a world."
+        );
         if self.kind == Kind::Server {
             if let Some(folder) = &self.archive_root
                 && let Content::Pack(pack) = &content
@@ -976,9 +1011,21 @@ impl Review {
         {
             let rt = &content.pack()?.runtime;
             let _backups = root.guard(".minecraft-core-backup.lock")?;
-            batch.publish(job, !options.new_server, |dir, lease| {
-                health::validate(dir, java, rt, lease, options.running, job)
-            })?
+            if !options.running && !options.test_before_update {
+                // Nothing can mutate the world here. Keep the journal and
+                // both leases until file validation succeeds, without
+                // copying the entire world just to change a few pack files.
+                batch.commit_checked(job, |dir| health::check_files(dir, rt, job).map(drop))?;
+                Installation::default()
+            } else {
+                batch.publish(job, options.test_before_update, |dir, lease| {
+                    if lease.is_some() && !options.running {
+                        health::check_files(dir, rt, job)
+                    } else {
+                        health::validate(dir, java, rt, lease, options.running, job)
+                    }
+                })?
+            }
         } else {
             if self.kind == Kind::Server {
                 job.begin_commit()?;

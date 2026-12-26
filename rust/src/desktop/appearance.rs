@@ -133,16 +133,42 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
     let name = name.strip_prefix("long-release-").unwrap_or(name);
     let source_view = name;
     let name = match source_view {
+        "paired-download" | "paired-provider" => "match-needed",
+        "paired-update" | "paired-choices" => "match-review",
+        "paired-source" => "match-ready",
+        "paired-content" | "paired-extra" | "paired-shaders" | "paired-resources"
+        | "paired-expanded" | "paired-files" | "paired-move" | "paired-browse"
+        | "paired-repair" | "gallery-grid" | "gallery-preview" | "gallery-single"
+        | "gallery-empty" => "match-ready",
+        "overview-pack-update" | "content-badges" | "content-large-badges" => "dashboard",
+        "import-setup" => "new-plan",
+        "import-join" => "connection-valid",
+        "import-server" | "import-overwrite" => "settings",
+        "import-choose" | "import-selection" | "import-details" | "import-saved"
+        | "import-retry" => "solo-pack-play",
+        "legacy-welcome" | "legacy-general" => "welcome",
+        "mods-separated" | "mods-folded" => "mods-collapsed",
+        "client-imported" | "client-imported-extra" => "client-list",
+        "client-update-notice" | "client-update-dialog" | "client-update-settings" => "ready",
         "server-downloads-off" => "settings",
         "mods-no-downloads" => "mods-installed",
         "mods-local-import" => "mods-import",
-        "mods-dependencies-live" | "mods-dependencies-split" => "mods-results",
-        "mods-dependencies-both" | "mods-dependencies-mismatch" | "mods-dependencies-missing" => {
-            "mods-dependencies"
+        "mods-pinned-library-live"
+        | "mods-linked-library-live"
+        | "mods-checking"
+        | "mods-reading" => "mods-installed",
+        "mods-linked-live" | "mods-copy-live" | "mods-both-live" | "mods-extras-live" => {
+            "mods-updates"
         }
+        "mods-pinned-live" => "mods-updates",
+        "mods-dependencies-live" | "mods-dependencies-split" => "mods-results",
+        "mods-dependencies-both"
+        | "mods-dependencies-mismatch"
+        | "mods-dependencies-missing"
+        | "mods-dependencies-disabled" => "mods-dependencies",
         "client-modrinth-only" | "client-from-server" => "client-files",
         "client-restricted" | "client-host-files" | "client-review-mixed" => "client-mixed",
-        "play-catalog" | "play-restricted" | "play-mixed" => "play-shared",
+        "play-catalog" | "play-restricted" | "play-mixed" | "play-repair-mods" => "play-shared",
         "asset-restricted" => "asset-inspection",
         _ => name,
     };
@@ -203,6 +229,7 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
             | "client-settings"
             | "profile"
             | "download"
+            | "client-repair"
             | "settings-connected"
             | "settings-prompt"
             | "mods-connected"
@@ -224,6 +251,8 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
             | "match-downloading"
             | "match-cached"
             | "match-queue"
+            | "match-disk-wait"
+            | "match-network-wait"
             | "match-review"
             | "match-memory"
             | "match-expanded"
@@ -377,6 +406,7 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
         name,
         "profile"
             | "download"
+            | "client-repair"
             | "settings-connected"
             | "settings-prompt"
             | "mods-connected"
@@ -398,6 +428,8 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
             | "match-downloading"
             | "match-cached"
             | "match-queue"
+            | "match-disk-wait"
+            | "match-network-wait"
             | "match-review"
             | "match-memory"
             | "match-expanded"
@@ -453,7 +485,7 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
             info["serverInfo"]["name"] = "A Minecraft Server".into();
             info["serverProperties"]["online-mode"] = "false".into();
             guest.connected(session, info);
-            guest.ready = matches!(
+            if matches!(
                 name,
                 "ready"
                     | "launch-options"
@@ -469,12 +501,15 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
                     | "client-compat"
                     | "client-compat-details"
                     | "client-updates"
-            );
+            ) {
+                guest.files = crate::client::GameFiles::Ready;
+            }
             _host = Some(host);
         }
     }
     let mut transfer_fixture = None;
     let mut queue_fixture = None;
+    let mut local_write = None;
     let mut cache_fixture = None;
     if matches!(name, "match-cached" | "pack-cached") {
         let (current, total) = if name == "match-cached" {
@@ -516,10 +551,14 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
             app.friend.info["minecraftServerStatus"]["playerCount"] = 3.into();
         }
         "alpenglow-pack" => app.fixture_lifecycle(name)?,
-        "match-downloading" | "match-queue" | "match-cached" => {
+        "match-downloading" | "match-queue" | "match-cached" | "match-disk-wait"
+        | "match-network-wait" => {
             app.fixture_matching("match-needed")?;
             let job = Job::observed();
-            let queue = name == "match-queue";
+            let queue = matches!(
+                name,
+                "match-queue" | "match-disk-wait" | "match-network-wait"
+            );
             let source = if queue {
                 use crate::job::downloads::{Origin, Stage};
                 let order = job.schedule(3890, |_| ("asset", Origin::Provider("Mojang"), None));
@@ -527,6 +566,9 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
                     order.claim().unwrap().1.stage_file(Stage::Staged);
                 }
                 job.report("Downloading a-long-file-name.jar", 2300, 3890);
+                if name == "match-disk-wait" {
+                    local_write = order.claim().unwrap().1.placing_file();
+                }
                 queue_fixture = Some(order);
                 "Mojang"
             } else {
@@ -552,7 +594,13 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
             });
         }
         "match-needed" | "match-ready" | "match-review" | "match-memory" | "match-expanded"
-        | "match-switch" | "match-keep" => app.fixture_matching(name)?,
+        | "match-switch" | "match-keep" => app.fixture_matching(
+            if matches!(source_view, "paired-update" | "paired-choices") {
+                source_view
+            } else {
+                name
+            },
+        )?,
         "pack-pending" | "pack-blocked" | "pack-recovery-error" | "pack-recovery-running" => {
             if name == "pack-blocked" {
                 app.go(Page::Modpack);
@@ -570,7 +618,7 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
             }
         }
         "older-host" | "newer-host" | "older-blocked" => {
-            app.friend.ready = true;
+            app.friend.files = crate::client::GameFiles::Ready;
             app.updates.enabled = true;
             if name == "older-blocked" {
                 app.profile
@@ -619,11 +667,23 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
             });
         }
         "play-shared" => {
-            app.friend.ready = true;
+            app.friend.files = crate::client::GameFiles::Ready;
             app.friend.info["requiredMods"] = serde_json::json!([{"fileName":"Core-Library-1.2.jar"},{"fileName":"Example-Mod-1.2.jar"}]);
             app.friend.info["allClientMods"] = app.friend.info["requiredMods"].clone();
-            app.friend.changes.missing =
-                vec!["Core-Library-1.2.jar".into(), "Example-Mod-1.2.jar".into()];
+            if source_view == "play-repair-mods" {
+                for (old, new) in [
+                    ("Core_Library.jar", "Core-Library-1.2.jar"),
+                    ("Example_Mod.jar", "Example-Mod-1.2.jar"),
+                ] {
+                    app.friend.changes.replaced.insert(
+                        old.into(),
+                        crate::management::Replacement::fixture(new.into()),
+                    );
+                }
+            } else {
+                app.friend.changes.missing =
+                    vec!["Core-Library-1.2.jar".into(), "Example-Mod-1.2.jar".into()];
+            }
             for a in &mut app.friend.assets {
                 a.missing = vec!["Light-Pack.zip".into(), "World-Lights.zip".into()];
             }
@@ -633,6 +693,8 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
                 .context("Server port 25565 is already in use."),
         ),
         "welcome" | "dashboard" | "play" | "profile" | "download" | "ready" => {}
+        "server-updates" => app.fixture_server_versions(),
+        "client-repair" => app.friend.files = crate::client::GameFiles::Repair,
         "watch-alerts" => {
             let rows = (0..7)
                 .map(|i| {
@@ -797,6 +859,21 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
             }
             app.host_tools = matches!(name, "stop-log" | "stop-controls");
             app.server.tools_tab = if name == "stop-log" { 2 } else { 0 };
+        }
+        "server-start-failed" | "server-failure-log" => {
+            app.fixture_server_versions();
+            let id = app.id();
+            app.hub.fixture_online(id.clone(), &[
+                "[main/ERROR]: Failed to start the minecraft server",
+                "Caused by: java.lang.RuntimeException: Mixin transformation of game.BaseSpawner failed",
+                "[main/ERROR]: Mixin apply for mod ValleyTools failed patch.json:Spawner from mod ValleyTools -> game.BaseSpawner: invalid",
+            ]);
+            app.hub
+                .process(&id)
+                .unwrap()
+                .fixture_startup_failure(&app.hub.server(&id)?);
+            app.host_tools = name == "server-failure-log";
+            app.server.tools_tab = 2;
         }
         "client-memory" | "client-crash" | "server-crash" => {
             app.hub.fixture_online(
@@ -980,7 +1057,86 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
             app.friend.fixture_incomplete_invite();
         }
     }
+    if client && let Some((id, _)) = app.friend.avatar() {
+        style::media::sample_face(&ctx, id);
+    }
+    if matches!(
+        source_view,
+        "paired-download" | "paired-source" | "paired-provider"
+    ) {
+        app.friend.info["allowServerDownloads"] = true.into();
+        let hash = app.friend.info["clientModpack"]["artifactSha256"].clone();
+        app.friend.info["clientPackDownload"] = serde_json::json!({"sha256":hash,"size":16000000});
+        if source_view != "paired-provider" {
+            app.friend.config.download_preferences.primary_source = crate::control::Source::Server;
+        }
+    }
     match source_view {
+        view if view.starts_with("gallery-") => {
+            app.page = Page::Screenshots;
+            app.gallery.fixture(&ctx, view)?;
+        }
+        "paired-repair" => {
+            app.page = Page::Play;
+            app.friend.verified = false;
+            app.friend.pack_problems = vec![
+                crate::packs::state::ClientProblem {
+                    path: "mods/core-library.jar".into(),
+                    missing: true,
+                },
+                crate::packs::state::ClientProblem {
+                    path: "resourcepacks/landscape.zip".into(),
+                    missing: false,
+                },
+            ];
+        }
+        "paired-files" | "paired-move" | "paired-source" => {
+            app.page = Page::Settings;
+            app.profile_tab = ProfileTab::Files;
+            if source_view == "paired-move" {
+                app.confirm_client_move(
+                    r"C:\Games\Clients\Oak Hollow".into(),
+                    r"D:\Minecraft\Clients\Oak Hollow".into(),
+                    true,
+                    |_| Ok(()),
+                );
+            }
+        }
+        "match-ready" | "paired-content" | "paired-extra" | "paired-shaders"
+        | "paired-resources" | "paired-expanded" | "paired-browse" => {
+            app.page = Page::Mods;
+            app.content.fixture_paired(source_view)?;
+        }
+        "overview-pack-update" | "content-badges" | "content-large-badges" => {
+            app.fixture_overview_update()?;
+            if source_view != "overview-pack-update" {
+                app.fixture_tab_totals(if source_view == "content-badges" {
+                    4
+                } else {
+                    128
+                })?;
+            }
+        }
+        "import-setup" => app.setup.import_after = true,
+        "import-join" => {
+            app.setup.player = Some(crate::auth::test_account());
+            app.setup.import_after = true;
+        }
+        view if view.starts_with("import-") => imports::prepare(&mut app, &root, view)?,
+        "client-update-notice" => app.fixture_update("update-notification")?,
+        "client-update-dialog" => app.fixture_update("update-dialog")?,
+        "client-update-settings" => app.fixture_update("update-available")?,
+        "mods-separated" | "mods-folded" | "client-imported" | "client-imported-extra" => {
+            app.content.fixture_imported_mods(source_view);
+        }
+        "legacy-welcome" | "legacy-general" => {
+            app.fixture_old_profiles(&root)?;
+            if source_view == "legacy-general" {
+                app.choose_legacy_import(false)?;
+                app.updates.enabled = true;
+                app.open_settings();
+            }
+        }
         "client-review-mixed" => app.offer_server_copy(
             friend::Files {
                 catalog: 1,
@@ -1000,12 +1156,24 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
             }
         }
         "mods-local-import" => app.content.fixture_shared_import(),
+        "mods-checking" | "mods-reading" => {
+            app.fixture_content_check(source_view == "mods-checking")
+        }
+        "mods-linked-live"
+        | "mods-linked-library-live"
+        | "mods-copy-live"
+        | "mods-both-live"
+        | "mods-extras-live" => app.fixture_linked_review(source_view)?,
+        "mods-pinned-live" | "mods-pinned-library-live" => {
+            app.fixture_live_pinned_update(source_view == "mods-pinned-live")?
+        }
         "mods-dependencies-live" | "mods-dependencies-split" => {
             app.fixture_live_dependencies(source_view == "mods-dependencies-split")?
         }
-        "mods-dependencies-both" | "mods-dependencies-mismatch" | "mods-dependencies-missing" => {
-            app.content.fixture_dependency_target(source_view)
-        }
+        "mods-dependencies-both"
+        | "mods-dependencies-mismatch"
+        | "mods-dependencies-missing"
+        | "mods-dependencies-disabled" => app.content.fixture_dependency_target(source_view),
         _ => {}
     }
     let mut renderer = style::backdrop::Renderer::default();
@@ -1026,7 +1194,7 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
     let warmup = if cycle.is_some() { 3 } else { 0 };
     let frames: u32 = if cycle.is_some() {
         480 + warmup
-    } else if name == "player-menu" {
+    } else if name == "player-menu" || source_view == "paired-expanded" {
         7
     } else {
         5
@@ -1042,7 +1210,22 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
             }
             scene::motion::Frame::sample(&ctx, month, i as f32 / 20.);
         }
-        let events = if name == "player-menu" && (i == 2 || i == 3) {
+        let events = if source_view == "paired-expanded" && (i == 2 || i == 3) {
+            let pos = labels
+                .iter()
+                .find(|(value, _)| value == "Included in modpack")
+                .map(|(_, r): &(String, Rect)| r.center())
+                .expect("missing pack list");
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: i == 2,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        } else if name == "player-menu" && (i == 2 || i == 3) {
             let pos = labels
                 .iter()
                 .find(|(value, _)| value == "Guest")
@@ -1140,6 +1323,9 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
         // previous paint took longer than the real meter's idle cutoff.
         if let Some(transfer) = &transfer_fixture {
             transfer.sample_rate(1_572_864);
+            if matches!(name, "match-disk-wait" | "match-network-wait") {
+                transfer.sample_pause(Duration::from_secs(16));
+            }
         }
         // The failure toast lasts five seconds. Use the simulated frame
         // clock even when drawing the previous frame took several seconds.
@@ -1189,6 +1375,7 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
         app.hub.stop_host(&app.id())?;
     }
     drop(transfer_fixture);
+    drop(local_write);
     drop(queue_fixture);
     drop(cache_fixture);
     for px in &mut pixels {
@@ -1225,5 +1412,6 @@ fn render_reference_screens() -> Result<()> {
     Ok(())
 }
 
+mod imports;
 mod installer;
 mod regression;

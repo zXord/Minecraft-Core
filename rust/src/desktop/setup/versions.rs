@@ -40,18 +40,26 @@ impl Desktop {
         if !self.version_fields(ui, area, standalone, compact) {
             return Ok(());
         }
-        let current = loader_title(&self.setup.loader);
         let low = y + height - 50.;
         if ready && !standalone {
             child(ui, at(x, low - 93., w, 31.), "custom-eula", |ui| {
                 ui.add_enabled_ui(enabled, |ui| eula(ui, &mut self.setup.accept));
             });
         }
-        let button = at(x, low - 50., w, 50.);
+        let extra = if self.setup.existing {
+            0.
+        } else {
+            (w * 0.46).min(255.)
+        };
+        if extra > 0. {
+            self.setup
+                .import_check(ui, at(x, low - 50., extra - 8., 50.), enabled);
+        }
+        let button = at(x + extra, low - 50., w - extra, 50.);
         let label = if standalone {
             "Create profile".into()
         } else if modded {
-            format!("Install {current} server")
+            format!("Install {} server", loader_title(&self.setup.loader))
         } else {
             "Install server".into()
         };

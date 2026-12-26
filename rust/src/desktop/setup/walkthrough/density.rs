@@ -222,6 +222,41 @@ fn large_mod_library_workload() -> Result<()> {
             durations[59],
             durations[113]
         );
+        let header = format!("Mod Name ({count})");
+        let enabled = format!("Enabled mods ({count})");
+        window.click(&header);
+        window.expect(&format!("Alpine Test {:04}", count - 1));
+        window.click(&enabled);
+        assert!(
+            !window
+                .output
+                .iter()
+                .any(|(s, _)| s.starts_with("Alpine Test "))
+        );
+        window.click(&enabled);
+        window.click("Location");
+        window.expect("Alpine Test 0000");
+        window.app.content.fixture_alternating_updates();
+        window.settle();
+        window.click("Update");
+        window.expect("Alpine Test 0001");
+        assert!(!window.output.iter().any(|(s, _)| s == "Alpine Test 0000"));
+        let mut sorted = Vec::with_capacity(120);
+        for _ in 0..120 {
+            let now = Instant::now();
+            window.tick(vec![]);
+            sorted.push(now.elapsed().as_micros());
+        }
+        sorted.sort_unstable();
+        eprintln!(
+            "SORTED count={count} offers={} ui_frame_p50_us={} ui_frame_p95_us={}",
+            count / 2,
+            sorted[59],
+            sorted[113]
+        );
+        window.click("Update");
+        window.expect("Alpine Test 0000");
+        window.click(&header);
         window.scroll(-100_000.);
         window.expect(&format!("Alpine Test {:04}", count - 1));
         let mut scrolling = Vec::with_capacity(120);

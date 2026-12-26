@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 pub(super) struct Copies {
     tab: usize,
     items: Vec<Backup>,
+    reading: Option<Job>,
     selected: BTreeSet<String>,
     rename: Option<Rename>,
     status: Option<(String, Instant)>,
@@ -22,6 +23,28 @@ pub(super) struct Copies {
     loaded: bool,
     managed: bool,
     preview: Option<Vec<String>>,
+}
+impl Copies {
+    pub(super) fn cancel_read(&self) {
+        if let Some(reader) = &self.reading {
+            reader.cancel();
+        }
+    }
+
+    pub(super) fn stop_reading(&mut self) {
+        self.cancel_read();
+        self.reading = None;
+    }
+
+    fn clear_history(&mut self) {
+        self.stop_reading();
+        self.preview = None;
+        self.rename = None;
+        self.selected.clear();
+        self.items.clear();
+        self.saved = 0;
+        self.stats = false;
+    }
 }
 struct Rename {
     name: String,
@@ -211,7 +234,9 @@ impl Desktop {
         // A running editor might have a draft RAM value or schedule. Move
         // only the saved clock forward and preserve all other draft fields.
         if self.server.config.stamp == previous {
-            self.server.clock.last_run = Schedule::read(&saved)?.last_run;
+            let clock = Schedule::read(&saved)?;
+            self.server.clock.last_run = clock.last_run;
+            self.server.clock.player_checkpoint = clock.player_checkpoint;
             if let Some(automation) = saved.extra.remove("backupAutomation") {
                 self.server
                     .config
@@ -223,40 +248,86 @@ impl Desktop {
             self.server.config.damaged = saved.damaged;
         }
         if self.page == Page::Backups {
-            let items = backup::list(&self.root()?)?;
-            let contains = |name: &String| {
-                items
-                    .iter()
-                    .any(|item| &item.name == name && self.copies.items.contains(item))
-            };
-            self.copies.selected.retain(contains);
-            self.copies.rename = self
-                .copies
-                .rename
-                .take()
-                .filter(|edit| contains(&edit.name));
-            self.copies.preview = None;
-            self.copies.items = items;
-            self.copies.saved = backup::storage_saved(&self.root()?).unwrap_or_default();
+            self.read_history(self.root()?)?;
         }
         Ok(())
     }
 
+    // Read ZIP metadata off the paint thread. This job never owns the schedule
+    // editor, and a newer read or a profile switch supersedes it immediately.
+    fn read_history(&mut self, root: Root) -> Result<()> {
+        self.copies.stop_reading();
+        self.copies.preview = None;
+        let (tx, ctx) = (self.sender.clone(), self.repaint.clone());
+        let reader = Job::default();
+        let job = reader.clone();
+        std::thread::Builder::new()
+            .name("Backup history".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let items = backup::list_with_job(&root, &job)?;
+                    let saved = backup::storage_saved(&root).unwrap_or_default();
+                    Ok((items, saved))
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not read backups")));
+                if job.check().is_ok() {
+                    let _ = tx.send(Event::BackupHistory(job, result));
+                    ctx.request_repaint();
+                }
+            })
+            .inspect_err(|_| self.copies.clear_history())?;
+        self.copies.reading = Some(reader);
+        Ok(())
+    }
+
+    pub(super) fn finish_history(
+        &mut self,
+        reader: Job,
+        result: Result<(Vec<Backup>, u64)>,
+    ) -> Result<()> {
+        if !self
+            .copies
+            .reading
+            .as_ref()
+            .is_some_and(|job| job.same_operation(&reader))
+        {
+            return Ok(());
+        }
+        self.copies.reading = None;
+        let (items, saved) = result.inspect_err(|_| self.copies.clear_history())?;
+        // A scheduled backup can finish while the user is choosing files.
+        // Preserve selections only for exactly the same reviewed archives.
+        if !self.copies.selected.is_empty() || self.copies.rename.is_some() {
+            let old: std::collections::HashMap<_, _> =
+                self.copies.items.iter().map(|b| (&b.name, b)).collect();
+            let unchanged: BTreeSet<_> = items
+                .iter()
+                .filter(|b| old.get(&b.name) == Some(b))
+                .map(|b| &b.name)
+                .collect();
+            self.copies.selected.retain(|name| unchanged.contains(name));
+            self.copies.rename = self
+                .copies
+                .rename
+                .take()
+                .filter(|edit| unchanged.contains(&edit.name));
+        }
+        self.copies.items = items;
+        self.copies.saved = saved;
+        Ok(())
+    }
+
     pub(super) fn refresh_backups(&mut self) {
-        let result = || -> Result<(Vec<Backup>, Server, Schedule, Limits, bool)> {
+        self.copies.stop_reading();
+        let result = || -> Result<(Root, Server, Schedule, Limits, bool)> {
             let root = self.root()?;
             let config = Server::load(&root)?;
             let (clock, limits) = Schedule::resolve(&self.profile.root, &root, &config)?;
             let managed = crate::packs::state::active(&root, Kind::Server)?;
-            Ok((backup::list(&root)?, config, clock, limits, managed))
+            Ok((root, config, clock, limits, managed))
         };
         match result() {
-            Ok((items, config, clock, limits, managed)) => {
-                self.copies.items = items;
-                self.copies.saved = self
-                    .root()
-                    .and_then(|root| backup::storage_saved(&root))
-                    .unwrap_or_default();
+            Ok((root, config, clock, limits, managed)) => {
                 self.copies.selected.clear();
                 self.copies.rename = None;
                 self.copies.preview = None;
@@ -268,8 +339,13 @@ impl Desktop {
                 self.copies.limits = limits;
                 self.server.clock = clock;
                 self.server.config = config;
+                let result = self.read_history(root);
+                self.handle(result);
             }
-            Err(e) => self.error(e),
+            Err(e) => {
+                self.copies.clear_history();
+                self.error(e);
+            }
         }
     }
     fn create_copy(&mut self, scope: Scope, trigger: &'static str) {
@@ -429,6 +505,13 @@ impl Desktop {
                 );
             }
             Action::Export(name) => {
+                let reviewed = self
+                    .copies
+                    .items
+                    .iter()
+                    .find(|v| v.name == name)
+                    .cloned()
+                    .context("Refresh the backup list")?;
                 if let Some(path) = rfd::FileDialog::new()
                     .set_file_name(&name)
                     .add_filter("Backup", &["zip"])
@@ -436,7 +519,7 @@ impl Desktop {
                 {
                     self.run(
                         "Exporting backup",
-                        move |_, job| backup::export(&root, &name, &path, &job),
+                        move |_, job| backup::export_reviewed(&root, &reviewed, &path, &job),
                         |app, ()| {
                             app.notify("Backup exported.");
                             Ok(())
@@ -459,6 +542,11 @@ impl Desktop {
             row(ui, 16.);
             match self.copies.tab {
                 1 => self.automation(ui),
+                _ if self.copies.reading.is_some() => {
+                    let r = row(ui, 112.);
+                    mid(ui, r.center(), "Reading backups…", medium(17.), HINT);
+                    Ok(())
+                }
                 2 => self.retention_ui(ui),
                 _ => self.backup_list(ui),
             }

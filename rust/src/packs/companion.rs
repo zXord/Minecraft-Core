@@ -26,6 +26,41 @@ use std::collections::HashSet;
 const REGISTRY: &str = "client-packs/companions.json";
 const TYPE: &str = "minecraft-core-client-companions";
 
+// A Modrinth archive uses SHA-512 as its cache key. Pairings from all
+// providers identify the exact archive by SHA-256. Keep a tiny lookup hint
+// instead of duplicating the archive or scanning the cache at every poll.
+pub(crate) fn remember_archive(profile: &Root, hash: &str, key: &str) -> Result<()> {
+    digest(hash)?;
+    ensure!(
+        key.len() == 128
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "Invalid cache key"
+    );
+    let path = profile.dir("cache/paired-archives")?.child(hash)?;
+    crate::storage::write_bytes(&path, key.as_bytes())
+}
+
+pub(crate) fn archive_path(profile: &Root, hash: &str) -> Result<std::path::PathBuf> {
+    digest(hash)?;
+    let path = profile.child(&format!("cache/objects/{hash}"))?;
+    if path.try_exists()? {
+        return Ok(path);
+    }
+    let hint = profile.child(&format!("cache/paired-archives/{hash}"))?;
+    let raw = crate::storage::bytes(&hint, 128)?;
+    let key = std::str::from_utf8(&raw)?;
+    ensure!(
+        key.len() == 128
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "Invalid cache reference"
+    );
+    profile.child(&format!("cache/objects/{key}"))
+}
+
 #[derive(Clone, Debug)]
 pub struct Inspection {
     pub descriptor: Descriptor,

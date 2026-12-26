@@ -15,10 +15,15 @@ use std::{
     fs::{self, File},
     io,
     path::Path,
+    sync::Arc,
 };
 use tempfile::{Builder, TempDir};
 
+mod archive_removal;
 mod bulk;
+pub(crate) use archive_removal::archive_identity;
+#[cfg(windows)]
+pub(crate) use archive_removal::check_archive;
 pub(crate) use bulk::Addition;
 mod folder;
 mod publication;
@@ -42,6 +47,32 @@ struct Entry {
 struct Journal {
     version: u8,
     entries: Vec<Entry>,
+}
+impl Journal {
+    // A full restore can replace hundreds of thousands of files. Their two
+    // digests alone can exceed the ordinary settings limit. Restrict this
+    // larger budget to the transaction journal, on both write and recovery.
+    const LIMIT: u64 = 128 << 20;
+
+    fn save(&self, path: &Path) -> Result<()> {
+        use std::io::{BufWriter, Write};
+        atomic(path, |file| {
+            let mut output = BufWriter::new(&mut *file);
+            serde_json::to_writer(&mut output, self)?;
+            output.flush()?;
+            drop(output);
+            ensure!(
+                file.metadata()?.len() <= Self::LIMIT,
+                "Too many changes for a safe recovery journal"
+            );
+            Ok(())
+        })
+    }
+    fn load(path: &Path) -> Result<Self> {
+        let bytes = crate::storage::bytes(path, Self::LIMIT)?;
+        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+            .context("Invalid transaction journal")
+    }
 }
 
 pub fn internal(path: &str) -> bool {
@@ -96,6 +127,19 @@ pub(crate) fn writer(root: &Root) -> Result<File> {
     Ok(lock)
 }
 
+/// Only an exclusive batch can lend the installer access to the runtime.
+/// A worker can hold the lease without borrowing the mutable journal.
+pub(crate) struct RuntimeLease {
+    root: Root,
+    lock: File,
+}
+
+impl RuntimeLease {
+    pub(crate) fn root(&self) -> &Root {
+        &self.root
+    }
+}
+
 pub struct Batch {
     root: Root,
     temp: TempDir,
@@ -103,17 +147,16 @@ pub struct Batch {
     additions: std::ops::Range<usize>,
     names: HashSet<String>,
     unchanged: Vec<(String, Option<String>)>,
+    archive_guards: Vec<File>,
     _lock: File,
-    _runtime: Option<File>,
+    runtime: Option<Arc<RuntimeLease>>,
 }
 
 impl Batch {
-    pub(crate) fn runtime_root(&self) -> Result<&Root> {
-        ensure!(
-            self._runtime.is_some(),
-            "Runtime setup requires an exclusive instance"
-        );
-        Ok(&self.root)
+    pub(crate) fn runtime_lease(&self) -> Result<Arc<RuntimeLease>> {
+        self.runtime
+            .clone()
+            .context("Runtime setup requires an exclusive instance")
     }
     pub fn start(root: &Root) -> Result<Self> {
         Self::guarded(root, Some(root.guard(".minecraft-core-runtime.lock")?))
@@ -138,8 +181,14 @@ impl Batch {
             additions: 0..0,
             names: HashSet::new(),
             unchanged: Vec::new(),
+            archive_guards: Vec::new(),
             _lock: lock,
-            _runtime: runtime,
+            runtime: runtime.map(|lock| {
+                Arc::new(RuntimeLease {
+                    root: root.clone(),
+                    lock,
+                })
+            }),
         })
     }
     fn stage(
@@ -182,6 +231,35 @@ impl Batch {
                 .find(|(name, _)| name == path)
                 .and_then(|(_, value)| value.as_deref())
         }
+    }
+    /// Read the exact payload this transaction will publish. For a local
+    /// match, recheck it at commit before retiring the old copy.
+    pub(crate) fn verified_input(
+        &mut self,
+        path: &str,
+        digest: &str,
+    ) -> Result<std::path::PathBuf> {
+        admissible(path)?;
+        if let Some((i, entry)) = self
+            .journal
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.path == path)
+        {
+            ensure!(
+                entry.after.as_deref() == Some(digest),
+                "The staged mod changed. Refresh first."
+            );
+            return Ok(self.temp.path().join(format!("{i}.new")));
+        }
+        let file = self.root.child(path)?;
+        ensure!(
+            fingerprint(&file)?.as_deref() == Some(digest),
+            "The installed mod changed. Refresh first."
+        );
+        self.unchanged.push((path.into(), Some(digest.to_owned())));
+        Ok(file)
     }
     pub fn put(&mut self, path: &str, bytes: &[u8]) -> Result<()> {
         self.stage(path, |p| {
@@ -302,34 +380,75 @@ impl Batch {
         self.stage(path, |_| Ok(None))
     }
     pub fn commit(self, job: &Job) -> Result<()> {
+        self.commit_inner(job, None, |_| Ok(()))
+    }
+
+    /// Only the last batch of an operation can retire its Cancel button.
+    /// Intermediate writes may still be followed by cancellable work.
+    pub(crate) fn commit_final(self, job: &Job, phase: &'static str) -> Result<()> {
+        self.commit_inner(job, Some(phase), |_| Ok(()))
+    }
+
+    /// Run read-only checks while every replaced file can still be rolled
+    /// back. A process that can write arbitrary files must use publish.
+    pub(crate) fn commit_checked(
+        self,
+        job: &Job,
+        check: impl FnOnce(&Root) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            self.runtime.is_some(),
+            "File checks require a stopped instance"
+        );
+        self.commit_inner(job, Some("Saving server files"), check)
+    }
+
+    fn commit_inner(
+        self,
+        job: &Job,
+        phase: Option<&'static str>,
+        check: impl FnOnce(&Root) -> Result<()>,
+    ) -> Result<()> {
         job.check()?;
+        let seal = || -> Result<()> {
+            if let Some(label) = phase {
+                job.begin_commit()?;
+                job.report(label, 0, 0);
+            }
+            Ok(())
+        };
         // A no-op copy can still be an input to other files (for example
         // a manifest). It has no journal entry, so check it once here.
-        for (path, expected) in &self.unchanged {
-            job.check()?;
+        job.map_files(self.unchanged.len(), "Checking unchanged files", |i| {
+            let (path, expected) = &self.unchanged[i];
             ensure!(
                 &fingerprint(&self.root.child(path)?)? == expected,
                 "{path} changed after review"
             );
-        }
+            Ok(())
+        })?;
         if self.journal.entries.is_empty() {
-            return Ok(());
+            check(&self.root)?;
+            return seal();
         }
         let Self {
             root,
             temp,
             journal,
             additions,
+            archive_guards,
             _lock,
-            _runtime,
+            runtime: _runtime,
             ..
         } = self;
         journal.validate_folders()?;
-        for e in &journal.entries {
-            job.check()?;
-            check_destination(&root.child(&e.path)?, e)?;
-        }
-        write_json(&temp.path().join("journal.json"), &journal)?;
+        journal.validate_archive_removals()?;
+        job.map_files(journal.entries.len(), "Checking destinations", |i| {
+            let e = &journal.entries[i];
+            check_destination(&root.child(&e.path)?, e)
+        })?;
+        journal.save(&temp.path().join("journal.json"))?;
+        job.check()?;
         let target = root.child(TRANSACTION)?;
         ensure!(!target.try_exists()?, "Another operation requires recovery");
         fs::rename(temp.path(), &target)?;
@@ -342,7 +461,7 @@ impl Batch {
                     let backup = stage.child(&format!("{i}.old"))?;
                     fs::rename(&dest, &backup)?;
                     ensure!(
-                        fingerprint(&backup)? == e.before,
+                        e.file_state(&backup)? == e.before,
                         "File changed before rename"
                     );
                 }
@@ -356,6 +475,10 @@ impl Batch {
                 }
                 Ok(())
             })?;
+            check(&root)?;
+            // A cancellation that won the race still rolls back every entry.
+            // After this boundary only the marker and local cleanup remain.
+            seal()?;
             write_bytes(&stage.child("committed")?, b"1")
         };
         if let Err(error) = apply() {
@@ -363,6 +486,9 @@ impl Batch {
                 .with_context(|| format!("{error}. The operation needs recovery."))?;
             return Err(error);
         }
+        // The reviewed ZIPs are now in private, committed staging. Release
+        // these handles before removing the staging folder on Windows.
+        drop(archive_guards);
         // Do not report a failed installation when only cleanup failed.
         if let Err(e) = cleanup(&stage, &journal, true) {
             job.report(format!("Saved. Recovery files retained: {e}"), 1, 1);
@@ -382,14 +508,14 @@ fn check_destination(path: &Path, entry: &Entry) -> Result<()> {
         );
     }
     ensure!(
-        fingerprint(path)? == entry.before,
+        entry.file_state(path)? == entry.before,
         "{} changed during the operation",
         entry.path
     );
     Ok(())
 }
 
-fn move_new(src: &Path, dest: &Path) -> Result<()> {
+pub(crate) fn move_new(src: &Path, dest: &Path) -> Result<()> {
     ensure!(
         !dest.try_exists()?,
         "Refusing to overwrite {}",
@@ -457,7 +583,7 @@ fn rollback(root: &Root, stage: &Root, journal: &Journal) -> Result<()> {
             has_original,
         } = rollback_step(
             e,
-            &fingerprint(&backup)?,
+            &e.file_state(&backup)?,
             &e.observed(&dest, false, &Job::default())?,
             new.try_exists()?,
         )? {
@@ -484,7 +610,7 @@ fn check_recovery_files(
     let mut expected = 1 + usize::from(committed);
     for (i, e) in journal.entries.iter().enumerate() {
         let live = e.observed(&root.child(&e.path)?, false, &Job::default())?;
-        let old = fingerprint(&stage.child(&format!("{i}.old"))?)?;
+        let old = e.file_state(&stage.child(&format!("{i}.old"))?)?;
         let new = e.observed(
             &stage.child(&format!("{i}.new"))?,
             !committed && live.is_none(),
@@ -518,7 +644,7 @@ fn check_recovery_files(
 
 fn cleanup(stage: &Root, journal: &Journal, committed: bool) -> Result<()> {
     // Never recursively delete a recovered directory. Remove only the files
-    // the journal identifies, and only if they still have the recorded bytes.
+    // the journal identifies, checking the recorded content or ZIP identity.
     for (i, e) in journal.entries.iter().enumerate() {
         for (suffix, expected) in [("new", &e.after), ("old", &e.before)] {
             let path = stage.child(&format!("{i}.{suffix}"))?;
@@ -528,6 +654,9 @@ fn cleanup(stage: &Root, journal: &Journal, committed: bool) -> Result<()> {
                     "Unexpected pending folder after commit"
                 );
                 e.discard_folder(&path)?;
+                continue;
+            }
+            if e.discard_archive(&path, suffix, committed)? {
                 continue;
             }
             if let Some(hash) = fingerprint(&path)? {
@@ -562,12 +691,13 @@ pub fn recover(root: &Root) -> Result<()> {
     if publication::recover(root, &stage)? {
         return Ok(());
     }
-    let journal: Journal = read_json(&stage.child("journal.json")?)?;
+    let journal = Journal::load(&stage.child("journal.json")?)?;
     ensure!(
-        matches!(journal.version, 1 | 2) && !journal.entries.is_empty(),
+        matches!(journal.version, 1..=4) && !journal.entries.is_empty(),
         "Unknown transaction format"
     );
     journal.validate_folders()?;
+    journal.validate_archive_removals()?;
     let mut names = HashSet::new();
     for e in &journal.entries {
         admissible(&e.path)?;
@@ -575,7 +705,10 @@ pub fn recover(root: &Root) -> Result<()> {
             e.before != e.after && names.insert(e.path.to_lowercase()),
             "Invalid journal entry"
         );
-        for hash in [&e.before, &e.after].into_iter().flatten() {
+        for hash in [e.original_digest(), e.after.as_deref()]
+            .into_iter()
+            .flatten()
+        {
             ensure!(
                 hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
                 "Invalid recovery digest"

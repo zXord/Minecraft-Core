@@ -25,6 +25,9 @@ impl Desktop {
         .then_some(task)
     }
     pub(in crate::desktop) fn matching_failed(&mut self, error: &anyhow::Error) {
+        if error.is::<management::DownloadsDisabled>() {
+            self.update_download_access(false);
+        }
         self.discard_client_review();
         self.friend.verified = false;
         let message = crate::diagnostics::scrub(&format!("{error:#}"));
@@ -85,10 +88,15 @@ pub(super) fn progress(ui: &mut Ui, task: &Task) {
     let p = task.job.progress();
     let cancelling = task.job.check().is_err();
     let saving = task.job.committing();
+    let waiting = flow.files.is_some() && flow.quiet_seconds >= 3 && !cancelling && !saving;
     let phase = if cancelling {
         "Cancelling…"
     } else if saving {
         "Saving changes"
+    } else if waiting && flow.local_writes > 0 {
+        "Saving files locally"
+    } else if waiting {
+        "Waiting for files"
     } else if flow.reusing() {
         "Checking local copy"
     } else if flow.transferring() {
@@ -140,7 +148,11 @@ pub(super) fn progress(ui: &mut Ui, task: &Task) {
     {
         task.job.request_cancel();
     }
-    let source = transfer_origin(&task.job);
+    let source = if waiting {
+        format!("No progress for {} s", flow.quiet_seconds)
+    } else {
+        transfer_origin(&task.job)
+    };
     let (fraction, count) = if flow.transferring() {
         (flow.fraction(), transfer_amount(flow))
     } else if p.total > 1 {
@@ -171,6 +183,27 @@ pub(super) fn progress(ui: &mut Ui, task: &Task) {
     }
     let r = row(ui, 26.);
     meter(ui, r, task, fraction);
+    if flow.batch_received > 0 {
+        let info = row(ui, 23.);
+        let provider = task.job.active_sources();
+        if waiting && flow.local_writes == 0 && !provider.is_empty() {
+            truncate(
+                ui,
+                at(info.left(), info.top(), info.width() - 175., info.height()),
+                &provider,
+                regular(14.),
+                DIM,
+                Align::Min,
+            );
+        }
+        end(
+            ui,
+            info.right_center(),
+            format!("{} received", human_bytes(flow.batch_received)),
+            regular(14.),
+            DIM,
+        );
+    }
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(75));
 }

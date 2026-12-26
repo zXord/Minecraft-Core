@@ -15,6 +15,7 @@ struct Window {
     time: f64,
     output: Vec<(String, Rect)>,
     clipboard: Option<String>,
+    copied_image: Option<egui::ColorImage>,
     opened_urls: Vec<String>,
     size: egui::Vec2,
 }
@@ -28,6 +29,7 @@ impl Window {
             time: 0.,
             output: vec![],
             clipboard: None,
+            copied_image: None,
             opened_urls: vec![],
             size: egui::vec2(1200., 800.),
         };
@@ -46,8 +48,8 @@ impl Window {
         for cmd in frame.platform_output.commands {
             match cmd {
                 egui::OutputCommand::CopyText(value) => self.clipboard = Some(value),
+                egui::OutputCommand::CopyImage(value) => self.copied_image = Some(value),
                 egui::OutputCommand::OpenUrl(url) => self.opened_urls.push(url.url),
-                _ => {}
             }
         }
         self.output.clear();
@@ -60,7 +62,13 @@ impl Window {
         for _ in 0..4 {
             self.tick(vec![]);
         }
-        while self.app.busy() && start.elapsed().as_secs() < 5 {
+        // History is intentionally independent of the foreground task. The
+        // schedule stays editable while Saved backups and Cleanup wait for
+        // the worker. Wait only when the active view is still reading.
+        while start.elapsed().as_secs() < 5
+            && (self.app.busy()
+                || self.output.iter().any(|(text, _)| text == "Reading backups…"))
+        {
             std::thread::sleep(std::time::Duration::from_millis(12));
             self.tick(vec![]);
         }

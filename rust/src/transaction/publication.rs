@@ -325,7 +325,7 @@ impl Batch {
         self.journal.validate_folders()?;
         let root = &self.root;
         let runtime = self
-            ._runtime
+            .runtime
             .as_ref()
             .context("Publication requires a stopped instance")?;
         job.check()?;
@@ -399,7 +399,7 @@ impl Batch {
             transfer(root, &prior, &plan.previous, Some(job))?;
             write_bytes(&stage.child("publishing")?, b"1")?;
             transfer(&next, root, &plan.candidate, Some(job))?;
-            let ready = validate(root, Some(runtime))?;
+            let ready = validate(root, Some(&runtime.lock))?;
             job.check()?;
             write_bytes(&stage.child("committed")?, b"1")?;
             Ok(ready)

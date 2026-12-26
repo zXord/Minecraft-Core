@@ -8,7 +8,8 @@ impl Desktop {
             return Ok(());
         }
         let enabled = !self.busy();
-        let saved = !self.friend.accounts.is_empty();
+        let retry = self.friend.retry_saved;
+        let saved = retry || !self.friend.accounts.is_empty();
         let pane = self.player_stage(ui, item, 131.);
         let body = pane.shrink(22.);
         left(
@@ -57,12 +58,20 @@ impl Desktop {
                     body.width() - width - 12.,
                     46.,
                 ),
-                "Use saved account",
+                if retry {
+                    "Retry saved login"
+                } else {
+                    "Use saved account"
+                },
                 false,
                 enabled,
             )
         {
-            self.connection_settings();
+            if retry {
+                self.refresh_saved_login();
+            } else {
+                self.connection_settings();
+            }
         }
         Ok(())
     }

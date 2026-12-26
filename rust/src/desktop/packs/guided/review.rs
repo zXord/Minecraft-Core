@@ -181,7 +181,7 @@ impl Desktop {
                 .pack
                 .review
                 .as_ref()
-                .is_some_and(|p| !p.changes.conflicts.is_empty())
+                .is_some_and(|p| !p.changes.conflicts.is_empty() && !conflicts::optional(p))
         {
             // Leave choices intact when stepping back to edit a resolved conflict.
             self.pack.resolved = false;
@@ -212,7 +212,7 @@ impl Desktop {
             .pack
             .review
             .as_ref()
-            .is_some_and(|p| !p.changes.conflicts.is_empty())
+            .is_some_and(|p| !p.changes.conflicts.is_empty() && !conflicts::optional(p))
         {
             "Edit file choices"
         } else if self.pack.selected.is_none() {
@@ -243,7 +243,13 @@ impl Desktop {
         let destructive = detach || uninstall;
         let mut ready = !busy && !self.pack.destination_changed;
         if let Some(space) = plan.space
-            && let Err(e) = space.check()
+            && let Err(e) = space
+                .for_start(plan::Start {
+                    running: self.pack.start_after,
+                    test_before_update: self.pack.test_before_update,
+                    ..Default::default()
+                })
+                .check()
         {
             strip(ui, "Check disk space", &e.to_string());
             ui.add_space(16.);
@@ -272,14 +278,59 @@ impl Desktop {
                 ready &= self.pack.eula;
                 ui.add_space(7.);
             }
-            check_item(
-                ui,
-                "Start server after install",
-                "",
-                &mut self.pack.start_after,
-                !busy,
-            );
-            ui.add_space(16.);
+            if new {
+                let r = row(ui, 34.);
+                let split = (r.width() * 0.5).min(265.);
+                self.setup
+                    .import_check(ui, at(r.left(), r.top(), split - 6., r.height()), !busy);
+                if self.setup.import_after {
+                    self.pack.start_after = false;
+                }
+                check(
+                    ui,
+                    at(r.left() + split, r.top(), r.width() - split, r.height()),
+                    &mut self.pack.start_after,
+                    "Start server after install",
+                    !busy && !self.setup.import_after,
+                    15.,
+                );
+            } else {
+                let (test, start) = if plan.action == Action::Install {
+                    (
+                        "Test startup before installing",
+                        "Start server after install",
+                    )
+                } else if plan.action == Action::Repair {
+                    ("Test startup before repairing", "Start server after repair")
+                } else {
+                    ("Test startup before updating", "Start server after update")
+                };
+                let r = row(ui, 34.);
+                let split = (r.width() * 0.52).min(286.);
+                check(
+                    ui,
+                    at(r.left(),r.top(),split-4.,r.height()),
+                    &mut self.pack.test_before_update,
+                    test,
+                    !busy,
+                    15.
+                )
+                    .on_hover_text("Boot a private copy once. If startup fails, keep the original server. This can take several minutes.");
+                check(
+                    ui,
+                    at(r.left() + split, r.top(), r.width() - split, r.height()),
+                    &mut self.pack.start_after,
+                    start,
+                    !busy,
+                    15.,
+                )
+                .on_hover_text("Start the installed server and leave it running.");
+            }
+            ui.add_space(if ui.ctx().content_rect().height() < 640. {
+                7.
+            } else {
+                16.
+            });
         }
         let label = if busy {
             "Starting…"
@@ -289,10 +340,14 @@ impl Desktop {
             "Remove managed pack files"
         } else if plan.action == Action::FilesOnly {
             "Import files"
+        } else if new && self.setup.import_after {
+            "Install, then import"
         } else if new && self.pack.start_after {
             "Install and start"
         } else if new {
             "Install server files"
+        } else if plan.action == Action::Update {
+            "Update modpack"
         } else {
             "Apply changes"
         };
@@ -354,7 +409,13 @@ impl Desktop {
             if !self.review_header(ui, &plan.title) {
                 return Ok(());
             }
-            detail(ui, "Server", &item.name);
+            // The active server is already in the header on tall displays.
+            // On small ones keep its name with the release and fit the action
+            // above the dock without losing the restore-point information.
+            let compact = ui.ctx().content_rect().height() < 640. && conflicts::optional(plan);
+            if !compact {
+                detail(ui, "Server", &item.name);
+            }
             let destructive = matches!(plan.action, Action::Detach | Action::Uninstall);
             if let Some(source) = self
                 .pack
@@ -373,6 +434,11 @@ impl Desktop {
                     provider.to_owned()
                 } else {
                     format!("{provider} · {}", source.version)
+                };
+                let release = if compact {
+                    format!("{}  ·  {release}", item.name)
+                } else {
+                    release
                 };
                 detail(
                     ui,
@@ -399,14 +465,31 @@ impl Desktop {
             } else if plan.action != Action::FilesOnly {
                 text(
                     ui,
-                    "If the server test fails, your original files are restored.",
+                    if self.pack.test_before_update && self.pack.start_after {
+                        "Core will start a private test copy first, then start your server if it passes."
+                    } else if self.pack.test_before_update {
+                        "A private copy will start first. A failed test leaves the original server in place."
+                    } else if self.pack.start_after {
+                        "Core will save a restore point, update the files and start your server."
+                    } else {
+                        "Core will save a restore point and check the files. The server will stay off."
+                    },
                 );
                 ui.add_space(7.);
             }
-            if plan.action != Action::Detach {
+            if conflicts::optional(plan) {
+                let enabled = !self.busy();
+                conflicts::summary(
+                    ui,
+                    plan,
+                    &mut self.pack.decisions,
+                    &mut self.pack.file_browser,
+                    enabled,
+                );
+            } else if plan.action != Action::Detach {
                 changes(ui, plan, &self.pack.decisions, &mut self.pack.show_changes);
             }
-            ui.add_space(10.);
+            ui.add_space(if compact { 4. } else { 10. });
             self.review_footer(ui, plan, false)
         });
         ui.add_space(64.);

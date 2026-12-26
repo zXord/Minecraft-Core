@@ -286,6 +286,7 @@ fn omitted_jars_are_not_staged_and_only_excuse_the_exact_missing_client_match() 
             hash: "f".repeat(64),
             bytes: 100,
             preserve: false,
+            kept_pack_hash: None,
             seed: false,
         },
     );

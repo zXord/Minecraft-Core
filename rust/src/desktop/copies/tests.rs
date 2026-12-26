@@ -9,6 +9,7 @@ fn open_scheduled() -> Result<(tempfile::TempDir, Root, Desktop)> {
     Schedule {
         enabled: true,
         run_on_launch: true,
+        only_after_play: false,
         ..Schedule::default()
     }
     .write(&mut config)?;
@@ -46,7 +47,7 @@ fn wait_for_backup(app: &mut Desktop, root: &Root) -> Result<Server> {
         app.dispatch();
         if let Some((text, error, _)) = &app.notice {
             ensure!(error.is_none(), "{text}");
-            if text.contains("Saved ") {
+            if text.contains("Saved ") && app.copies.reading.is_none() {
                 let list = backup::list(root)?;
                 assert_eq!(list.len(), 1);
                 assert_eq!(list[0].trigger, "app-launch");
@@ -74,6 +75,72 @@ fn scheduled_save_advances_the_open_dashboard_without_discarding_edits() -> Resu
     let persisted = Server::load(&root)?;
     assert_eq!(persisted.max_ram, 7);
     assert_eq!(Schedule::read(&persisted)?.last_run, when);
+    Ok(())
+}
+
+#[test]
+fn backup_reads_never_block_the_editor_or_publish_after_navigation() -> Result<()> {
+    let (_tmp, root, mut app) = open_scheduled()?;
+    wait_for_backup(&mut app, &root)?;
+    app.go(Page::Backups);
+    assert!(!app.busy());
+    assert!(
+        app.copies.items.is_empty(),
+        "history was read inside the click"
+    );
+    let first = app.copies.reading.clone().context("no reader")?;
+    app.refresh_backups();
+    assert!(first.check().is_err());
+    let second = app.copies.reading.clone().context("no new reader")?;
+    app.server.clock.hour = 13;
+    app.finish_history(first, Ok((vec![], 999)))?;
+    assert_eq!(app.copies.saved, 0);
+    assert!(app.copies.reading.is_some());
+    let start = Instant::now();
+    while app.copies.reading.is_some() {
+        ensure!(start.elapsed() < Duration::from_secs(5), "history stalled");
+        app.dispatch();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(app.copies.items, backup::list(&root)?);
+    assert_eq!(app.server.clock.hour, 13);
+    app.refresh_backups();
+    let last = app.copies.reading.clone().context("no last reader")?;
+    app.go(Page::Dashboard);
+    assert!(last.check().is_err());
+    app.finish_history(second, Ok((vec![], 42)))?;
+    app.finish_history(last, Err(anyhow::anyhow!("obsolete folder")))?;
+    assert!(app.copies.reading.is_none());
+    assert_eq!(app.copies.saved, 0);
+    assert_eq!(app.copies.items.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn rescans_keep_unchanged_selections_and_clear_stale_actions_on_failure() -> Result<()> {
+    let (_tmp, root, mut app) = open_scheduled()?;
+    wait_for_backup(&mut app, &root)?;
+    let first = backup::list(&root)?.remove(0);
+    let second = backup::create(&root, Scope::World, "manual", &Job::default())?;
+    app.copies.items = vec![first.clone(), second.clone()];
+    app.copies.selected = BTreeSet::from([first.name.clone(), second.name.clone()]);
+    app.copies.rename = Some(Rename::for_backup(&first));
+    let mut changed = first;
+    changed.revision.push_str("new");
+    let read = Job::default();
+    app.copies.reading = Some(read.clone());
+    app.finish_history(read, Ok((vec![second.clone(), changed], 12)))?;
+    assert_eq!(app.copies.selected, BTreeSet::from([second.name]));
+    assert!(app.copies.rename.is_none());
+    let read = Job::default();
+    app.copies.reading = Some(read.clone());
+    assert!(
+        app.finish_history(read, Err(anyhow::anyhow!("disconnected")))
+            .is_err()
+    );
+    assert!(app.copies.selected.is_empty());
+    assert!(app.copies.items.is_empty());
+    assert_eq!(app.copies.saved, 0);
     Ok(())
 }
 
@@ -106,6 +173,7 @@ fn scheduled_save_does_not_authorize_overwriting_an_unrelated_edit() -> Result<(
 
 impl Desktop {
     pub(in crate::desktop) fn fixture_archives(&mut self, name: &str) {
+        self.copies.stop_reading();
         let clock = &mut self.server.clock;
         clock.enabled = true;
         clock.frequency = 604_800_000;

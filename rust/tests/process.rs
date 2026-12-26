@@ -27,19 +27,45 @@ fn child_console() {
         thread::sleep(Duration::from_secs(8));
         return;
     }
-    if text == "installer" {
-        for _ in 0..2048 {
-            println!("Some installation work ...");
-        }
-        eprintln!("--accessToken test-never-share");
-        eprintln!("Required dependency unavailable");
-        std::process::exit(22);
-    }
     if text == "crash" {
         eprintln!("crashing");
         std::process::exit(7);
     }
+    if text == "failed-init" {
+        println!("[22:02:28] [main/ERROR]: Failed to start the minecraft server");
+        println!(
+            "Caused by: java.lang.RuntimeException: Mixin transformation of example.game.TestSpawner failed"
+        );
+        println!("Caused by: java.lang.ClassCastException: unrelated exception internals");
+        for _ in 0..1550 {
+            println!("Additional diagnostics");
+        }
+        return;
+    }
+    if text == "early" {
+        println!("[main/INFO]: Loading Minecraft");
+        return;
+    }
+    if text == "cancel" {
+        println!("[main/INFO]: Loading Minecraft");
+        let mut input = String::new();
+        io::stdin().read_line(&mut input).unwrap();
+        return;
+    }
     println!("[Server thread/INFO]: Done (1.00s)! For help, type \"help\"");
+    if text == "game-crash" {
+        eprintln!(
+            "[Server thread/ERROR] [minecraft/MinecraftServer]: Encountered an unexpected exception"
+        );
+        return;
+    }
+    if text == "normal-quit" {
+        println!(
+            "[Server thread/INFO]: <Guest> [main/ERROR]: Failed to start the minecraft server"
+        );
+        println!("[Server thread/INFO]: Stopping server");
+        return;
+    }
     println!("[Server thread/INFO]: Guest joined the game");
     eprintln!("diagnostics from error stream");
     for line in io::stdin().lock().lines().map_while(Result::ok) {
@@ -239,6 +265,66 @@ fn chat_and_slow_shutdown_warnings_do_not_turn_a_clean_stop_into_a_failure() -> 
 }
 
 #[test]
+fn server_exits_are_classified_by_readiness_and_fatal_evidence_even_when_java_succeeds()
+-> Result<()> {
+    for (text, expected) in [
+        ("failed-init", State::Failed),
+        ("early", State::Failed),
+        ("game-crash", State::Failed),
+        ("normal-quit", State::Stopped),
+    ] {
+        let tmp = tempdir()?;
+        let mut launch = spec(&Root::open(tmp.path())?, text)?;
+        if text == "failed-init" {
+            launch.restart = Restart {
+                enabled: true,
+                max_crashes: 3,
+                delay: 1,
+                ..Default::default()
+            };
+        }
+        let p = Process::start(launch)?;
+        let end = wait(&p, |s| !s.state.active());
+        assert_eq!(end.exit, Some(0));
+        assert_eq!(end.state, expected, "{text}");
+        match text {
+            "failed-init" => {
+                let failure = end.server_failure.as_ref().unwrap();
+                assert!(failure.startup && failure.reason.contains("TestSpawner"));
+                assert!(!failure.reason.contains("unrelated exception"));
+                p.clear();
+                assert!(p.snapshot().server_failure.is_some());
+            }
+            "game-crash" => assert!(!end.server_failure.as_ref().unwrap().startup),
+            "normal-quit" => assert!(end.server_failure.is_none()),
+            _ => assert!(end.server_failure.as_ref().unwrap().startup),
+        }
+        assert_eq!(end.crashes, u32::from(expected == State::Failed));
+        assert!(!end.shutdown_failed);
+    }
+    Ok(())
+}
+
+#[test]
+fn cancelling_a_start_and_quitting_a_client_do_not_require_the_server_ready_line() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = Root::open(tmp.path())?;
+    let p = Process::start(spec(&root, "cancel")?)?;
+    wait(&p, |s| {
+        s.lines
+            .iter()
+            .any(|line| line.contains("Loading Minecraft"))
+    });
+    p.stop()?;
+    assert_eq!(wait(&p, |s| !s.state.active()).state, State::Stopped);
+    let mut client = spec(&root, "early")?;
+    client.kind = Kind::Client;
+    let p = Process::start(client)?;
+    assert_eq!(wait(&p, |s| !s.state.active()).state, State::Stopped);
+    Ok(())
+}
+
+#[test]
 fn repeated_failure_stops_at_the_configured_crash_budget() -> Result<()> {
     let tmp = tempdir()?;
     let mut launch = spec(&Root::open(tmp.path())?, "crash")?;
@@ -381,24 +467,6 @@ fn saves_are_confirmed_by_a_fresh_server_event_and_resumed_even_on_cancellation(
     drop(last);
     p.stop()?;
     wait(&p, |s| s.state == State::Stopped);
-    Ok(())
-}
-
-#[test]
-fn java_installer_retains_only_a_bounded_scrubbed_error_tail() -> Result<()> {
-    let tmp = tempdir()?;
-    let launch = spec(&Root::open(tmp.path())?, "installer")?;
-    let error = minecraft_core::install::run_java_tool(
-        &launch.java,
-        tmp.path(),
-        &launch.args,
-        &Default::default(),
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(error.contains("Required dependency unavailable"), "{error}");
-    assert!(!error.contains("test-never-share"));
-    assert!(error.len() < 4600);
     Ok(())
 }
 

@@ -8,28 +8,41 @@ impl Desktop {
         let Some(release) = self.updates.available.clone() else {
             return;
         };
-        if self.kind() == Some(Kind::Client) {
-            self.updates.popup = false;
-        }
         if self.preferences.open
             || self.sidebar
             || self.notifications_open
+            || self.downloads.visible()
             || (self.busy() && !self.downloading_update())
         {
             return;
         }
         if !self.updates.popup {
-            self.update_toast(ctx, &release);
+            if !self.availability.pending()
+                && !self.logger_open()
+                && !self.legacy_prompt_pending
+                && !egui::Popup::is_any_open(ctx)
+                && ctx.memory(|m| m.top_modal_layer().is_none())
+            {
+                self.update_toast(ctx, &release);
+            }
             return;
         }
         let version = release.version();
         let downloading = self.downloading_update();
         let ready = self.updates.ready;
         let running = self.running();
+        let advice = self.update_guidance(&version);
+        let extra = if advice.is_some() { 48. } else { 0. };
+        let manual = advice.as_ref().is_some_and(|v| v.confirm);
+        let height =
+            if downloading { 254. } else { 243. } + extra - if manual && !ready { 46. } else { 0. };
+        if manual {
+            self.updates.auto_install = false;
+        }
         let (dismiss, close) = overlay(
             ctx,
             "application-update",
-            vec2(540., if downloading { 254. } else { 243. }),
+            vec2(540., height),
             145,
             |ui, r| {
                 surface(ui, r, 15, PANEL, Stroke::new(1_f32, BORDER));
@@ -71,8 +84,19 @@ impl Desktop {
                 ) {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(release.notes()));
                 }
+                if let Some(advice) = &advice {
+                    paragraph(
+                        ui,
+                        at(a.left(), a.top() + 92., a.width(), extra),
+                        &advice.text,
+                        regular(14.5),
+                        if manual { WARN } else { DIM },
+                        19.,
+                        false,
+                    );
+                }
                 if downloading {
-                    self.download_progress(ui, at(a.left(), a.top() + 96., a.width(), 68.));
+                    self.download_progress(ui, at(a.left(), a.top() + 96. + extra, a.width(), 68.));
                 }
                 if ready {
                     let tip = if running {
@@ -82,12 +106,12 @@ impl Desktop {
                     };
                     left(
                         ui,
-                        a.min + vec2(0., 116.),
+                        a.min + vec2(0., 116. + extra),
                         tip,
                         regular(15.),
                         if running { WARN } else { DIM },
                     );
-                } else {
+                } else if !manual {
                     let y = a.bottom() - if downloading { 14. } else { 82. };
                     check(
                         ui,
@@ -122,6 +146,9 @@ impl Desktop {
         );
         if dismiss || close {
             self.updates.popup = false;
+            if !self.downloading_update() {
+                self.updates.auto_install = false;
+            }
         }
     }
 
@@ -179,9 +206,10 @@ impl Desktop {
     }
 
     fn update_toast(&mut self, ctx: &Context, release: &Release) {
-        let Some(shown) = self.updates.toast else {
+        let Some(toast) = &mut self.updates.toast else {
             return;
         };
+        let shown = *toast.shown.get_or_insert_with(Instant::now);
         let ready = self.updates.ready;
         let timeout = Duration::from_secs(if ready { 10 } else { 8 });
         if shown.elapsed() >= timeout {
@@ -191,13 +219,20 @@ impl Desktop {
         ctx.request_repaint_after(timeout.saturating_sub(shown.elapsed()));
         let version = release.version();
         let size = vec2(390., 72.);
+        // On a compact Play or Dashboard screen, the lower corner is also
+        // where the user opens launch options and invites.
+        let scale = scene::screen_scale(ctx);
+        let compact =
+            ctx.content_rect().width() < 960. && matches!(self.page, Page::Play | Page::Dashboard);
+        let (anchor, dy) = if compact {
+            (egui::Align2::RIGHT_TOP, 98. * scale)
+        } else {
+            (egui::Align2::RIGHT_BOTTOM, -175. * scale)
+        };
         // A passive release check never opens a modal in front of a player's work.
         egui::Area::new("update-notice".into())
             .order(egui::Order::Foreground)
-            .anchor(
-                egui::Align2::RIGHT_BOTTOM,
-                vec2(-23., -175. * scene::screen_scale(ctx)),
-            )
+            .anchor(anchor, vec2(-23., dy))
             .movable(false)
             .fade_in(false)
             .show(ctx, |ui| {

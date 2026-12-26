@@ -24,6 +24,249 @@ use std::{
 mod pack;
 use pack::*;
 #[test]
+fn upgrade_uses_updated_gameplay_defaults_and_keeps_private_and_personal_edits() -> Result<()> {
+    for kind in [Kind::Server, Kind::Client] {
+        let tmp = tempfile::tempdir()?;
+        let game = Root::create(&tmp.path().join("game"))?;
+        let web = Web::new(&Root::create(&tmp.path().join("profile"))?)?;
+        if kind == Kind::Client {
+            client_runtime(&game)?;
+        } else {
+            fixture(&game)?;
+        }
+        let job = Job::default();
+        let review_version = |version: &str, files: &[(&str, &str)]| -> Result<Review> {
+            let path = tmp.path().join(format!("{version}.mrpack"));
+            create(&path, version, files)?;
+            if kind == Kind::Server {
+                return review(&game, &path, &web);
+            }
+            let pack = selected_client(&path, &job)?;
+            let mut pair = descriptor(pack.bundle.sha256.clone())?;
+            pair.server_version = version.to_owned();
+            Review::client(&game, pack, &pair, &[], &web, &job)
+        };
+        let settings = [
+            "config/industry.yaml",
+            "config/factories-common.toml",
+            "config/chapters/changed.snbt",
+            "defaultconfigs/plant-server.toml",
+        ];
+        let personal = [
+            "config/sound/client.properties",
+            "config/music/player-volumes.properties",
+            "config/view-client.toml",
+            "config/maps/profiles/home.cfg",
+            "config/private/token.json",
+            "config/credentials.toml",
+            "config/game/controls.cfg",
+            "config/saved.yaml",
+            "mods/tuned.jar",
+        ];
+        let mut old = settings
+            .iter()
+            .chain(personal.iter())
+            .map(|&p| (p, "old"))
+            .collect::<Vec<_>>();
+        old.push(("config/removed.snbt", "old"));
+        let first = review_version("1", &old)?;
+        first.apply(&web, &Decisions::new(), false, &job)?;
+        for (path, _) in &old {
+            fs::write(game.child(path)?, b"edited")?;
+        }
+        fs::write(game.child("config/personal.toml")?, b"personal")?;
+        let mut new = settings
+            .iter()
+            .chain(personal.iter())
+            .map(|&p| {
+                (
+                    p,
+                    if p == "config/saved.yaml" {
+                        "old"
+                    } else {
+                        "new"
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        new.push(("config/personal.toml", "default"));
+        let next = review_version("2", &new)?;
+        let choices = next.recommended_choices();
+        next.validate_choices(&choices)?;
+        for p in settings {
+            assert_eq!(choices[p], Decision::UsePack, "{p}");
+        }
+        for p in personal {
+            assert_eq!(choices[p], Decision::KeepMine, "{p}");
+        }
+        assert_eq!(choices["config/personal.toml"], Decision::KeepMine);
+        assert_eq!(choices["config/removed.snbt"], Decision::KeepMine);
+        let point = next.apply(&web, &choices, false, &job)?;
+        if kind == Kind::Server {
+            assert!(point.is_some());
+        } else {
+            let prior = game.child(".minecraft-core-state/previous-settings")?;
+            let versions = fs::read_dir(&prior)?.collect::<std::io::Result<Vec<_>>>()?;
+            assert_eq!(versions.len(), 1);
+            for p in settings {
+                assert_eq!(fs::read(versions[0].path().join(p))?, b"edited");
+            }
+        }
+        for p in settings {
+            assert_eq!(fs::read(game.child(p)?)?, b"new");
+        }
+        for p in personal {
+            assert_eq!(fs::read(game.child(p)?)?, b"edited");
+        }
+        assert_eq!(fs::read(game.child("config/personal.toml")?)?, b"personal");
+        assert_eq!(fs::read(game.child("config/removed.snbt")?)?, b"edited");
+        // Keeping an edit is not a new pack baseline. A later release
+        // must distinguish an unchanged default from an upstream change.
+        let third = review_version("3", &new)?;
+        let choices = third.recommended_choices();
+        assert_eq!(choices["config/saved.yaml"], Decision::KeepMine);
+        assert_eq!(choices["config/personal.toml"], Decision::KeepMine);
+        third.apply(&web, &choices, false, &job)?;
+        for (name, value) in &mut new {
+            if matches!(*name, "config/saved.yaml" | "config/personal.toml") {
+                *value = "updated";
+            }
+        }
+        let fourth = review_version("4", &new)?;
+        let choices = fourth.recommended_choices();
+        assert_eq!(choices["config/saved.yaml"], Decision::UsePack);
+        assert_eq!(choices["config/personal.toml"], Decision::KeepMine);
+        fourth.apply(&web, &choices, false, &job)?;
+        assert_eq!(fs::read(game.child("config/saved.yaml")?)?, b"updated");
+        assert_eq!(fs::read(game.child("config/personal.toml")?)?, b"personal");
+    }
+    Ok(())
+}
+
+#[test]
+fn client_repair_restores_a_broken_managed_jar_and_retains_edits_and_untracked_files() -> Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let game = Root::create(&tmp.path().join("game"))?;
+    client_runtime(&game)?;
+    let web = Web::new(&Root::create(&tmp.path().join("profile"))?)?;
+    let job = Job::default();
+    let archive = tmp.path().join("pack.mrpack");
+    create(
+        &archive,
+        "1",
+        &[
+            ("mods/base.jar", "healthy"),
+            ("config/base.yaml", "default"),
+        ],
+    )?;
+    let pack = selected_client(&archive, &job)?;
+    let pair = descriptor(pack.bundle.sha256.clone())?;
+    let review = || Review::client(&game, &pack, &pair, &[], &web, &job);
+    review()?.apply(&web, &Decisions::new(), false, &job)?;
+    fs::write(game.child("mods/base.jar")?, b"damaged")?;
+    fs::write(game.child("mods/custom.jar")?, b"my mod")?;
+    fs::write(game.child("config/base.yaml")?, b"my edit")?;
+    let repair = review()?;
+    let decisions = repair.recommended_choices();
+    assert_eq!(decisions["mods/base.jar"], Decision::UsePack);
+    assert_eq!(decisions["config/base.yaml"], Decision::KeepMine);
+    repair.apply(&web, &decisions, false, &job)?;
+    assert_eq!(fs::read(game.child("mods/base.jar")?)?, b"healthy");
+    assert_eq!(fs::read(game.child("mods/custom.jar")?)?, b"my mod");
+    assert_eq!(fs::read(game.child("config/base.yaml")?)?, b"my edit");
+    let base = game.child(".minecraft-core-state/previous-settings")?;
+    let recovered = fs::read_dir(&base)?.next().unwrap()?.path();
+    assert_eq!(fs::read(recovered.join("mods/base.jar"))?, b"damaged");
+    assert_eq!(
+        review()?.recommended_choices()["config/base.yaml"],
+        Decision::KeepMine
+    );
+    Ok(())
+}
+
+#[test]
+fn upgrade_ignores_only_proven_newline_changes_and_rechecks_before_writing() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let game = Root::create(&tmp.path().join("game"))?;
+    let web = Web::new(&Root::create(&tmp.path().join("profile"))?)?;
+    fixture(&game)?;
+    let path = tmp.path().join("pack.mrpack");
+    let old = [
+        ("config/chapters/old.snbt", "line\n"),
+        ("config/chapters/book.snbt", "line\n"),
+        ("other/outside.toml", "a = 1\r\n"),
+        ("config/real.toml", "b = 1\n"),
+        ("config/obsolete.json", "{}\n"),
+        ("mods/binary.jar", "line\n"),
+    ];
+    let job = Job::default();
+    create(&path, "1", &old)?;
+    review(&game, &path, &web)?.apply(&web, &Decisions::new(), false, &job)?;
+    for (p, v) in old {
+        let local = v.replace("\r\n", "\n");
+        fs::write(
+            game.child(p)?,
+            if local == v {
+                v.replace('\n', "\r\n")
+            } else {
+                local
+            },
+        )?;
+    }
+    fs::write(game.child("config/real.toml")?, "b = 42\r\n")?;
+    fs::write(game.child("config/obsolete.json")?, "{\"custom\":true}\n")?;
+    create(
+        &path,
+        "2",
+        &[
+            ("config/chapters/book.snbt", "new\n"),
+            ("other/outside.toml", "a = 2\r\n"),
+            ("config/real.toml", "b = 2\n"),
+            ("mods/binary.jar", "incoming"),
+        ],
+    )?;
+    let reviewed = review(&game, &path, &web)?;
+    assert_eq!(reviewed.changes.removals, ["config/chapters/old.snbt"]);
+    assert_eq!(
+        reviewed.changes.replacements,
+        ["config/chapters/book.snbt", "other/outside.toml"]
+    );
+    assert_eq!(
+        reviewed.changes.conflicts,
+        [
+            "config/obsolete.json",
+            "config/real.toml",
+            "mods/binary.jar"
+        ]
+    );
+    let keep: Decisions = reviewed
+        .changes
+        .conflicts
+        .iter()
+        .cloned()
+        .map(|p| (p, Decision::KeepMine))
+        .collect();
+    let chapter = game.child("config/chapters/old.snbt")?;
+    fs::write(&chapter, "actual edit")?;
+    assert!(reviewed.apply(&web, &keep, false, &job).is_err());
+    assert_eq!(fs::read(&chapter)?, b"actual edit");
+    fs::write(&chapter, "line\r\n")?;
+    reviewed.apply(&web, &keep, false, &job)?;
+    assert!(!chapter.exists());
+    assert_eq!(
+        fs::read(game.child("config/chapters/book.snbt")?)?,
+        b"new\n"
+    );
+    assert_eq!(fs::read(game.child("config/real.toml")?)?, b"b = 42\r\n");
+    assert_eq!(
+        fs::read(game.child("config/obsolete.json")?)?,
+        b"{\"custom\":true}\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn review_checks_the_bytes_again_honors_conflicts_and_preserves_seeded_files() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = Root::create(&tmp.path().join("game"))?;
@@ -103,6 +346,59 @@ fn switching_to_an_older_server_pack_requires_world_review_and_can_be_reversed()
     assert_eq!(fs::read(root.child("mods/a.jar")?)?, b"new release");
     assert_eq!(fs::read(&world)?, b"my world");
     assert_eq!(fs::read(&personal)?, b"custom");
+    Ok(())
+}
+
+#[test]
+#[ignore = "Creates 65,536 tiny map files, then verifies a pack update, rollback and undo"]
+fn large_map_survives_a_pack_update_and_rollback() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = Root::create(&tmp.path().join("game"))?;
+    let web = Web::new(&Root::create(&tmp.path().join("profile"))?)?;
+    let path = tmp.path().join("source.mrpack");
+    let job = Job::default();
+    let no = Decisions::new();
+    fixture(&root)?;
+    create(&path, "v1", &[("mods/a.jar", "one")])?;
+    review(&root, &path, &web)?.apply(&web, &no, false, &job)?;
+    let world = root.dir("world")?;
+    let data = world.dir("map")?;
+    let level = world.child("level.dat")?;
+    fs::write(&level, b"before")?;
+    for x in 0..256u32 {
+        let row = data.dir(&x.to_string())?;
+        for z in 0..256u32 {
+            fs::write(
+                row.path().join(format!("tile-{z}.dat")),
+                (256 * x + z).to_le_bytes(),
+            )?;
+        }
+    }
+    create(&path, "v2", &[("mods/a.jar", "two")])?;
+    let point = review(&root, &path, &web)?
+        .apply(&web, &no, false, &job)?
+        .expect("Missing pre-update restore point");
+    let manifest = root
+        .child(&format!("backups/{}", point.name))?
+        .with_extension("json");
+    println!(
+        "MAP entries=65536 manifest_bytes={}",
+        manifest.metadata()?.len()
+    );
+    assert!(manifest.metadata()?.len() > 8 << 20);
+    assert!(backup::list(&root)?.contains(&point));
+    assert_eq!(fs::read(root.child("mods/a.jar")?)?, b"two");
+    let tile = data.child("255/tile-255.dat")?;
+    fs::write(&level, b"after")?;
+    fs::write(&tile, b"changed")?;
+    let undo = plan::rollback(&root, &point.name, &job)?.expect("Missing undo");
+    assert_eq!(fs::read(&level)?, b"before");
+    assert_eq!(fs::read(&tile)?, 65535u32.to_le_bytes());
+    assert_eq!(fs::read(root.child("mods/a.jar")?)?, b"one");
+    plan::rollback(&root, &undo.name, &job)?;
+    assert_eq!(fs::read(level)?, b"after");
+    assert_eq!(fs::read(tile)?, b"changed");
+    assert_eq!(fs::read(root.child("mods/a.jar")?)?, b"two");
     Ok(())
 }
 
@@ -249,6 +545,186 @@ fn descriptor(digest: String) -> Result<Descriptor> {
         runtime: Some(runtime()?),
         artifact_sha256: Some(digest),
     })
+}
+
+#[test]
+fn upgrade_uses_a_proven_repaired_default_from_an_older_keep_all_client() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let game = Root::create(&tmp.path().join("game"))?;
+    client_runtime(&game)?;
+    let profile = Root::create(&tmp.path().join("launcher"))?;
+    let web = Web::new(&profile)?;
+    let job = Job::default();
+    let original = tmp.path().join("before.mrpack");
+    let updated = tmp.path().join("after.mrpack");
+    let names = [
+        "config/energy.yaml",
+        "config/edited.yaml",
+        "config/personal-client.toml",
+    ];
+    create(&original, "old", &names.map(|p| (p, "old default")))?;
+    create(&updated, "new", &names.map(|p| (p, "new default")))?;
+    let review = |archive: &std::path::Path| -> Result<Review> {
+        let pack = selected_client(archive, &job)?;
+        let pair = descriptor(pack.bundle.sha256.clone())?;
+        Review::client(&game, pack, &pair, &[], &web, &job)
+    };
+    review(&original)?.apply(&web, &Decisions::new(), false, &job)?;
+    let path = game.child(state::CLIENT)?;
+    let mut record: Value = read_json(&path)?;
+    let digest = record["descriptor"]["artifactSha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for row in record["entries"].as_array_mut().unwrap() {
+        row["preserved"] = json!(true);
+        row["sha256"] = json!("ac".repeat(32));
+    }
+    write_json(&path, &record)?;
+    fs::write(game.child(names[1])?, b"local edit")?;
+    let cached = profile.child(&format!("cache/objects/{digest}"))?;
+    let keep = || -> Result<()> {
+        let choices = review(&updated)?.recommended_choices();
+        for p in names {
+            assert_eq!(choices[p], Decision::KeepMine);
+        }
+        Ok(())
+    };
+    keep()?;
+    fs::copy(&updated, &cached)?;
+    keep()?;
+    fs::copy(&original, &cached)?;
+    let next = review(&updated)?;
+    let choices = next.recommended_choices();
+    assert_eq!(choices[names[0]], Decision::UsePack);
+    assert_eq!(choices[names[1]], Decision::KeepMine);
+    assert_eq!(choices[names[2]], Decision::KeepMine);
+    next.apply(&web, &choices, false, &job)?;
+    assert_eq!(fs::read(game.child(names[0])?)?, b"new default");
+    assert_eq!(fs::read(game.child(names[1])?)?, b"local edit");
+    assert_eq!(fs::read(game.child(names[2])?)?, b"old default");
+    Ok(())
+}
+
+/// End-to-end replay of two cached, self-contained client archives using a
+/// disposable instance. No player account, saves or running server required.
+#[test]
+#[ignore = "Requires two archive paths, a matching runtime and a directory of edited configs"]
+fn replay_client_upgrade_with_edited_gameplay_settings() -> Result<()> {
+    use minecraft_core::{archive, client, install, storage};
+    use std::path::PathBuf;
+    use std::time::Instant;
+    let path = |name| std::env::var(name).map(PathBuf::from);
+    let tmp = tempfile::tempdir()?;
+    let game = Root::create(&tmp.path().join("instance"))?;
+    let web = Web::new(&Root::create(&tmp.path().join("profile"))?)?;
+    let job = Job::default();
+    let source = Root::open(&path("MC_QA_RUNTIME_FOLDER")?)?;
+    for dir in [
+        "versions",
+        "libraries",
+        "assets/log_configs",
+        "assets/indexes",
+        "java",
+    ] {
+        let tree = Root::open(&source.child(dir)?)?;
+        for (name, file) in archive::files(&tree, |_| true, &job)? {
+            let dest = game.child(&format!("{dir}/{name}"))?;
+            fs::create_dir_all(dest.parent().unwrap())?;
+            fs::copy(file, dest)?;
+        }
+    }
+    let install = |env, version: &str| -> Result<Review> {
+        let pack = selected_client(&path(env)?, &job)?;
+        let digest = pack.bundle.sha256.clone();
+        let mut pair = descriptor(digest.clone())?;
+        pair.runtime = pack.bundle.runtime.clone();
+        let rt = pair.runtime.as_ref().unwrap();
+        assert!(client::installed(&game, rt)?.is_some());
+        assert!(install::java_path(&game, rt.java_major)?.is_some());
+        pair.server_version = version.to_owned();
+        eprintln!("Reviewing {version}: {digest}");
+        Review::client(&game, pack, &pair, &[], &web, &job)
+    };
+    let start = Instant::now();
+    let first = install("MC_QA_OLD_CLIENT_ARCHIVE", "1")?;
+    first.install(&web, &Decisions::new(), Default::default(), &job)?;
+    drop(first);
+    let old = state::read(&game, Kind::Client)?.unwrap();
+    eprintln!(
+        "First install: {} entries in {:?}",
+        old.entries.len(),
+        start.elapsed()
+    );
+    let edits = Root::open(&path("MC_QA_EDITED_CONFIGS")?)?;
+    let mut restored = Vec::new();
+    for name in std::env::var("MC_QA_EDITED_NAMES")?.split(';') {
+        let p = format!("config/{}", storage::simple_name(name)?);
+        assert!(old.entries.contains_key(&p.to_lowercase()));
+        let data = fs::read(edits.child(name)?)?;
+        fs::write(game.child(&p)?, &data)?;
+        restored.push((p, data));
+    }
+    // Simulate a Windows first run across a larger set of untouched configs.
+    let mut rewrites = 0;
+    for item in old
+        .entries
+        .values()
+        .filter(|e| e.path.starts_with("config/") && e.path.ends_with(".toml"))
+    {
+        if restored.iter().any(|(p, _)| p == &item.path) {
+            continue;
+        }
+        let file = game.child(&item.path)?;
+        if let Ok(s) = fs::read_to_string(&file)
+            && s.contains('\n')
+            && !s.contains('\r')
+        {
+            fs::write(file, s.replace('\n', "\r\n"))?;
+            rewrites += 1;
+        }
+    }
+    let start = Instant::now();
+    let next = install("MC_QA_NEW_CLIENT_ARCHIVE", "2")?;
+    let choices = next.recommended_choices();
+    next.validate_choices(&choices)?;
+    eprintln!(
+        "{rewrites} newline rewrites, {} additions, {} removals, {} replacements, {} local edits, 0 manual choices",
+        next.changes.additions.len(),
+        next.changes.removals.len(),
+        next.changes.replacements.len(),
+        choices.len()
+    );
+    for (p, _) in &restored {
+        assert!(
+            choices.get(p) == Some(&Decision::UsePack) || next.changes.replacements.contains(p)
+        );
+    }
+    next.install(&web, &choices, Default::default(), &job)?;
+    eprintln!("Update with review: {:?}", start.elapsed());
+    let current = state::read(&game, Kind::Client)?.unwrap();
+    for (p, data) in &restored {
+        let entry = &current.entries[&p.to_lowercase()];
+        assert!(!entry.preserve && entry.hash != old.entries[&p.to_lowercase()].hash);
+        assert_eq!(storage::sha256(&game.child(p)?)?, entry.hash);
+        eprintln!("Updated {} to {}", p, entry.hash);
+        if choices.contains_key(p) {
+            let folder = game.child(".minecraft-core-state/previous-settings")?;
+            assert!(
+                fs::read_dir(folder)?
+                    .any(|r| fs::read(r.unwrap().path().join(p)).ok().as_ref() == Some(data))
+            );
+        }
+    }
+    let result = state::verify(&game, Kind::Client, &job)?;
+    eprintln!(
+        "Verified {} entries. {} absent, {} modified.",
+        result.checked,
+        result.absent.len(),
+        result.modified.len()
+    );
+    assert!(!result.requires_repair() && result.runtime_error.is_none());
+    Ok(())
 }
 
 #[test]

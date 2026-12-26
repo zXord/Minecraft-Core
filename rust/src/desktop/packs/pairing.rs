@@ -21,8 +21,8 @@ fn suggested_client(items: &[Candidate]) -> Option<String> {
         return Some(matched.id.clone());
     }
     // The native importer understands Modrinth manifests. Prefer a single
-    // unambiguous one over inspecting arbitrary ZIPs. No bytes are fetched
-    // until the host asks, and actual compatibility is checked separately.
+    // unambiguous one over inspecting arbitrary ZIPs. This fallback is a
+    // selection hint only and never authorizes an automatic transfer.
     let mut manifests = items.iter().filter(|item| {
         let file = item.file.to_ascii_lowercase();
         file.ends_with(".mrpack")
@@ -32,6 +32,14 @@ fn suggested_client(items: &[Candidate]) -> Option<String> {
     });
     let first = manifests.next()?;
     manifests.next().is_none().then(|| first.id.clone())
+}
+
+fn automatic_candidate(items: &[Candidate]) -> Option<&Candidate> {
+    // Require positive evidence of a match to this exact server release.
+    // Leave unknown sizes and unusually large downloads to the host.
+    let mut matches = items.iter().filter(|asset| asset.matches_server);
+    let asset = matches.next()?;
+    (matches.next().is_none() && (1..=1024 * 1024 * 1024).contains(&asset.size)).then_some(asset)
 }
 
 #[derive(Default)]
@@ -188,20 +196,22 @@ impl Desktop {
         Ok(())
     }
     fn accept_pair(&mut self) -> Result<()> {
-        let descriptor = self
+        let review = self
             .pack
             .pairing
             .inspected
             .as_ref()
-            .context("Inspect the client archive before pairing")?
-            .descriptor
-            .clone();
+            .context("Inspect the client archive before pairing")?;
+        let descriptor = review.descriptor.clone();
+        let files = review.mods.client_files.clone();
         let id = self.id();
         self.pack.pairing.error = None;
         self.run(
             ACCEPTANCE,
             move |hub, job| {
                 hub.pair_client_pack(&id, &descriptor, &job)?;
+                // Advisory only. A missing or full cache must never invalidate a pairing.
+                let _ = coverage::remember(&hub.profile, &id, &descriptor, files);
                 Ok(descriptor)
             },
             |app, descriptor| {
@@ -274,8 +284,12 @@ impl Desktop {
         {
             self.load_candidates(source.clone(), descriptor.clone());
         }
-        let enabled = !self.busy();
-        let inspection = self.task.as_ref().filter(|task| task.label == INSPECTION);
+        let inviting = self.page == Page::Dashboard
+            && self.host_tools
+            && self.server.tools_tab == 1
+            && self.needs_invite_pairing()
+            && !self.busy();
+        let mut prepare = None;
         let pair = &mut self.pack.pairing;
         if let Some((_, rx)) = &pair.loading {
             let result = match rx.try_recv() {
@@ -286,11 +300,28 @@ impl Desktop {
             if let Some(list) = result {
                 if let Ok(items) = &list {
                     pair.choice = suggested_client(items);
+                    if inviting {
+                        prepare = automatic_candidate(items).map(|a| a.id.clone());
+                    }
                 }
                 pair.candidates = Some(list);
                 pair.loading = None;
             }
         }
+        if let Some(asset) = prepare
+            && let Some(descriptor) = &self.pack.paired
+            && self.prepared_invites.insert((
+                self.id(),
+                descriptor.server_fingerprint.clone(),
+                asset,
+            ))
+            && let Err(error) = self.inspect_pair()
+        {
+            self.pairing_failure(&error);
+        }
+        let enabled = !self.busy();
+        let inspection = self.task.as_ref().filter(|task| task.label == INSPECTION);
+        let pair = &mut self.pack.pairing;
         match pair.show(ui, self.pack.paired.as_ref(), inspection, &source, enabled) {
             Some(view::Action::Inspect) => self.inspect_pair()?,
             Some(view::Action::Accept) => self.confirm_pair()?,
@@ -346,6 +377,17 @@ impl Desktop {
                 },
             ]
         }));
+        if matches!(name, "invite-auto" | "invite-uncertain" | "invite-large") {
+            let mut list = pair.candidates.take().unwrap().unwrap();
+            list[0].matches_server = name != "invite-uncertain";
+            if name == "invite-large" {
+                list[0].size = 2_000_000_000;
+            }
+            let (tx, rx) = mpsc::channel();
+            assert!(tx.send(Ok(list)).is_ok());
+            pair.loading = Some((Job::default(), rx));
+            return Ok(());
+        }
         if matches!(name, "companion-list" | "companion-empty") {
             return Ok(());
         }

@@ -225,7 +225,7 @@ pub(crate) struct Order {
     offset: usize,
     count: usize,
     next: AtomicUsize,
-    _batch: Option<meter::Batch>,
+    batch: Option<meter::Batch>,
 }
 impl Order {
     /// A failed transfer cancels its in-flight siblings without marking the
@@ -311,6 +311,9 @@ impl Order {
 
     pub fn claim(&self) -> Option<(usize, Job)> {
         let mut job = self.job.clone();
+        // A parallel single-file request uses byte progress. It must not
+        // advance the file counter of another order sharing the meter.
+        job.counted_download = self.batch.is_some();
         let i = if let Some(tracker) = &mut job.downloads {
             let index = {
                 let mut state = tracker.lock();
@@ -361,7 +364,7 @@ impl Job {
             offset,
             count,
             next: AtomicUsize::new(0),
-            _batch: self.batch(count),
+            batch: self.batch(count),
         }
     }
     pub(crate) fn file_received(&self, n: usize) {
@@ -385,7 +388,7 @@ impl Job {
         }
     }
     pub(crate) fn stage_file(&self, stage: Stage) {
-        if stage == Stage::Staged {
+        if stage == Stage::Staged && self.counted_download {
             self.staged();
         }
         if let Some(m) = &self.downloads {

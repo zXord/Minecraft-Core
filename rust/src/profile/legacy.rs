@@ -24,6 +24,38 @@ struct Row {
     kind: Kind,
 }
 
+impl Row {
+    // One obsolete entry should not hide other profiles in the same list.
+    fn parse(raw: Value) -> Option<Self> {
+        let row: Self = serde_json::from_value(raw).ok()?;
+        (valid_name(&row.name).is_ok() && local(&row.path)).then_some(row)
+    }
+}
+
+/// Check the old list only. Opening game folders, including any on disconnected
+/// drives, waits until the user explicitly asks to review them.
+pub(crate) fn has_unlisted(source: &Root, existing: &[Instance]) -> Result<bool> {
+    let list: List = SettingsFile::open(&source.child(FILE)?)?.read()?;
+    let key = |p: &Path| {
+        if cfg!(windows) {
+            PathBuf::from(p.to_string_lossy().to_lowercase())
+        } else {
+            p.to_owned()
+        }
+    };
+    let known: Vec<_> = existing.iter().map(|item| key(&item.path)).collect();
+    Ok(list
+        .instances
+        .into_iter()
+        .filter_map(Row::parse)
+        .any(|row| {
+            let path = key(&row.path);
+            !known
+                .iter()
+                .any(|p| path.starts_with(p) || p.starts_with(&path))
+        }))
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Status {
     Ready,
@@ -197,13 +229,9 @@ pub(crate) fn scan(
     let mut rows = Vec::new();
     for raw in list.instances {
         job.check()?;
-        // A damaged or obsolete entry should not hide other valid folders.
-        let Ok(row) = serde_json::from_value::<Row>(raw) else {
+        let Some(row) = Row::parse(raw) else {
             continue;
         };
-        if valid_name(&row.name).is_err() || !local(&row.path) {
-            continue;
-        }
         let mut entry = Candidate {
             row,
             source: source.clone(),

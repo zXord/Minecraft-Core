@@ -73,6 +73,13 @@ impl Desktop {
     pub(in crate::desktop) fn reset_client_checks(&mut self) {
         self.friend.compatibility.clear();
     }
+    pub(in crate::desktop) fn client_check_progress(&self) -> Option<crate::job::Progress> {
+        self.friend
+            .compatibility
+            .scan
+            .as_ref()
+            .map(|scan| scan.job.progress())
+    }
     pub(in crate::desktop) fn checking_client_mods(&self) -> bool {
         self.friend.compatibility.scan.is_some()
     }

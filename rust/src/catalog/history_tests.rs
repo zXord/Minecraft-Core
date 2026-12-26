@@ -1,5 +1,31 @@
 use super::*;
 
+#[test]
+fn an_unpinned_dependency_can_use_a_compatible_release_already_in_the_pack() -> Result<()> {
+    let new = Release {
+        id: "latest".into(),
+        ..Default::default()
+    };
+    let old = Release {
+        id: "bundled".into(),
+        ..Default::default()
+    };
+    let choices = vec![new.clone(), old];
+    let mut matches = |f: &Release| Ok(f.id == "bundled");
+    let mut installed = Installed::WithPack(&[], &mut matches);
+    let (selected, found) = installed.select(choices.clone())?.unwrap();
+    assert_eq!(selected.id, "bundled");
+    assert!(found);
+    let (exact, found) = installed.select(vec![new])?.unwrap();
+    assert_eq!(exact.id, "latest");
+    assert!(!found);
+    assert_eq!(
+        Installed::Review(&[]).select(choices)?.unwrap().0.id,
+        "latest"
+    );
+    Ok(())
+}
+
 fn entry(id: &str, mc: &str) -> Value {
     json!({"project_id":"Project1","version_number":"1.2.3","name":"Example","id":id,
        "game_versions":[mc],"loaders":["fabric"],"version_type":"release",

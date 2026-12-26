@@ -500,7 +500,8 @@ impl Report {
         let store = Store::new(root, Kind::Server);
         let plan = store.propose_updates(web, &requests, job)?;
         ensure!(
-            plan.groups.iter().all(|g| g.replace.is_none()),
+            plan.dependency_replacements.is_empty()
+                && plan.groups.iter().all(|g| g.replace.is_none()),
             "A dependency is already installed. Check compatibility again."
         );
         store.stage(web, &plan, &mut batch, job)?;

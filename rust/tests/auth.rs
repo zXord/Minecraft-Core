@@ -12,6 +12,7 @@ fn account_store_is_user_protected_and_per_instance_offline_choices_are_never_sa
     let temp = tempdir()?;
     let root = Root::open(temp.path())?;
     let mut account = Account {
+        skin: None,
         login: Login {
             name: "Example".into(),
             uuid: uuid::Uuid::new_v4(),

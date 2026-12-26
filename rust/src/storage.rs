@@ -18,6 +18,31 @@ pub const JSON_LIMIT: u64 = 16 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Root(PathBuf);
 
+/// Mark an already inspected Windows handle for deletion, or undo that
+/// decision before closing it. This must never reopen a path by name.
+#[cfg(windows)]
+pub(crate) fn set_delete_on_close(file: &File, remove: bool) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: remove };
+    // SAFETY: this owned handle was opened with DELETE. The disposition
+    // structure and its exact byte count stay valid through the call.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            std::ptr::from_ref(&info).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
 pub fn simple_name(name: &str) -> Result<&str> {
     let invalid = name.is_empty()
         || name.trim() != name
@@ -84,20 +109,109 @@ pub fn linked(meta: &Metadata) -> bool {
     }
 }
 
+// GetFinalPathNameByHandleW returns a verbatim prefix, even if the input
+// path was ordinary. Compare components without dropping the long-path
+// prefix for actual I/O, folding case or resolving a different entry.
+#[cfg(windows)]
+pub(crate) fn same_windows_target(resolved: &Path, expected: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let (mut a, mut b) = (resolved.components(), expected.components());
+    let (Some(Component::Prefix(a_root)), Some(Component::Prefix(b_root))) = (a.next(), b.next())
+    else {
+        return false;
+    };
+    let same_root = match (a_root.kind(), b_root.kind()) {
+        (Prefix::VerbatimDisk(x), Prefix::Disk(y)) | (Prefix::Disk(y), Prefix::VerbatimDisk(x)) => {
+            x == y
+        }
+        (Prefix::VerbatimUNC(host, share), Prefix::UNC(other, folder))
+        | (Prefix::UNC(other, folder), Prefix::VerbatimUNC(host, share)) => {
+            host == other && share == folder
+        }
+        (x, y) => x == y,
+    };
+    same_root && Iterator::eq(a, b)
+}
+
+#[cfg(windows)]
+pub(crate) fn single_link(file: &File) -> Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file remains open and info is a writable structure for this call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(info.nNumberOfLinks == 1)
+}
+
+#[cfg(windows)]
+pub(crate) fn check_open_file(file: &File, path: &Path) -> Result<()> {
+    use std::{
+        ffi::OsString,
+        os::windows::{ffi::OsStringExt, io::AsRawHandle},
+    };
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    ensure!(
+        crate::storage::single_link(file)?,
+        "Expected a single regular file at {}",
+        path.display()
+    );
+    // A directory could have been replaced with a junction since enumeration.
+    // Compare the resolved target of this very handle with the enumerated path.
+    let mut buffer = [0u16; 512];
+    let mut long = Vec::new();
+    let mut wide = buffer.as_mut_slice();
+    loop {
+        // SAFETY: file owns a live handle and wide has the stated writable length.
+        let count = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                wide.as_mut_ptr(),
+                wide.len() as u32,
+                0,
+            )
+        } as usize;
+        if count == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if count < wide.len() {
+            let resolved = PathBuf::from(OsString::from_wide(&wide[..count]));
+            ensure!(
+                same_windows_target(&resolved, path),
+                "File moved: {}",
+                path.display()
+            );
+            return Ok(());
+        }
+        ensure!(count <= 32768, "File path too long");
+        long.resize(count + 1, 0);
+        wide = &mut long;
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn check_open_file(file: &File, path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let handle = file.metadata()?;
+    let entry = fs::symlink_metadata(path)?;
+    ensure!(
+        handle.nlink() == 1
+            && (entry.dev(), entry.ino()) == (handle.dev(), handle.ino())
+            && fs::canonicalize(path)? == path,
+        "File changed or linked: {}",
+        path.display()
+    );
+    Ok(())
+}
+
 fn unique_file(path: &Path) -> Result<bool> {
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
-        let file = File::open(path)?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the file remains open and info is a writable structure for this call.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        Ok(info.nNumberOfLinks == 1)
+        single_link(&File::open(path)?)
     }
     #[cfg(unix)]
     {
@@ -163,10 +277,10 @@ impl Root {
         let path = self.child(name)?;
         fs::create_dir_all(&path)?;
         let actual = Self::open(&self.child(name)?)?;
-        ensure!(
-            actual.path().starts_with(self.path()),
-            "Folder escaped its parent"
-        );
+        let inside = actual.path().starts_with(self.path());
+        #[cfg(windows)]
+        let inside = inside || same_windows_target(actual.path(), &path);
+        ensure!(inside, "Folder escaped its parent");
         Ok(actual)
     }
     pub fn guard(&self, name: &str) -> Result<File> {
@@ -288,7 +402,6 @@ pub fn fingerprint(path: &Path) -> Result<Option<String>> {
 
 /// Accept Windows shell paths that only differ in capitalization, and only
 /// when both names really resolve to the same entry. NTFS can be case sensitive.
-#[cfg(feature = "desktop")]
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -314,7 +427,20 @@ pub fn overlaps(a: &Path, b: &Path) -> bool {
         }
     };
     let (a, b) = (key(a), key(b));
-    a.starts_with(&b) || b.starts_with(&a)
+    let contains = |outer: &Path, inner: &Path| {
+        if inner.starts_with(outer) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            inner.ancestors().any(|p| same_windows_target(p, outer))
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
+    contains(&a, &b) || contains(&b, &a)
 }
 
 /// Some older instances contain truncated optional JSON files. Only recover

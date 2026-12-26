@@ -125,11 +125,9 @@ pub fn check_saved_server(game: &Root, port: u16) -> Result<()> {
     Ok(())
 }
 
-pub fn provision(root: &Root) -> Result<(Root, Root, Server)> {
-    let game = root.dir("Test client")?;
+pub fn provision_server(root: &Root) -> Result<(Root, Server)> {
     let server = root.dir("Test server")?;
     let old = Root::open(Path::new(&std::env::var("MC_QA_SERVER")?))?;
-    let client = Root::open(Path::new(&std::env::var("MC_QA_CLIENT")?))?;
     ensure!(
         install::server_version(&old)?.as_deref() == Some("1.21.1")
             && install::eula_accepted(&old)?,
@@ -139,9 +137,6 @@ pub fn provision(root: &Root) -> Result<(Root, Root, Server)> {
         fs::copy(old.child(name)?, server.child(name)?)?;
     }
     copy_dir(&old, &server, "java/java-21")?;
-    for dir in ["java/java-21", "libraries", "assets", "versions/1.21.1"] {
-        copy_dir(&client, &game, dir)?;
-    }
     let addr = TcpListener::bind("127.0.0.1:0")?;
     let port = addr.local_addr()?.port();
     let management_port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
@@ -160,6 +155,16 @@ pub fn provision(root: &Root) -> Result<(Root, Root, Server)> {
             "server-ip=127.0.0.1\nserver-port={port}\nonline-mode=true\nenforce-secure-profile=true\nview-distance=3\nsimulation-distance=3\nlevel-type=minecraft\\:flat\ngenerate-structures=false\nspawn-protection=0\nmotd=Rust QA\n"
         ),
     )?;
+    Ok((server, settings))
+}
+
+pub fn provision(root: &Root) -> Result<(Root, Root, Server)> {
+    let client = Root::open(Path::new(&std::env::var("MC_QA_CLIENT")?))?;
+    let game = root.dir("Test client")?;
+    let (server, settings) = provision_server(root)?;
+    for dir in ["java/java-21", "libraries", "assets", "versions/1.21.1"] {
+        copy_dir(&client, &game, dir)?;
+    }
     fs::write(game.child("options.txt")?,b"version:3955\nsoundCategory_master:0.0\noverrideWidth:640\noverrideHeight:360\nrenderDistance:3\nsimulationDistance:5\nmaxFps:30\nfullscreen:false\nonboardAccessibility:false\n")?;
     Ok((server, game, settings))
 }

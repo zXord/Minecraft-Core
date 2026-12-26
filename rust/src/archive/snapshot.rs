@@ -1,7 +1,7 @@
 //! Inspect once into one private, automatically deleted file. A reviewed member
 //! stays usable if the user moves the original ZIP or closes the source screen.
-use super::{Item, Metadata, copy_bounded, inventory};
-use crate::job::Job;
+use super::{BackupBytes, Item, Metadata, copy_bounded, copy_progress, inventory};
+use crate::job::{BackupStep, Job};
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -24,17 +24,29 @@ impl<W: Write> Write for Hashed<'_, W> {
     }
 }
 
-/// Inventory before writing any payload. Even skipped members must pass the
-/// length, decompression and ZIP CRC checks. Backups use the same scan with
-/// a null sink and retain directory entries.
-pub(super) fn verify(
+pub(super) fn verify_backup(file: File, job: &Job) -> Result<Vec<(Item, Option<String>)>> {
+    job.backup_step(BackupStep::Contents, 0, 0);
+    verify(file, None, job)
+}
+
+/// Inventory before writing any payload. Even skipped members must pass
+/// length, decompression and ZIP CRC checks. Only packs need a private copy.
+fn verify(
     file: File,
-    mut output: impl Write,
+    mut snapshot: Option<&mut BufWriter<File>>,
     job: &Job,
 ) -> Result<Vec<(Item, Option<String>)>> {
     let mut zip = ZipArchive::new(BufReader::new(file))?;
     let list = inventory(&mut zip, job)?;
     let count = list.len() as u64;
+    let mut checked = snapshot.is_none().then(|| {
+        BackupBytes::new(
+            job,
+            BackupStep::Contents,
+            list.iter().map(|item| item.size).sum(),
+        )
+    });
+    let mut discard = io::sink();
     list.into_iter()
         .enumerate()
         .map(|(i, item)| {
@@ -42,9 +54,21 @@ pub(super) fn verify(
             if item.dir {
                 return Ok((item, None));
             }
-            job.report(format!("Checking {}", item.path), i as u64, count);
+            let mut output: &mut dyn Write = match snapshot.as_deref_mut() {
+                Some(file) => {
+                    job.report(format!("Checking {}", item.path), i as u64, count);
+                    file
+                }
+                None => &mut discard,
+            };
             let mut sink = Hashed(&mut output, Sha256::new());
-            let n = copy_bounded(zip.by_index(i)?, &mut sink, item.size, job)?;
+            let n = copy_progress(
+                zip.by_index(i)?,
+                &mut sink,
+                item.size,
+                job,
+                checked.as_mut(),
+            )?;
             ensure!(n == item.size, "Truncated archive entry {}", item.path);
             Ok((item, Some(hex::encode(sink.1.finalize()))))
         })
@@ -61,7 +85,7 @@ pub(crate) struct Member {
 
 pub(crate) fn snapshot(file: File, job: &Job) -> Result<Vec<(String, Member)>> {
     let mut output = BufWriter::with_capacity(256 << 10, tempfile::tempfile()?);
-    let items = verify(file, &mut output, job)?;
+    let items = verify(file, Some(&mut output), job)?;
     let data = Arc::new(Mutex::new(output.into_inner().map_err(|e| e.into_error())?));
     let mut offset = 0;
     let mut files = Vec::with_capacity(items.len());

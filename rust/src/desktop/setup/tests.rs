@@ -79,7 +79,7 @@ fn damaged_game_files_do_not_hide_a_profiles_existing_account() -> Result<()> {
     std::fs::write(version.child("1.21.1.jar")?, b"sample")?;
     std::fs::write(version.child("1.21.1.json")?, b"{")?;
     app.reload();
-    assert!(app.standalone() && !app.friend.ready);
+    assert!(app.standalone() && !app.friend.ready());
     assert_eq!(app.friend.name(), Some(account.login.name.as_str()));
     assert!(app.friend.session.is_none());
     Ok(())
@@ -279,7 +279,7 @@ fn standalone_legacy_install_survives_reopening() -> Result<()> {
 
     let reopened = Desktop::open(&profile, &Context::default())?;
     assert_eq!(reopened.id(), id);
-    assert!(reopened.standalone() && reopened.friend.ready);
+    assert!(reopened.standalone() && reopened.friend.ready());
     assert!(!reopened.friend.paired() && reopened.friend.session.is_none());
     let rt = reopened.friend.config.local_runtime(reopened.selected()?)?;
     assert_eq!(rt.minecraft_version, "1.0");
@@ -305,7 +305,7 @@ fn standalone_fabric_download_and_personal_mod() -> Result<()> {
     assert_eq!(items[0].project_id, "P7dR8mSH");
     println!("Installed {} from Modrinth", items[0].file);
     app.go(Page::Play);
-    assert!(app.friend.ready && !app.friend.paired() && app.friend.session.is_none());
+    assert!(app.friend.ready() && !app.friend.paired() && app.friend.session.is_none());
     assert!(!game.child("servers.dat")?.exists());
     Ok(())
 }
@@ -375,7 +375,7 @@ fn check_menu_version(app: &mut Desktop, rt: Runtime) -> Result<()> {
     let files = client::check_files(&game, &rt, &job)?;
     assert!(files.ready(), "{files:?}");
     app.refresh();
-    assert!(app.friend.ready && !app.friend.paired());
+    assert!(app.friend.ready() && !app.friend.paired());
     println!("{} files verified, main menu arguments OK", files.checked);
     Ok(())
 }
@@ -399,7 +399,7 @@ fn version_switch_live_files_and_launch_arguments() -> Result<()> {
             profile.switch_runtime(&item, &app.friend.config, other.clone())
         })?;
     app.version_changed();
-    assert!(app.root()? != original && !app.friend.ready);
+    assert!(app.root()? != original && !app.friend.ready());
     check_menu_version(&mut app, other)?;
     let legacy = app.root()?;
     let save = level(&legacy, 19132, "")?;
@@ -430,7 +430,7 @@ fn version_switch_live_files_and_launch_arguments() -> Result<()> {
         })?;
     app.version_changed();
     assert_eq!(item.id, app.id());
-    assert!(app.root()? == original && app.friend.ready);
+    assert!(app.root()? == original && app.friend.ready());
     assert_eq!(FolderId::read(&original.child("saves")?)?, folder);
     assert_eq!(
         std::fs::read(original.child("saves/Home/level.dat")?)?,
@@ -640,7 +640,7 @@ fn saving_an_invite_keeps_the_verified_session_and_protects_an_existing_pairing(
 }
 
 impl Desktop {
-    pub(super) fn fixture_old_profiles(&mut self, base: &Root) -> Result<()> {
+    pub(in crate::desktop) fn fixture_old_profiles(&mut self, base: &Root) -> Result<()> {
         let old = base.dir("Previous launcher")?;
         let server = base.dir("Oak Hollow")?;
         let client = base.dir("Guest")?;
@@ -668,7 +668,7 @@ impl Desktop {
                 {"id":"miss","name":"Old world","type":"client","path":base.child("Missing")?}
             ]}),
         )?;
-        self.legacy_source = Some(old);
+        self.set_legacy_source(old);
         Ok(())
     }
     pub(in crate::desktop) fn fixture_parent(&mut self, server: bool) {
@@ -718,7 +718,9 @@ impl Desktop {
             if name != "solo-signin" {
                 self.friend.fixture_name();
             }
-            self.friend.ready = matches!(name, "solo-ready" | "solo-running" | "solo-sidebar");
+            if matches!(name, "solo-ready" | "solo-running" | "solo-sidebar") {
+                self.friend.files = crate::client::GameFiles::Ready;
+            }
             match name {
                 "solo-worlds-legacy" | "solo-worlds-older" => {
                     let legacy = name == "solo-worlds-legacy";
@@ -767,6 +769,7 @@ impl Desktop {
                 "solo-legacy" | "solo-import" => {
                     let temp = Root::open(self.hub.profile.path().parent().unwrap())?;
                     self.fixture_old_profiles(&temp)?;
+                    self.choose_legacy_import(false)?;
                     self.sidebar = true;
                     if name == "solo-import" {
                         self.legacy_rows = Some(crate::profile::legacy::scan(

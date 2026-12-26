@@ -746,7 +746,7 @@ impl Desktop {
                 let root = instance.root()?;
                 let store = Store::new(&root, instance.kind);
                 market::lookup(&job, &project, kind, &mc, &loader);
-                let release = if let Some(release) = visible {
+                let mut release = if let Some(release) = visible {
                     job.annotate(serde_json::json!({"usedOpenHistory":true}));
                     release
                 } else {
@@ -757,6 +757,7 @@ impl Desktop {
                         "No compatible versions found. Open Versions to choose another release.",
                     )?
                 };
+                release.project_title.clone_from(&project.title);
                 job.check()?;
                 let request = Request {
                     release,

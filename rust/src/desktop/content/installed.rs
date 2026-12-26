@@ -1,7 +1,29 @@
+use super::library::{Column, SECTION_HEIGHT};
 use super::manager::{CATEGORIES, LOCATION_NAMES};
 use super::*;
 
 const GREEN: Color32 = GOOD;
+
+/// A divider occupies space before the first disabled row. Scrolling through it
+/// must keep that row in the viewport even when the list starts disabled.
+fn first_visible(offset: f32, h: f32, split: usize, divider: f32) -> usize {
+    let boundary = split as f32 * h;
+    let gap = (offset - boundary).clamp(0., divider);
+    ((offset - gap) / h).floor().max(0.) as usize
+}
+
+#[test]
+fn scroll_to_disabled_section_keeps_the_first_visible_row() {
+    const DIVIDER: f32 = SECTION_HEIGHT;
+    for n in [0, 1, 396] {
+        let start = n as f32 * 78.;
+        assert_eq!(first_visible(start, 78., n, DIVIDER), n);
+        assert_eq!(first_visible(start + DIVIDER - 0.5, 78., n, DIVIDER), n);
+        assert_eq!(first_visible(start + DIVIDER + 77., 78., n, DIVIDER), n);
+        assert_eq!(first_visible(start + DIVIDER + 78., 78., n, DIVIDER), n + 1);
+        assert_eq!(first_visible(start + 78., 78., n, 0.), n + 1);
+    }
+}
 
 /// Group the server and player copies once per listing. Search the rows by
 /// display name or JAR name without lowercasing thousands of strings per frame.
@@ -24,7 +46,7 @@ impl Index {
 impl Listing {
     pub(super) fn index(&self) -> &Index {
         self.index.get_or_init(|| {
-            let rows = mods::rows::group(&self.items);
+            let rows = mods::rows::library(&self.items);
             let search = rows
                 .iter()
                 .map(|row| {
@@ -77,6 +99,10 @@ impl Desktop {
             &mut self.content.filter,
             &format!("Search {} ( / )", name.to_lowercase()),
         );
+        if field.changed() {
+            self.content.library.folded = [false; 2];
+            self.content.selected.clear();
+        }
         if !self.preferences.open
             && self.confirm.is_none()
             && !self.notifications_open
@@ -122,13 +148,12 @@ impl Desktop {
             let updates = at(end - 177., y - 20., 168., 40.);
             let scanning =
                 self.content.update_scan.is_some() || self.server.pending.checking(location);
-            if library_action(
-                ui,
-                updates,
-                Icon::RefreshCw,
-                "Check for updates",
-                metadata && !scanning,
-            ) {
+            let label = if scanning {
+                self.short_check_label()
+            } else {
+                "Check for updates".into()
+            };
+            if library_action(ui, updates, Icon::RefreshCw, &label, metadata && !scanning) {
                 self.check_updates()?;
             }
             end = updates.left();
@@ -185,16 +210,6 @@ impl Desktop {
         }
         let count = self.content.selected.len();
         let updates = self.content.updates.as_ref().map_or(0, Vec::len);
-        if self.content.update_scan.is_some() || self.server.pending.checking(location) {
-            let label = row(ui, 22.);
-            mid(
-                ui,
-                label.center(),
-                "Checking for updates…",
-                regular(13.),
-                STEEL,
-            );
-        }
         if count > 0 || updates > 1 {
             let controls = row(ui, 44.);
             let y = controls.center().y - 16.;
@@ -329,7 +344,7 @@ impl Desktop {
             self.confirm(
                 crate::desktop::Confirmation::Standard,
                 "Allow direct downloads?",
-                "All invited players will be able to download shared mods, shaders and resource packs from this server.",
+                "Invited players can download shared files and a saved, paired client pack from this server.",
                 "Allow downloads",
                 move |app| {
                     ensure!(app.id()==id,"Reopen the server to confirm this change.");
@@ -351,7 +366,7 @@ impl Desktop {
         let kind = self.content.location;
         if self.content.data.items.is_empty() && !self.content.data.managed && self.content.checked
         {
-            let (browse, files) = empty_library(ui, kind, writable);
+            let (browse, files) = empty_library(ui, kind, writable, false);
             if browse {
                 self.content.select_mode(Mode::Browse);
             } else if files {
@@ -362,6 +377,7 @@ impl Desktop {
         self.download_warning(ui, !self.busy());
         self.mod_toolbar(ui, writable, metadata)?;
         let mods = kind == Location::Mods;
+        let pack_locations = mods && self.content.data.managed && self.kind() == Some(Kind::Server);
         let mut list = self.content.data.index().matching(&self.content.filter);
         if self.content.data.show_unmatched {
             // Grouped rows can display the server member first. The client
@@ -379,7 +395,6 @@ impl Desktop {
             let item = &self.content.data.items[row.index];
             Some((&item.file, item.info.suggested_location?))
         };
-        let has_suggestions = list.iter().any(|row| suggestion(row).is_some());
         if list.is_empty() {
             let empty = row(ui, 72.);
             let msg = if self.content.filter.trim().is_empty() {
@@ -396,23 +411,62 @@ impl Desktop {
         // The search result alone determines scroll height. Expanded rows
         // hidden by a filter must not leave an empty tail after the last hit.
         let uniform = self.content.suggestions.is_empty() && self.content.expanded.is_empty();
-        let mut body_height = list.len() as f32 * h;
-        if !uniform {
-            for entry in &list {
-                if self.content.suggestions.contains_key(&entry.key) {
-                    body_height += 88.;
-                }
-                if self.content.expanded.contains(&entry.key) {
-                    body_height += 104.;
-                }
+        let count = list.len();
+        let active_count = if mods {
+            list.partition_point(|r| self.content.data.items[r.index].enabled)
+        } else {
+            list.len()
+        };
+        let disabled_count = count - active_count;
+        let running = self.hub.active(&self.id());
+        let view = &mut self.content.library;
+        if mods {
+            view.arrange(&mut list, active_count, self.content.updates.as_deref());
+            if view.folded[1] {
+                list.truncate(active_count);
+            }
+            if view.folded[0] {
+                list.drain(..active_count);
             }
         }
+        let split = if mods && view.folded[0] {
+            0
+        } else {
+            active_count
+        };
+        let has_suggestions = list[..split].iter().any(|row| suggestion(row).is_some());
+        let start = if mods && active_count > 0 {
+            SECTION_HEIGHT
+        } else {
+            0.
+        };
+        let divider = if disabled_count > 0 {
+            SECTION_HEIGHT
+        } else {
+            0.
+        };
+        let section_height = |entries: &[&mods::rows::Row]| {
+            let mut height = entries.len() as f32 * h;
+            if uniform {
+                return height;
+            }
+            for entry in entries {
+                if self.content.suggestions.contains_key(&entry.key) {
+                    height += 88.;
+                }
+                if self.content.expanded.contains(&entry.key) {
+                    height += 104.;
+                }
+            }
+            height
+        };
+        let active_height = section_height(&list[..split]);
+        let body_height = start + active_height + divider + section_height(&list[split..]);
         let height = body_height + 43. + if w > max_width { 15. } else { 0. };
         let mut event = None;
         let mut answer = None;
         let mut fill = false;
         let mut update = None;
-        let running = self.hub.active(&self.id());
         let area = row(ui, height);
         child(ui, area, "files-list", |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(area));
@@ -435,21 +489,23 @@ impl Desktop {
                         )
                     };
                     let header = row(ui, 43.);
-                    let all = list.iter().all(|r| self.content.selected.contains(&r.key));
+                    let all = !list.is_empty()
+                        && list.iter().all(|r| self.content.selected.contains(&r.key));
                     let mut select = all;
-                    let mark = check(
+                    let mark = check_id(
                         ui,
+                        egui::Id::new("installed-select-all"),
                         at(header.left() + 11., header.top(), 27., 43.),
                         &mut select,
                         "",
-                        writable,
+                        writable && !list.is_empty(),
                         15.,
                     )
                     .on_hover_text("Select all");
                     mark.widget_info(|| {
                         egui::WidgetInfo::selected(
                             egui::WidgetType::Checkbox,
-                            writable,
+                            writable && !list.is_empty(),
                             select,
                             "Select all",
                         )
@@ -468,24 +524,21 @@ impl Desktop {
                         Location::Resources => "Resource Pack Name",
                         _ => "Mod Name",
                     };
-                    left(
-                        ui,
-                        cell(header, 0).left_center() + vec2(10., 0.),
-                        format!("{heading} ({})", list.len()),
-                        medium(14.),
-                        DIM,
-                    );
+                    let name = format!("{heading} ({count})");
                     let loc = cell(header, 1);
-                    if mods && has_suggestions {
-                        fill = ActionStyle::Secondary.button(
-                            ui,
-                            loc.shrink2(vec2(5., 7.)),
-                            None,
-                            "Use suggestions",
-                            writable && !running,
-                            13.8,
-                        );
+                    if mods {
+                        view.heading(ui, cell(header, 0), Column::Name, &name);
+                        view.heading(ui, loc, Column::Location, "Location");
+                        view.heading(ui, cell(header, 5), Column::Update, "Update");
                     } else {
+                        left(
+                            ui,
+                            cell(header, 0).left_center() + vec2(10., 0.),
+                            name,
+                            medium(14.),
+                            DIM,
+                        );
+                        mid(ui, cell(header, 5).center(), "Update", medium(14.), DIM);
                         left(
                             ui,
                             loc.left_center() + vec2(6., 0.),
@@ -494,22 +547,60 @@ impl Desktop {
                             DIM,
                         );
                     }
-                    for (i, label) in [(2, "Current"), (5, "Update"), (6, "Actions")] {
+                    for (i, label) in [(2, "Current"), (6, "Actions")] {
                         mid(ui, cell(header, i).center(), label, medium(14.), DIM);
                     }
                     let body = row(ui, body_height);
+                    let rows_top = body.top() + start;
+                    for (group, label, n, y, range) in [
+                        (0, "Enabled mods", active_count, body.top(), 0..split),
+                        (
+                            1,
+                            "Disabled mods",
+                            disabled_count,
+                            rows_top + active_height,
+                            split..list.len(),
+                        ),
+                    ] {
+                        if !mods || n == 0 {
+                            continue;
+                        }
+                        let mut section = at(body.left(), y, body.width(), SECTION_HEIGHT);
+                        if group == 0 && has_suggestions {
+                            let button =
+                                at(section.right() - 146., y + 3., 146., SECTION_HEIGHT - 6.);
+                            section.max.x = button.left() - 6.;
+                            fill = ActionStyle::Secondary.button(
+                                ui,
+                                button,
+                                None,
+                                "Use suggestions",
+                                writable && !running,
+                                13.8,
+                            );
+                        }
+                        if view.section(ui, section, group, label, n) {
+                            for entry in &list[range] {
+                                self.content.selected.remove(&entry.key);
+                            }
+                        }
+                    }
                     // A typical list has equal-height rows. Jump straight to
                     // the viewport. With an expanded row, walk the offsets but
                     // still only create widgets for visible entries.
                     let first = if uniform {
-                        ((ui.clip_rect().top() - body.top()) / h).floor().max(0.) as usize
+                        first_visible(ui.clip_rect().top() - rows_top, h, split, divider)
                     } else {
                         0
                     };
-                    let mut top = body.top() + first as f32 * h;
+                    let mut top =
+                        rows_top + first as f32 * h + if first > split { divider } else { 0. };
                     for (idx, entry) in list.iter().enumerate().skip(first) {
                         if top >= ui.clip_rect().bottom() {
                             break;
+                        }
+                        if idx == split {
+                            top += divider;
                         }
                         let pending = self.content.suggestions.contains_key(&entry.key);
                         let r = at(
@@ -580,9 +671,13 @@ impl Desktop {
                             }
                         }
                         let r = at(r.left(), r.top(), r.width(), h);
-                        let name = cell(r, 0).shrink2(vec2(10., 0.));
+                        let mut name = cell(r, 0).shrink2(vec2(10., 0.));
                         let inspect = hit_id(ui, id.with("name"), name, &item.file, true)
                             .on_hover_text(&item.file);
+                        if mods {
+                            mod_icon(ui, at(name.left(), name.center().y - 17., 34., 34.), item);
+                            name.min.x += 43.;
+                        }
                         let title = item
                             .name
                             .strip_suffix(".jar")
@@ -617,7 +712,21 @@ impl Desktop {
                             MUTED,
                         );
                         let loc = cell(r, 1);
-                        if mods {
+                        if pack_locations && item.location == Location::Mods {
+                            let difference = self.content.data.coverage.difference(&item.file, item.bytes, &item.sha256);
+                            let changed = difference == Some(true);
+                            let p = loc.left_center() + vec2(12., if changed { -11. } else { 0. });
+                            left(ui, p, if difference.is_some() { "Both packs" } else { "On server" }, medium(14.), LIGHT);
+                            if changed {
+                                left(ui, p + vec2(0., 22.), "Files differ", regular(13.), WARN);
+                            }
+                            ui.interact(loc, id.with("pack-location"), egui::Sense::hover())
+                                .on_hover_text(match difference {
+                                    Some(true) => "The same filename has different contents. Players get the client pack’s copy.",
+                                    Some(false) => "This file is also included in the paired client pack.",
+                                    None => "This file is on the server. The paired client pack determines what players download.",
+                                });
+                        } else if mods {
                             let has_info = matches!(entry.category, 1 | 2)
                                 || entry.category == 3 && item.info.suggested_location.is_some();
                             let b = at(
@@ -844,6 +953,14 @@ impl Desktop {
                                     release.number.clone(),
                                 ));
                             }
+                        } else if let Some(pair) = self
+                            .content
+                            .data
+                            .linked_update(item, self.content.updates.as_deref())
+                        {
+                            if library::linked_button(ui, status, &pair.0, action) {
+                                update = Some(pair.clone());
+                            }
                         } else {
                             let known =
                                 self.content.updates.is_some() && !item.project_id.is_empty();
@@ -954,7 +1071,7 @@ impl Desktop {
                 });
         });
         if fill {
-            let suggestions = list
+            let suggestions = list[..split]
                 .iter()
                 .filter_map(|row| suggestion(row))
                 .map(|(file, side)| (file.clone(), side.to_owned()))

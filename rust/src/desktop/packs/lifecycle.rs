@@ -258,16 +258,11 @@ impl Desktop {
                     ) {
                         self.notifications_open = !self.notifications_open;
                     }
-                    let unread = self
-                        .inbox
-                        .as_ref()
-                        .map_or(0, |inbox| inbox.unread_for(&self.id()));
-                    if unread > 0 {
-                        let badge =
-                            Rect::from_center_size(b.right_top() + vec2(-8., 5.), vec2(24., 18.));
-                        surface(ui, badge, 9, STOP, Stroke::NONE);
-                        mid(ui, badge.center(), unread.to_string(), bold(10.88), WHITE);
+                    if std::mem::take(&mut self.pack.open_notifications) {
+                        self.notifications_open = true;
                     }
+                    let unread = self.tab_update_count(None);
+                    content::counter(ui, b.right_top() + vec2(-8., 5.), unread);
                 }
                 ui.add_space(if ui.ctx().content_rect().height() >= 680. {
                     10.
@@ -389,6 +384,25 @@ impl Desktop {
         )?;
         std::fs::write(root.child("config/clouds.toml")?, b"rain")?;
         self.refresh_pack();
+        if name.starts_with("pack-update-") {
+            let file = self.profile.root.child("next.mrpack")?;
+            sample_pack::create(
+                &file,
+                "1.3.0",
+                &[
+                    ("config/clouds.toml", "snow"),
+                    ("mods/Spring.jar", "spring"),
+                ],
+            )?;
+            std::fs::write(root.child("mods/Snow.jar")?, b"custom")?;
+            let plan = sample_pack::review(&root, &file, &self.hub.web)?;
+            self.choose_pack(remote::local(&file, &job)?, false)?;
+            self.begin_review(item, plan)?;
+            if name == "pack-update-choices" {
+                self.pack.file_browser.open = true;
+            }
+            return Ok(());
+        }
         if name.starts_with("pack-restore-") {
             let saved = before.context("Missing fixture restore point")?;
             std::fs::write(root.dir("world")?.child("level.dat")?, b"after")?;
@@ -409,6 +423,8 @@ impl Desktop {
         if matches!(
             name,
             "pack-review-remove"
+                | "pack-update-summary"
+                | "pack-update-choices"
                 | "pack-review-detach"
                 | "pack-restore-world"
                 | "pack-restore-empty"
@@ -488,6 +504,7 @@ impl Desktop {
                             hash: "a".repeat(64),
                             bytes: 123,
                             preserve: false,
+                            kept_pack_hash: None,
                             seed: false,
                         },
                     )

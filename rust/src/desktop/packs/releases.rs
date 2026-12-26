@@ -60,7 +60,16 @@ impl Desktop {
             self.notifications_open = false;
             return;
         }
-        let notes = inbox.list_for(&item.id);
+        let mut notes = inbox.list_for(&item.id);
+        // Keep the server's history, but only count and highlight notices
+        // for the current installation. open_release rechecks it on disk.
+        let current = |n: &Notice| {
+            self.server
+                .pack_watch
+                .as_ref()
+                .is_some_and(|watch| n.identity == watch.identity)
+        };
+        notes.sort_by_key(|n| !current(n));
         let provider = installed
             .source
             .as_ref()
@@ -91,7 +100,11 @@ impl Desktop {
                     .map(|note| {
                         let title_h =
                             lines_height(ui, w - 178., note.change.title(), bold(16.), 24.);
-                        let copy = message(note, installed.title(), &item.name);
+                        let copy = if current(note) {
+                            message(note, installed.title(), &item.name)
+                        } else {
+                            "This notice belongs to a previous installation.".into()
+                        };
                         let h = lines_height(ui, w - 34., &copy, regular(16.), 23.2);
                         (note, copy, title_h, 60.3 + title_h + h)
                     })
@@ -144,9 +157,10 @@ impl Desktop {
                             "Review details",
                             !self.busy(),
                         );
-                        let bg = if note.read { DARK } else { PANEL };
+                        let unread = !note.read && current(note);
+                        let bg = if unread { PANEL } else { DARK };
                         surface(ui, r, 0, tint(bg, &button), Stroke::NONE);
-                        if !note.read {
+                        if unread {
                             surface(
                                 ui,
                                 at(r.left(), r.top(), 3., height),
@@ -188,7 +202,11 @@ impl Desktop {
                         truncate(
                             ui,
                             at(p.x, footer - 11., r.width() - 166., 22.),
-                            &format!("{provider} · {}", note.release.version),
+                            &format!(
+                                "{} · {}",
+                                if current(note) { provider } else { "History" },
+                                note.release.version
+                            ),
                             regular(13.),
                             MUTED,
                             Align::Min,
@@ -196,7 +214,7 @@ impl Desktop {
                         end(
                             ui,
                             egui::pos2(r.right() - 16., footer),
-                            if note.change == Change::SelectAsset {
+                            if current(note) && note.change == Change::SelectAsset {
                                 "Choose file"
                             } else {
                                 "Review details"
@@ -339,6 +357,17 @@ impl Desktop {
         Ok(())
     }
     #[cfg(test)]
+    pub(in crate::desktop) fn fixture_overview_update(&mut self) -> Result<()> {
+        self.fixture_lifecycle("pack-notes")?;
+        let mut batch = crate::transaction::Batch::start(&self.root()?)?;
+        state::save_server(&mut batch, self.pack.current()?.as_ref(), None)?;
+        batch.commit(&Job::default())?;
+        self.notifications_open = false;
+        self.go(Page::Dashboard);
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(super) fn fixture_notice(&mut self, name: &str) -> Result<()> {
         use crate::packs::notices::{Release, Watch};
         if name == "pack-notes" {
@@ -361,6 +390,7 @@ impl Desktop {
                 server: self.id(),
                 installed,
             };
+            self.server.pack_watch = Some(watch.clone());
             self.inbox
                 .as_ref()
                 .unwrap()

@@ -34,6 +34,8 @@ pub struct Snapshot {
     pub cpu: f32,
     pub memory: u64,
     pub players: BTreeSet<String>,
+    #[cfg(feature = "desktop")]
+    last_player_event: Option<chrono::DateTime<chrono::Utc>>,
     // Login addresses are discarded on disconnect. Only a confirmed IP
     // ban from the operator can create a persistent label.
     login_ips: Arc<std::collections::BTreeMap<String, std::net::IpAddr>>,
@@ -47,6 +49,9 @@ pub struct Snapshot {
     pub exit: Option<i32>,
     /// Java may keep running, return zero, or bury the failure in shutdown diagnostics.
     pub shutdown_failed: bool,
+    /// A Java process can return success even when the server has crashed.
+    server_trace: diagnosis::Trace,
+    pub server_failure: Option<Arc<ServerFailure>>,
     #[cfg(feature = "desktop")]
     failure_reported: bool,
     // Keep the reason after a long stack trace has rolled out of scrollback.
@@ -160,6 +165,8 @@ pub fn hidden(cmd: &mut Command) -> &mut Command {
 }
 
 mod arguments;
+mod diagnosis;
+pub use diagnosis::{ServerFailure, ServerIssue};
 mod voice;
 
 struct ManagedChild {
@@ -429,10 +436,22 @@ fn record(shared: &Shared, kind: Kind, mut line: String) {
     }
     line = crate::diagnostics::scrub(&line);
     let mut state = shared.lock().unwrap();
-    if state.state == State::Starting && line.contains("Done (") && line.contains("For help") {
-        state.state = State::Running;
-    }
     let (source, msg) = line.split_once("]: ").unwrap_or(("", &line));
+    if state.state == State::Starting
+        && msg.contains("Done (")
+        && msg.contains("For help")
+        && !msg.trim_start().starts_with('<')
+    {
+        state.state = State::Running;
+        // stdout and stderr are drained independently. Readiness can arrive
+        // after a fatal error from the same child. Only forget setup warnings.
+        if !state.server_trace.fatal {
+            state.server_trace = Default::default();
+        }
+    }
+    if kind == Kind::Server {
+        state.server_trace.observe(source, msg);
+    }
     // Vanilla and Forge use different logger suffixes. Match the server
     // thread's own error, never chat, echoed commands or slow saves.
     if kind == Kind::Server
@@ -470,11 +489,19 @@ fn record(shared: &Shared, kind: Kind, mut line: String) {
         Arc::make_mut(&mut state.login_ips).insert(name.into(), socket.ip());
     }
     for (suffix, join) in [(" joined the game", true), (" left the game", false)] {
-        if let Some(name) = msg
-            .strip_suffix(suffix)
-            .and_then(|s| s.split_whitespace().next())
+        if kind == Kind::Server
+            && let Some(player) = msg.strip_suffix(suffix)
+            && let Some(name) = player.split_whitespace().next()
             && crate::players::valid_name(name)
+            && (player == name
+                || player.strip_prefix(name).is_some_and(|extra| {
+                    extra.starts_with(" (formerly known as ") && extra.ends_with(')')
+                }))
         {
+            #[cfg(feature = "desktop")]
+            {
+                state.last_player_event = Some(chrono::Utc::now());
+            }
             if join {
                 state.players.insert(name.into());
             } else {
@@ -541,6 +568,8 @@ fn supervise(
             }
             s.started = Some(Instant::now());
             s.exit = None;
+            s.server_trace = Default::default();
+            s.server_failure = None;
             s.state = if spec.kind == Kind::Client {
                 State::Running
             } else {
@@ -638,8 +667,7 @@ fn supervise(
         // Restore before a manual restart or an automatic crash retry can
         // read the previous Java child's private settings.
         child.voice.restore()?;
-        let crash = !status.success() && stopping.is_none();
-        let (crashes, shutdown_failed) = {
+        let (crash, crashes, shutdown_failed) = {
             let mut s = shared.lock().unwrap();
             s.pid = None;
             s.started = None;
@@ -650,17 +678,24 @@ fn supervise(
             s.exit = status.code();
             s.shutdown_failed |=
                 spec.kind == Kind::Server && stopping.is_some() && !status.success() && !forced;
+            let crash = stopping.is_none()
+                && (!status.success()
+                    || spec.kind == Kind::Server
+                        && (s.state == State::Starting || s.server_trace.fatal));
             if crash {
                 s.crashes += 1;
             } else {
                 s.crashes = 0;
             }
-            (s.crashes, s.shutdown_failed)
+            (crash, s.crashes, s.shutdown_failed)
         };
         record(shared, spec.kind, format!("Java exited ({status})"));
         // An unfinished save must not trigger either kind of restart.
         ensure!(!shutdown_failed, "{STOP_ERROR}");
+        // Preserve the restart policy for nonzero exits. A nominally clean
+        // exit before readiness previously stopped here. Explain it once.
         if crash
+            && !status.success()
             && spec.kind == Kind::Server
             && adopted.load(std::sync::atomic::Ordering::Acquire)
             && spec.restart.enabled
@@ -676,6 +711,18 @@ fn supervise(
         }
         if !restart {
             if crash {
+                if spec.kind == Kind::Server {
+                    // Opening installed mod metadata is bounded work. Never
+                    // do it under the snapshot lock or on the UI thread.
+                    let (trace, startup) = {
+                        let s = shared.lock().unwrap();
+                        (s.server_trace.clone(), s.state == State::Starting)
+                    };
+                    let failure = trace.explain(&spec.root, startup);
+                    let summary = failure.summary();
+                    shared.lock().unwrap().server_failure = Some(Arc::new(failure));
+                    bail!("{summary}");
+                }
                 bail!("Java stopped unexpectedly");
             }
             return Ok(());
@@ -867,6 +914,14 @@ impl Process {
         Some(state.clone())
     }
     #[cfg(all(test, feature = "desktop"))]
+    pub(crate) fn fixture_startup_failure(&self, root: &Root) {
+        let mut state = self.shared.lock().unwrap();
+        state.exit = Some(0);
+        state.state = State::Failed;
+        state.server_failure = Some(Arc::new(state.server_trace.explain(root, true)));
+    }
+
+    #[cfg(all(test, feature = "desktop"))]
     pub(crate) fn fixture_failure(&self) {
         let mut state = self.shared.lock().unwrap();
         state.exit = Some(1);
@@ -877,6 +932,12 @@ impl Process {
     }
     pub fn active(&self) -> bool {
         self.state().active()
+    }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn played_since(&self, since: chrono::DateTime<chrono::Utc>) -> bool {
+        let state = self.shared.lock().unwrap();
+        self.kind == Kind::Server
+            && (!state.players.is_empty() || state.last_player_event.is_some_and(|at| at > since))
     }
     pub fn snapshot(&self) -> Snapshot {
         self.shared.lock().unwrap().clone()
@@ -986,4 +1047,37 @@ pub(crate) fn run_installer(command: &mut Command, job: &crate::job::Job) -> Res
         );
         thread::sleep(Duration::from_millis(160));
     }
+}
+
+#[test]
+fn java_installer_retains_only_a_bounded_scrubbed_error_tail() -> Result<()> {
+    // Exercise the real process supervisor and both pipes. The child is a
+    // Rust test executable, so it must not be given JVM options.
+    const CHILD: &str = "MC_QA_INSTALLER_OUTPUT_FIXTURE";
+    if std::env::var_os(CHILD).is_some() {
+        for _ in 0..2048 {
+            println!("Some installation work ...");
+        }
+        eprintln!("--accessToken test-never-share");
+        eprintln!("Required dependency unavailable");
+        std::process::exit(22);
+    }
+    let tmp = tempfile::tempdir()?;
+    let error = run_installer(
+        Command::new(std::env::current_exe()?)
+            .current_dir(tmp.path())
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "process::java_installer_retains_only_a_bounded_scrubbed_error_tail",
+                "--nocapture",
+            ]),
+        &Default::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("Required dependency unavailable"), "{error}");
+    assert!(!error.contains("test-never-share"));
+    assert!(error.len() < 4600);
+    Ok(())
 }

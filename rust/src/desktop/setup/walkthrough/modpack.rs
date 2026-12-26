@@ -113,9 +113,6 @@ impl Window {
 
     fn invite_pack_player(&mut self) -> Result<String> {
         self.click("Invite players");
-        self.wait_for_step("Download & check")?;
-        self.expect("Suggested");
-        self.click("Download & check");
         self.wait_for_step("Pair client pack")?;
         self.expect("222 shared mods match");
         self.click("Pair client pack");

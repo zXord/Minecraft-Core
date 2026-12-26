@@ -7,6 +7,18 @@ const DOWNLOAD: &str = "Downloading update";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Default)]
+struct Notice {
+    // Start the timeout on the first frame that can actually show it.
+    shown: Option<Instant>,
+}
+
+struct Guidance {
+    text: String,
+    // Suppress automatic installation when this change could cut off a player.
+    confirm: bool,
+}
+
+#[derive(Default)]
 pub(super) struct Updates {
     pub enabled: bool,
     available: Option<Release>,
@@ -16,12 +28,73 @@ pub(super) struct Updates {
     checked: Option<String>,
     choose: bool,
     pub(super) popup: bool,
-    toast: Option<Instant>,
+    toast: Option<Notice>,
     auto_install: bool,
     reminded: bool,
 }
 
 impl Desktop {
+    pub(super) fn open_update(&mut self) {
+        self.updates.toast = None;
+        self.updates.popup = true;
+    }
+
+    fn ignored_update(&self, version: &str) -> bool {
+        self.profile
+            .data
+            .extra
+            .get("update")
+            .and_then(|v| v.get("ignoredVersion"))
+            .and_then(|v| v.as_str())
+            == Some(version)
+    }
+
+    pub(super) fn has_app_update(&self) -> bool {
+        self.updates.enabled
+            && self.updates.available.as_ref().is_some_and(|r| {
+                let version = r.version();
+                update::compare_versions(CURRENT, &version) == Some(std::cmp::Ordering::Less)
+                    && !self.ignored_update(&version)
+            })
+    }
+
+    fn update_guidance(&self, version: &str) -> Option<Guidance> {
+        let profiles = &self.profile.data.instances;
+        if self.kind() == Some(Kind::Client)
+            && !self.standalone()
+            && self.friend.session.is_some()
+            && let Some(host) = self.friend.info["appVersion"].as_str()
+            && host.len() <= 24
+            && let Some(order) = update::compare_versions(host, version)
+        {
+            if !order.is_eq() {
+                return Some(Guidance {
+                    text: format!(
+                        "This server uses Core {host}. You can rejoin when both versions match."
+                    ),
+                    confirm: true,
+                });
+            }
+            return Some(Guidance {
+                text: "This update matches your server’s launcher version.".into(),
+                confirm: false,
+            });
+        }
+        if profiles.iter().any(|p| p.kind == Kind::Server) {
+            return Some(Guidance {
+                text: "Players will need this launcher version to join your server.".into(),
+                confirm: false,
+            });
+        }
+        profiles
+            .iter()
+            .any(|p| p.kind == Kind::Client && !p.is_standalone())
+            .then(|| Guidance {
+                text: "Core servers require matching launcher versions.".into(),
+                confirm: true,
+            })
+    }
+
     pub(super) fn startup_update_text(&self) -> (String, String) {
         if self.checking_update() {
             return ("Check for updates".into(), "Checking for updates…".into());
@@ -88,21 +161,15 @@ impl Desktop {
                 if automatic && same && !self.updates.reminded {
                     return;
                 }
-                let ignored = self
-                    .profile
-                    .data
-                    .extra
-                    .get("update")
-                    .and_then(|v| v.get("ignoredVersion"))
-                    .and_then(|v| v.as_str())
-                    == Some(&version);
                 self.updates.message.clear();
+                if !same {
+                    self.updates.auto_install = false;
+                }
                 self.updates.available = Some(release);
                 self.updates.ready = false;
                 self.updates.reminded = false;
                 self.updates.popup = false;
-                self.updates.toast =
-                    (automatic && !ignored && self.kind() != Some(Kind::Client)).then(Instant::now);
+                self.updates.toast = (automatic && self.has_app_update()).then(Notice::default);
             }
             Ok(None) => {
                 self.updates.available = None;
@@ -146,6 +213,7 @@ impl Desktop {
             Ok(())
         })?;
         self.updates.reminded = !ignore;
+        self.updates.auto_install = false;
         self.updates.toast = None;
         self.updates.popup = false;
         Ok(())
@@ -234,6 +302,18 @@ impl Desktop {
             let notes = at(r.right() - 150., r.center().y - 20., 137., 40.);
             if pack_button(ui, notes, "Release notes", false, true) {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(release.notes()));
+            }
+            if let Some(advice) = self.update_guidance(&release.version()) {
+                let box_ = row(ui, 46.);
+                paragraph(
+                    ui,
+                    box_.translate(vec2(0., 7.)),
+                    &advice.text,
+                    regular(14.),
+                    if advice.confirm { WARN } else { DIM },
+                    18.,
+                    false,
+                );
             }
             row(ui, 12.);
         }
@@ -385,13 +465,19 @@ impl Desktop {
         } else {
             "Install"
         };
+        let version = release.version();
+        let mut message =
+            format!("Close the app and replace Core Launcher {CURRENT} with {version}?");
+        if let Some(advice) = self.update_guidance(&version) {
+            message.push('\n');
+            message.push_str(&advice.text);
+        }
+        self.updates.toast = None;
+        self.updates.popup = false;
         self.confirm(
             crate::desktop::Confirmation::Standard,
             "Install Core Launcher",
-            format!(
-                "Close the app and replace Core Launcher {CURRENT} with {}?",
-                release.version()
-            ),
+            message,
             action,
             move |app| app.launch_installer(&release),
         );
@@ -423,10 +509,18 @@ impl Desktop {
         job.check()?;
         self.updates.message.clear();
         self.updates.ready = true;
-        self.updates.toast = Some(Instant::now());
+        self.updates.toast = Some(Notice::default());
         self.updates.available = Some(release.clone());
-        if (install_this_download || self.updates.auto_install) && !release.is_older_than(CURRENT) {
-            self.launch_installer(&release)?;
+        let auto = std::mem::take(&mut self.updates.auto_install);
+        if (install_this_download || auto) && !release.is_older_than(CURRENT) && !self.running() {
+            if self
+                .update_guidance(&release.version())
+                .is_some_and(|g| g.confirm || install_this_download)
+            {
+                self.confirm_install(release);
+            } else {
+                self.launch_installer(&release)?;
+            }
         }
         Ok(())
     }
@@ -492,7 +586,7 @@ impl Desktop {
             self.preferences.tab = preferences::SettingsTab::Updates;
             if name == "update-downloaded" {
                 self.updates.ready = true;
-                self.updates.toast = Some(Instant::now());
+                self.updates.toast = Some(Notice::default());
             }
         }
         Ok(())
@@ -502,6 +596,56 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn host_compatibility_is_rechecked_before_install_and_generic_updates_can_wait() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = Root::open(tmp.path())?;
+        let ctx = Context::default();
+        let mut app = Desktop::open(root.dir("profile")?.path(), &ctx)?;
+        let host = root.dir("host")?;
+        crate::profile::Server {
+            version: Some("1.21.1".into()),
+            ..Default::default()
+        }
+        .save(&host)?;
+        let listener = crate::management::Management::start(
+            &root.dir("keys")?,
+            &host,
+            "qa",
+            "127.0.0.1:0".parse()?,
+        )?;
+        let session =
+            crate::management::Session::register(&listener.invite("127.0.0.1")?, "guest", "Guest")?;
+        app.register(crate::profile::Instance::new(
+            Kind::Client,
+            "Guest",
+            root.dir("game")?.path(),
+        )?)?;
+        let info = session.info()?;
+        app.friend.connected(session, info);
+        app.updates.enabled = true;
+        let next = simulated_release(1)?;
+        let new_version = next.version();
+        app.preferences.open = true;
+        app.update_available(Ok(Some(next.clone())), true);
+        app.update_dialog(&ctx);
+        assert!(app.updates.toast.as_ref().unwrap().shown.is_none());
+        app.preferences.open = false;
+        app.friend.info["appVersion"] = new_version.clone().into();
+        let agrees = app.update_guidance(&new_version).unwrap();
+        assert!(!agrees.confirm && agrees.text.contains("matches your server"));
+        app.friend.info["appVersion"] = "invalid host text".into();
+        let invalid = app.update_guidance(&new_version).unwrap();
+        assert!(invalid.confirm && !invalid.text.contains("invalid host text"));
+        app.friend.info["appVersion"] = CURRENT.into();
+        app.updates.auto_install = true;
+        app.finish_update(next, &Job::default(), false)?;
+        let prompt = app.confirm.as_ref().unwrap();
+        assert!(prompt.body.contains("rejoin when both versions match"));
+        assert!(!app.quit && !app.updates.auto_install && app.updates.ready);
+        Ok(())
+    }
+
     #[test]
     fn one_install_request_never_sets_the_session_auto_install_option() -> Result<()> {
         let tmp = tempfile::tempdir()?;

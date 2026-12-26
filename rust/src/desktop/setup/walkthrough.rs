@@ -5,7 +5,10 @@ use anyhow::{Context as _, Result, ensure};
 use egui::{self, Context, Event, Modifiers, PointerButton, Pos2, Rect, epaint::Shape};
 
 include!("../../../tests/fixtures/window.rs");
+mod client_repairs;
+mod imports;
 mod legacy;
+mod library;
 mod server_versions;
 mod standalone;
 mod game {
@@ -1045,6 +1048,150 @@ fn a_new_files_import_survives_restart_and_only_the_selected_record_reopens() ->
 }
 
 #[test]
+#[ignore = "Opens the native update and bulk review screens with a disposable Modrinth host"]
+fn native_legacy_dependency_single_and_bulk_update_review() -> Result<()> {
+    use crate::{
+        job::Job,
+        mods::{self, Location, Store},
+        profile::{Instance, Server},
+    };
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    for bulk in [false, true] {
+        let host = base.dir(if bulk { "bulk" } else { "individual" })?;
+        Server {
+            version: Some("26.1.2".into()),
+            loader: Some("fabric".into()),
+            loader_version: Some("0.19.3".into()),
+            ..Default::default()
+        }
+        .save(&host)?;
+        let mut w = Window::open(&base.dir(if bulk { "bulk-profile" } else { "profile" })?)?;
+        let request = mods::fixtures::seed_legacy_dependencies(&host, &w.app.hub.web)?;
+        let store = Store::new(&host, Kind::Server);
+        let job = Job::default();
+        let dep = store.propose(&w.app.hub.web, &request, &job)?.groups[0].files[1].clone();
+        let id = dep.id.clone();
+        // Review all must announce the reactivation even when the dependency
+        // precedes the parent and the duplicate download has been coalesced.
+        let offers = if bulk {
+            vec![dep, request.release]
+        } else {
+            vec![request.release, dep]
+        };
+        w.app
+            .register(Instance::new(Kind::Server, "Test host", host.path())?)?;
+        w.dock("Content");
+        w.expect("Disabled mods (1)");
+        w.app.fixture_host_releases(offers)?;
+        w.click("Updates");
+        w.expect("2 updates available");
+        w.click(if bulk { "Review all" } else { "Review" });
+        w.wait_for_step("Enable and update")?;
+        if bulk {
+            w.expect("Client Mods  ·  Will enable");
+        } else {
+            w.expect("1 required dependency");
+            w.expect("libIPN");
+            assert!(w.output.iter().any(|(s, _)| s.contains("Update & enable")));
+        }
+        ensure!(
+            !w.output
+                .iter()
+                .any(|(s, _)| s == "Version conflicts" || s == "mOgUt4GM")
+        );
+        ensure!(host.child("client/mods/libIPN.jar.disabled")?.is_file());
+        w.click("Enable and update");
+        w.wait_for_step("No new updates found")?;
+        w.app.assert_remaining_server_updates(0);
+        w.app.verify_host_receipt()?;
+        let items = store.list(Location::Shared, &job)?;
+        ensure!(items.len() == 5 && items.iter().all(|v| v.enabled));
+        ensure!(items.iter().any(|v| v.version_id == id));
+        ensure!(items.iter().any(|v| v.version_id == "b3doPNaA"));
+        ensure!(items.iter().any(|v| v.version_id == "p7gjPPpV"));
+        ensure!(store.list(Location::Mods, &job)?.is_empty());
+        eprintln!(
+            "Review all={bulk}, both offers resolved, existing optional mod preserved, in-memory list matches disk"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn reviewing_one_host_mod_keeps_the_next_update_available_without_a_rescan() -> Result<()> {
+    for from_updates in [true, false] {
+        review_host_updates(from_updates)?;
+    }
+    Ok(())
+}
+
+fn review_host_updates(from_updates: bool) -> Result<()> {
+    use crate::{
+        mods::fixtures::seed,
+        profile::{Instance, Server},
+    };
+    let temp = tempfile::tempdir()?;
+    let root = Root::open(temp.path())?;
+    let host = root.dir("server")?;
+    let client = host.dir("client")?;
+    Server {
+        version: Some("1.21.1".into()),
+        loader: Some("fabric".into()),
+        loader_version: Some("0.16.14".into()),
+        ..Default::default()
+    }
+    .save(&host)?;
+    seed(&client, "A.jar", "first")?;
+    seed(&client, "B.jar", "second")?;
+    seed(&host, "B.jar", "second")?;
+    let mut w = Window::open(&root.dir("profile")?)?;
+    w.app
+        .register(Instance::new(Kind::Server, "Test", host.path())?)?;
+    w.dock("Content");
+    w.app.fixture_server_updates()?;
+    let open = |w: &mut Window, count: usize| {
+        if from_updates {
+            w.expect(if count == 2 {
+                "2 updates available"
+            } else {
+                "1 update available"
+            });
+            w.click("Review");
+        } else {
+            w.settle();
+            w.expect("Mod Name (2)");
+            let update = w
+                .output
+                .iter()
+                .filter(|(s, _)| s == "Update")
+                .nth(1)
+                .expect("first actionable update")
+                .1;
+            w.click_at(update.center());
+        }
+    };
+    if from_updates {
+        w.click("Updates");
+    }
+    open(&mut w, 2);
+    w.click("Update files");
+    ensure!(client.child("mods/first-2.jar")?.is_file());
+    w.app.assert_remaining_server_updates(1);
+    open(&mut w, 1);
+    w.click("Update files");
+    ensure!(client.child("mods/second-2.jar")?.is_file());
+    ensure!(host.child("mods/second-2.jar")?.is_file());
+    if from_updates {
+        w.expect("No new updates found");
+        w.click("Library");
+    }
+    w.app.assert_remaining_server_updates(0);
+    w.expect("Mod Name (2)");
+    Ok(())
+}
+
+#[test]
 fn the_client_mod_table_downloads_toggles_and_updates_only_the_clicked_files() -> Result<()> {
     use crate::{control::Client, management::Management, profile::Server};
     use std::fs;
@@ -1082,6 +1229,10 @@ fn the_client_mod_table_downloads_toggles_and_updates_only_the_clicked_files() -
     w.dock("Content");
     w.expect("Required Mods");
     w.expect("Only available from your server");
+    w.click("Mod Name");
+    assert!(w.locate("b.jar").top() < w.locate("a.jar").top());
+    w.click("Mod Name");
+    assert!(w.locate("a.jar").top() < w.locate("b.jar").top());
     w.click("Download");
     w.expect("Download from your server?");
     w.expect("This file has no Modrinth match. Download it from your server just this once?");
@@ -1108,6 +1259,9 @@ fn the_client_mod_table_downloads_toggles_and_updates_only_the_clicked_files() -
     w.scroll(-535.);
     w.click("Disable");
     ensure!(files.child("c.jar.disabled")?.exists() && !files.child("c.jar")?.exists());
+    w.click("Disabled mods (1)");
+    assert!(!w.output.iter().any(|(s, _)| s == "c.jar"));
+    w.click("Disabled mods (1)");
     w.click("Enable");
     ensure!(files.child("c.jar")?.exists() && !files.child("c.jar.disabled")?.exists());
     ensure!(Client::load(&client)?.selection("mods")? == ["c.jar"]);
@@ -1124,6 +1278,54 @@ fn the_client_mod_table_downloads_toggles_and_updates_only_the_clicked_files() -
     w.click("Use server");
     ensure!(client.child("resourcepacks/b.zip")?.exists());
     ensure!(Client::load(&client)?.selection("resourcepacks")?.len() == 2);
+    Ok(())
+}
+
+#[test]
+fn imported_31_local_files_are_required_not_31_extra_mods() -> Result<()> {
+    use crate::{
+        control::Client,
+        management::{Management, Session},
+        profile::{Instance, Profile, Server},
+    };
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let client = base.dir("game")?;
+    let profile = base.dir("profile")?;
+    Client::default().save(&client)?;
+    let files = client.dir("mods")?;
+    let server = base.dir("host")?;
+    Server {
+        version: Some("1.21.1".into()),
+        ..Default::default()
+    }
+    .save(&server)?;
+    let shared = server.dir("client/mods")?;
+    for i in 0..31 {
+        let name = format!("test-{i:02}.jar");
+        for root in [&files, &shared] {
+            std::fs::write(root.child(&name)?, name.as_bytes())?;
+        }
+    }
+    let host = Management::start(&base.dir("keys")?, &server, "qa", "127.0.0.1:0".parse()?)?;
+    let instance = Instance::new(Kind::Client, "Guest", client.path())?;
+    Session::register(&host.invite("127.0.0.1")?, &instance.id, &instance.name)?.save(&client)?;
+    crate::auth::test_account().save(&profile, &instance.id)?;
+    Profile::open(profile.path())?.edit(|p| p.register(instance))?;
+    let mut w = Window::open(&profile)?;
+    w.dock("Content");
+    w.expect("31 files");
+    w.click("Hide list");
+    w.expect("0 extra mods");
+    w.click("Show required (31)");
+    w.expect("test-00.jar");
+    w.click("Hide required (31)");
+    std::fs::write(files.child("test-02.jar")?, b"changed")?;
+    w.click("Refresh");
+    w.expect("1 extra mod");
+    w.expect("test-02.jar");
+    w.expect("Show required (30)");
+    assert_eq!(std::fs::read(files.child("test-00.jar")?)?, b"test-00.jar");
     Ok(())
 }
 
@@ -1164,7 +1366,13 @@ fn local_client_mod_table_keeps_manual_controls_and_scoped_delete() -> Result<()
     w.scroll(-650.);
     w.expect("Mod Name");
     w.expect("2 mods");
+    w.expect("Disabled mods (1)");
     w.click("Enable");
+    assert!(
+        !w.output
+            .iter()
+            .any(|(s, _)| s.starts_with("Disabled mods ("))
+    );
     ensure!(files.child("local.jar")?.is_file());
     let r = w
         .ctx
@@ -1177,6 +1385,57 @@ fn local_client_mod_table_keeps_manual_controls_and_scoped_delete() -> Result<()
     w.click_at(r.center());
     w.click("Delete");
     ensure!(!files.child("manual.jar")?.exists() && files.child("local.jar")?.exists());
+    Ok(())
+}
+
+#[test]
+fn a_connected_player_can_repair_incomplete_game_files_from_play() -> Result<()> {
+    use crate::{
+        management::{Management, Session},
+        profile::{Instance, Profile, Server},
+        storage::write_json,
+    };
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let profile = base.dir("profile")?;
+    let server = base.dir("server")?;
+    Server {
+        version: Some("1.21.1".into()),
+        ..Default::default()
+    }
+    .save(&server)?;
+    let host = Management::start(&base.dir("keys")?, &server, "qa", "127.0.0.1:0".parse()?)?;
+    let game = base.dir("client")?;
+    let item = Instance::new(Kind::Client, "Guest", game.path())?;
+    Session::register(&host.invite("127.0.0.1")?, &item.id, &item.name)?.save(&game)?;
+    crate::auth::test_account().save(&profile, &item.id)?;
+    Profile::open(profile.path())?.edit(|data| data.register(item))?;
+    let version = game.dir("versions/1.21.1")?;
+    std::fs::write(version.child("1.21.1.jar")?, b"game")?;
+    write_json(
+        &version.child("1.21.1.json")?,
+        &serde_json::json!({"id":"1.21.1", "libraries":[{"name":"test:lib:1"}]}),
+    )?;
+    let mut w = Window::open(&profile)?;
+    w.settle();
+    w.expect("Repair files");
+    w.expect("Repair needed");
+    assert!(
+        !w.output
+            .iter()
+            .any(|(s, _)| s == "Ready" || s == "Get Minecraft")
+    );
+    w.click("Launch options");
+    w.expect("Repair files");
+    assert!(!game.child("libraries/test/lib/1/lib-1.jar")?.exists());
+    std::fs::write(
+        game.dir("libraries/test/lib/1")?.child("lib-1.jar")?,
+        b"library",
+    )?;
+    drop(w);
+    let mut w = Window::open(&profile)?;
+    w.settle();
+    w.expect("Ready");
     Ok(())
 }
 
@@ -1383,7 +1642,7 @@ fn native_update_reminders_respect_the_profile_and_the_exact_version() -> Result
 }
 
 #[test]
-fn native_update_alerts_leave_client_play_and_preview_copies_alone() -> Result<()> {
+fn native_update_alerts_reach_clients_but_leave_preview_copies_alone() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let base = Root::open(tmp.path())?;
     let mut w = Window::open(&base.dir("profile")?)?;
@@ -1408,14 +1667,53 @@ fn native_update_alerts_leave_client_play_and_preview_copies_alone() -> Result<(
         true,
     );
     w.settle();
-    assert!(
-        !w.output
-            .iter()
-            .any(|(s, _)| matches!(s.as_str(), "Download update" | "View details"))
-    );
+    w.expect("View details");
+    w.expect("App update");
+    w.click("View details");
+    w.expect("Core servers require matching launcher versions.");
+    w.click("Remind me later");
+    w.click("App update");
+    w.expect("Download update");
+    w.click("Skip version");
+    assert!(!w.output.iter().any(|(s, _)| s == "App update"));
     w.click("⚙");
     w.click("Updates");
     w.expect("Download update");
+    w.expect("Core servers require matching launcher versions.");
+    Ok(())
+}
+
+#[test]
+fn standalone_game_gets_update_details_without_a_server_warning() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let mut w = Window::open(&base.dir("profile")?)?;
+    let client = base.dir("client")?;
+    crate::control::Client::standalone(
+        "Solo",
+        crate::runtime::Runtime::new("1.21.1", "vanilla", "")?,
+    )
+    .save(&client)?;
+    w.app
+        .register(crate::profile::Instance::standalone("Solo", client.path())?)?;
+    w.app.updates.enabled = true;
+    w.click("⚙");
+    w.app.update_available(
+        Ok(Some(crate::desktop::updates::simulated_release(1)?)),
+        true,
+    );
+    w.settle();
+    assert!(!w.output.iter().any(|(s, _)| s == "View details"));
+    w.click("Done");
+    w.expect("View details");
+    w.click("View details");
+    w.expect("Download update");
+    assert!(
+        !w.output.iter().any(
+            |(s, _)| s.contains("matching launcher versions") || s.contains("join your server")
+        )
+    );
+    w.click("Skip version");
     Ok(())
 }
 
@@ -1704,7 +2002,7 @@ fn client_mod_review_can_show_details_and_continue_without_writing_files() -> Re
     info["serverProperties"]["online-mode"] = "false".into();
     let mut w = Window::open(&profile)?;
     w.app.friend.connected(session, info);
-    w.app.friend.ready = true;
+    w.app.friend.files = crate::client::GameFiles::Ready;
     w.app.friend.fixture_name();
     w.app.fixture_compatibility("client-updates")?;
     w.settle();
@@ -1936,7 +2234,7 @@ fn play_can_cancel_preparation_and_recover_from_an_invalid_profile_without_launc
     info["serverProperties"]["online-mode"] = "false".into();
     let mut w = Window::open(&profile)?;
     w.app.friend.connected(session, info);
-    w.app.friend.ready = true;
+    w.app.friend.files = crate::client::GameFiles::Ready;
     w.app.friend.fixture_name();
     let (tx, rx) = std::sync::mpsc::channel();
     w.app.run(

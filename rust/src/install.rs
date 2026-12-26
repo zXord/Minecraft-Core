@@ -112,21 +112,46 @@ pub fn parse_forge_versions(xml: &str, loader: &str, mc: &str) -> Result<Vec<Str
     Ok(results)
 }
 
-fn loader_builds(data: &Value) -> Result<Vec<String>> {
-    let mut rows = data
-        .as_array()
-        .context("Invalid loader metadata")?
+fn loader_builds(data: &Value) -> Result<(Vec<String>, Option<String>)> {
+    let builds = data.as_array().context("Invalid loader metadata")?;
+    // Quilt can return a shuffled list without any stability information.
+    // Only infer a recommendation when the entire catalog has no flags.
+    let unmarked = builds.iter().all(|v| v["loader"].get("stable").is_none());
+    let mut rows = builds
         .iter()
         .filter_map(|v| {
             let loader = &v["loader"];
             let name = segment(loader["version"].as_str()?).ok()?;
-            Some((loader["stable"] != true, name.to_owned()))
+            let version = if unmarked {
+                semver::Version::parse(name).ok()
+            } else {
+                None
+            };
+            let stable = if unmarked {
+                version
+                    .as_ref()
+                    .is_some_and(|v| v.pre.is_empty() && v.build.is_empty())
+            } else {
+                loader["stable"] == true
+            };
+            Some((!stable, std::cmp::Reverse(version), name))
         })
         .collect::<Vec<_>>();
-    // Keep provider order within each group. A preview must not become
-    // the default choice when the catalog also lists a stable build.
-    rows.sort_by_key(|(preview, _)| *preview);
-    Ok(rows.into_iter().map(|(_, version)| version).collect())
+    // All explicitly labeled rows have the same sort key within each
+    // stability group, so their provider's ordering is preserved.
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let stable = rows
+        .first()
+        .filter(|(preview, ..)| !*preview)
+        .map(|(_, _, name)| (*name).to_owned());
+    let mut seen = std::collections::HashSet::new();
+    let options = rows
+        .into_iter()
+        .map(|(_, _, name)| name)
+        .filter(|name| seen.insert(*name))
+        .map(str::to_owned)
+        .collect();
+    Ok((options, stable))
 }
 
 #[test]
@@ -138,14 +163,65 @@ fn loader_picker_prefers_stable_and_keeps_other_builds_selectable() -> Result<()
         {"loader":{"version":"1.3", "stable":true}},
         {"loader":{"version":"1.0"}}
     ]);
-    assert_eq!(loader_builds(&rows)?, ["1.4", "1.3", "2.0-beta", "1.0"]);
+    let (options, recommended) = loader_builds(&rows)?;
+    assert_eq!(options, ["1.4", "1.3", "2.0-beta", "1.0"]);
+    assert_eq!(recommended.as_deref(), Some("1.4"));
+    assert!(
+        loader_builds(&json!([{"loader":{"version":"3.0","stable":false}}]))?
+            .1
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn unordered_loader_builds_with_no_stability_flags_prefer_the_newest_plain_release() -> Result<()> {
+    let rows = json!([
+        {"loader":{"version":"0.20.0-beta.9"}},
+        {"loader":{"version":"0.9.9"}},
+        {"loader":{"version":"0.31.0-beta.9"}},
+        {"loader":{"version":"0.30.2"}},
+        {"loader":{"version":"0.24.0"}},
+        {"loader":{"version":"0.30.2"}},
+        {"loader":{"version":"../invalid"}}
+    ]);
+    let (options, recommended) = loader_builds(&rows)?;
+    assert_eq!(recommended.as_deref(), Some("0.30.2"));
+    assert_eq!(
+        options,
+        [
+            "0.30.2",
+            "0.24.0",
+            "0.9.9",
+            "0.31.0-beta.9",
+            "0.20.0-beta.9"
+        ]
+    );
+    let (_, recommended) = loader_builds(&json!([
+        {"loader":{"version":"1.0.0-beta.1"}},
+        {"loader":{"version":"unrecognized"}}
+    ]))?;
+    assert_eq!(recommended, None);
+    let (_, recommended) = loader_builds(&json!([
+        {"loader":{"version":"1.0.0", "stable":false}},
+        {"loader":{"version":"2.0.0"}}
+    ]))?;
+    assert_eq!(recommended, None);
     Ok(())
 }
 
 pub fn loaders(web: &Web, loader: &str, mc: &str) -> Result<Vec<String>> {
+    Ok(loader_catalog(web, loader, mc)?.0)
+}
+
+pub(crate) fn loader_catalog(
+    web: &Web,
+    loader: &str,
+    mc: &str,
+) -> Result<(Vec<String>, Option<String>)> {
     segment(mc)?;
-    match loader {
-        "vanilla" => Ok(vec![mc.into()]),
+    let releases = match loader {
+        "vanilla" => return Ok((vec![mc.into()], None)),
         "fabric" | "quilt" => {
             let meta = if loader == "fabric" {
                 "https://meta.fabricmc.net/v2"
@@ -153,7 +229,7 @@ pub fn loaders(web: &Web, loader: &str, mc: &str) -> Result<Vec<String>> {
                 "https://meta.quiltmc.org/v3"
             };
             let data = web.json(&format!("{meta}/versions/loader/{mc}"))?;
-            loader_builds(&data)
+            return loader_builds(&data);
         }
         "forge" => parse_forge_versions(
             &web.text(
@@ -170,7 +246,12 @@ pub fn loaders(web: &Web, loader: &str, mc: &str) -> Result<Vec<String>> {
             mc,
         ),
         _ => bail!("Unknown loader"),
-    }
+    }?;
+    let stable = releases
+        .iter()
+        .find(|v| v.split('.').all(|n| n.parse::<u32>().is_ok()))
+        .cloned();
+    Ok((releases, stable))
 }
 
 mod metadata;
@@ -578,7 +659,23 @@ pub fn download_installer(web: &Web, rt: &Runtime, path: &Path, job: &Job) -> Re
 }
 
 pub fn run_java_tool(java: &Path, dir: &Path, args: &[String], job: &Job) -> Result<()> {
-    crate::process::run_installer(Command::new(java).current_dir(dir).args(args), job)
+    // Some loader processors leave compressed patch files in Java's temp
+    // directory. Scope those files to this tool and its child processes.
+    // The managed process is stopped before the directory is dropped.
+    job.check()?;
+    let scratch = Builder::new().prefix("core-loader-").tempdir()?;
+    let mut temp = std::ffi::OsString::from("-Djava.io.tmpdir=");
+    temp.push(scratch.path());
+    crate::process::run_installer(
+        Command::new(java)
+            .current_dir(dir)
+            .env("TMP", scratch.path())
+            .env("TEMP", scratch.path())
+            .env("TMPDIR", scratch.path())
+            .arg(temp)
+            .args(args),
+        job,
+    )
 }
 
 fn manifest_jar(
@@ -746,9 +843,9 @@ fn change_version(
     }
     backup::assert_world_idle(root)?;
     if create_restore_point {
-        job.report("Creating restore point...", 1, 100);
         backup::create(root, backup::Scope::Full, "before-version-change", job)?;
     }
+    job.check()?;
     job.report("Preparing server runtime", 0, 0);
     apply_server(root, web, server, runtime, false, review, job)
 }
@@ -788,6 +885,11 @@ fn apply_server(
     prepared.stage(&mut batch, root, job)?;
     next.stage(root, &mut batch)?;
     backup::assert_world_idle(root)?;
+    if review.is_some() {
+        // The Settings update can be cancelled until its reviewed changes
+        // are ready to publish. Forced shutdown still uses journal recovery.
+        job.begin_commit()?;
+    }
     batch.commit(job)?;
     finish_java(root, &java, job);
     Server::load(root)

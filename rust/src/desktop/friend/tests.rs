@@ -1,7 +1,7 @@
 use super::*;
 use crate::{management::Management, profile::Server};
 
-fn settle(app: &mut Desktop, condition: impl Fn(&Desktop) -> bool) {
+pub(super) fn settle(app: &mut Desktop, condition: impl Fn(&Desktop) -> bool) {
     let start = Instant::now();
     loop {
         app.dispatch();
@@ -109,7 +109,7 @@ fn a_stale_session_reconnects_silently_on_play_and_waits_on_settings_or_when_hid
     app.friend.last_status = Some(Instant::now() - Duration::from_secs(61));
     app.poll_client();
     settle(&mut app, |app| app.friend.session.is_none());
-    assert!(!app.friend.ready);
+    assert!(!app.friend.ready());
     let failed = app.friend.last_status;
     app.poll_client();
     assert_eq!(app.friend.last_status, failed);

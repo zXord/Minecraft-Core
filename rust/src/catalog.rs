@@ -8,6 +8,8 @@ use url::Url;
 
 #[cfg(test)]
 mod history_tests;
+mod requirements;
+pub(crate) use requirements::Requirements;
 mod versions;
 pub(crate) use versions::{pack_versions, shared_files};
 
@@ -85,6 +87,9 @@ pub struct Release {
     pub kind: String,
     pub id: String,
     pub project: String,
+    /// Local search result, distinct from a release label such as "v1.7".
+    #[serde(skip)]
+    pub project_title: String,
     pub number: String,
     pub name: String,
     pub channel: String,
@@ -107,10 +112,7 @@ use crate::{
 use anyhow::{Context, bail, ensure};
 use serde_json::json;
 use sha1::{Digest, Sha1};
-use std::{
-    collections::{HashSet, VecDeque},
-    fs::File,
-};
+use std::{collections::VecDeque, fs::File};
 
 const API: &str = "https://api.modrinth.com/v2";
 pub const PAGE_SIZE: usize = 20;
@@ -217,6 +219,7 @@ impl Release {
             kind: kind.into(),
             id: field(row, "id")?.into(),
             project: field(row, "project_id")?.into(),
+            project_title: String::new(),
             number: field(row, "version_number")?.into(),
             name: field(row, "name")?.into(),
             channel: row["version_type"].as_str().unwrap_or_default().into(),
@@ -448,7 +451,69 @@ pub fn dependencies(
     loader: &str,
     job: &Job,
 ) -> Result<Dependencies> {
-    dependencies_for(web, &[release], &[], installed, mc, loader, job)
+    dependencies_for(
+        web,
+        &[release],
+        &[],
+        Installed::Fixed(installed),
+        mc,
+        loader,
+        job,
+    )
+}
+
+/// Version switches and extra copies cannot change an existing dependency.
+/// An interactive file review may propose its exact replacement on that side.
+pub(crate) enum Installed<'a> {
+    Fixed(&'a [(String, String)]),
+    Review(&'a [(String, String)]),
+    WithPack(
+        &'a [(String, String)],
+        &'a mut dyn FnMut(&Release) -> Result<bool>,
+    ),
+}
+
+impl Installed<'_> {
+    /// A pack may contain a verified compatible release with no Modrinth
+    /// project record. Prefer it over the newest unpinned release. Exact
+    /// dependencies are checked against their one allowed candidate only.
+    fn select(&mut self, mut candidates: Vec<Release>) -> Result<Option<(Release, bool)>> {
+        if let Self::WithPack(_, included) = self {
+            for (i, release) in candidates.iter().enumerate() {
+                if included(release)? {
+                    return Ok(Some((candidates.swap_remove(i), true)));
+                }
+            }
+        }
+        Ok(candidates
+            .into_iter()
+            .next()
+            .map(|release| (release, false)))
+    }
+}
+
+impl Dependency {
+    /// Ignore absent and empty IDs. A version-only edge is valid, but it must
+    /// never authorize a replacement for a different project.
+    pub(crate) fn pin(&self) -> Option<&str> {
+        self.version_id.as_deref().filter(|id| !id.is_empty())
+    }
+    pub(crate) fn requires(&self, release: &Release) -> bool {
+        self.dependency_type == "required"
+            && self.pin() == Some(release.id.as_str())
+            && self
+                .project_id
+                .as_deref()
+                .is_none_or(|id| id.is_empty() || id == release.project)
+    }
+}
+
+pub(crate) fn release_label(release: &Release) -> &str {
+    if release.name.trim().is_empty() || release.name == release.number {
+        &release.file
+    } else {
+        &release.name
+    }
 }
 
 /// Resolve all roots for one destination together. Reuse a release from the
@@ -457,28 +522,49 @@ pub(crate) fn dependencies_for(
     web: &Web,
     roots: &[&Release],
     reviewed: &[Release],
-    installed: &[(String, String)],
+    mut existing: Installed<'_>,
     mc: &str,
     loader: &str,
     job: &Job,
 ) -> Result<Dependencies> {
+    let (installed, may_replace) = match &existing {
+        Installed::Fixed(items) => (*items, false),
+        Installed::Review(items) | Installed::WithPack(items, _) => (*items, true),
+    };
     let mut result = Dependencies::default();
     let mut queue = VecDeque::new();
     let mut selected = std::collections::HashMap::new();
+    let enqueue = |queue: &mut VecDeque<_>, file: &Release| {
+        let parent = std::sync::Arc::<str>::from(release_label(file));
+        for edge in &file.dependencies {
+            let entry = (parent.clone(), edge.clone());
+            if edge.dependency_type == "required" && edge.pin().is_some() {
+                queue.push_front(entry);
+            } else {
+                queue.push_back(entry);
+            }
+        }
+    };
     for root in roots {
-        selected.insert(root.project.clone(), root.id.clone());
-        queue.extend(root.dependencies.iter().cloned());
+        selected.insert(
+            root.project.clone(),
+            (root.id.clone(), release_label(root).to_owned()),
+        );
+        enqueue(&mut queue, root);
     }
-    let mut blocked = HashSet::new();
-    let mut blocked_versions = HashSet::new();
-    while let Some(dep) = queue.pop_front() {
+    // A requirement can be satisfied by an existing file early in the
+    // traversal. Keep it binding if a later branch asks to replace that file.
+    let mut pinned = std::collections::HashMap::new();
+    let mut blocked = std::collections::HashMap::new();
+    let mut blocked_versions = std::collections::HashMap::new();
+    while let Some((parent, dep)) = queue.pop_front() {
         job.check()?;
         ensure!(
             selected.len() <= 256 && queue.len() <= 4096,
             "Too many dependencies for this version"
         );
         let project = dep.project_id.as_deref().unwrap_or_default();
-        let exact = dep.version_id.as_deref().filter(|v| !v.is_empty());
+        let exact = dep.pin();
         match dep.dependency_type.as_str() {
             "optional" => {
                 result.optional.push(dep);
@@ -486,55 +572,77 @@ pub(crate) fn dependencies_for(
             }
             "incompatible" => {
                 if let Some(id) = exact {
-                    blocked_versions.insert(id.to_owned());
+                    blocked_versions.insert(id.to_owned(), parent);
                 } else if !project.is_empty() {
-                    blocked.insert(project.to_owned());
+                    blocked.insert(project.to_owned(), parent);
                 }
                 continue;
             }
             "required" => {}
             _ => continue,
         }
-        // Some Modrinth edges only provide a version. Reuse the installed
-        // version when possible and check its project after resolution too.
-        let version = |project: &str| {
-            installed
-                .iter()
-                .find(|(id, _)| id == project)
-                .map(|(_, v)| v)
-                .or_else(|| selected.get(project))
+        // Already planned releases take precedence over the old inventory.
+        // Two incompatible requests must never silently override each other.
+        let mut satisfied = |project: &str, conflicts: &mut Vec<String>| {
+            if let Some(required) = exact {
+                let (id, owner) = pinned
+                    .entry(project.to_owned())
+                    .or_insert_with(|| (required.to_owned(), parent.clone()));
+                if id != required {
+                    conflicts.push(format!("{parent} and {owner} need different versions of the same dependency. Choose compatible releases."));
+                    return true;
+                }
+            }
+            if let Some((id, title)) = selected.get(project) {
+                if exact.is_some_and(|required| required != id) {
+                    conflicts.push(format!("{parent} needs a different version of {title}. Review these mods separately."));
+                }
+                return true;
+            }
+            if let Some((_, id)) = installed.iter().find(|(p, _)| p == project) {
+                if exact.is_none_or(|required| required == id) {
+                    return true;
+                }
+                if !may_replace {
+                    conflicts.push(format!(
+                        "{parent} needs a different dependency version. Review it in Mods first."
+                    ));
+                    return true;
+                }
+            }
+            false
         };
         if project.is_empty() {
             let id = exact.context("Missing dependency project or version")?;
-            if installed.iter().any(|(_, v)| v == id) || selected.values().any(|v| v == id) {
+            if selected.values().any(|(v, _)| v == id) {
                 continue;
             }
-        } else if let Some(id) = version(project) {
-            if let Some(required) = exact.filter(|v| *v != id) {
-                result
-                    .conflicts
-                    .push(format!("{project} requires version {required}"));
+            if let Some((project, _)) = installed.iter().find(|(_, v)| v == id)
+                && satisfied(project, &mut result.conflicts)
+            {
+                continue;
             }
+        } else if satisfied(project, &mut result.conflicts) {
             continue;
         }
         job.report(
-            format!("Checking {project}"),
+            format!("Checking requirements for {parent}"),
             result.required.len() as u64,
             0,
         );
-        let next = if let Some(known) = reviewed
+        let choices = if let Some(known) = reviewed
             .iter()
-            .find(|r| exact.map_or(r.project == project, |id| id == r.id))
+            .find(|r| exact.map_or(!may_replace && r.project == project, |id| id == r.id))
         {
-            known.clone()
+            vec![known.clone()]
         } else if let Some(id) = exact {
-            by_id(web, id, "mod")?
+            vec![by_id(web, id, "mod")?]
         } else {
             versions(web, project, "mod", mc, loader)?
-                .into_iter()
-                .next()
-                .with_context(|| format!("No compatible version of {project}"))?
         };
+        let (next, included) = existing.select(choices)?.with_context(|| {
+            format!("A dependency of {parent} has no compatible version for {mc} {loader}.")
+        })?;
         ensure!(
             next.supports(mc, loader)
                 && (project.is_empty() || project == next.project)
@@ -542,19 +650,32 @@ pub(crate) fn dependencies_for(
             "Incompatible dependency {}",
             next.name
         );
-        if project.is_empty() && version(&next.project).is_some() {
-            result
-                .conflicts
-                .push(format!("{} requires version {}", next.project, next.id));
+        if project.is_empty() && satisfied(&next.project, &mut result.conflicts) {
             continue;
         }
-        selected.insert(next.project.clone(), next.id.clone());
-        queue.extend(next.dependencies.iter().cloned());
-        result.required.push(next);
+        selected.insert(
+            next.project.clone(),
+            (next.id.clone(), release_label(&next).to_owned()),
+        );
+        if !included {
+            enqueue(&mut queue, &next);
+            result.required.push(next);
+        }
     }
-    for (project, version) in selected.iter().chain(installed.iter().map(|(p, v)| (p, v))) {
-        if blocked.contains(project) || blocked_versions.contains(version) {
-            result.conflicts.push(project.clone());
+    // A version being replaced is no longer part of the final selection.
+    for (project, version, name) in selected.iter().map(|(p, (v, n))| (p, v, n.as_str())).chain(
+        installed
+            .iter()
+            .filter(|(p, _)| !selected.contains_key(p))
+            .map(|(p, v)| (p, v, "an installed mod")),
+    ) {
+        if let Some(parent) = blocked
+            .get(project)
+            .or_else(|| blocked_versions.get(version))
+        {
+            result.conflicts.push(format!(
+                "{parent} is incompatible with {name}. Choose a different version."
+            ));
         }
     }
     Ok(result)

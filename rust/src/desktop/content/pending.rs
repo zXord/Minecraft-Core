@@ -21,15 +21,97 @@ struct Report {
     offers: Vec<(Item, Release)>,
 }
 
+type CatalogScan = (Vec<Location>, Scan<(Location, Result<Report>)>);
+
 #[derive(Default)]
 pub(in crate::desktop) struct Pending {
-    scan: Option<(Location, Scan<Report>)>,
+    scan: Option<CatalogScan>,
     checked: HashMap<Location, Instant>,
     reports: HashMap<Location, Report>,
-    count: usize,
+}
+
+// Several profiles may point to the same Minecraft version. A report
+// still belongs to one exact instance and folder, including its loader.
+#[derive(PartialEq, Eq)]
+struct Key {
+    instance: String,
+    path: PathBuf,
+    managed: bool,
+    minecraft: Option<String>,
+    loader: Option<String>,
+    build: Option<String>,
+}
+
+impl Key {
+    fn for_server(item: &Instance, view: &server::ServerView) -> Self {
+        Self {
+            instance: item.id.clone(),
+            path: item.path.clone(),
+            managed: view.managed,
+            minecraft: view.config.version.clone(),
+            loader: view.config.loader.clone(),
+            build: view.config.loader_version.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::desktop) struct Recent(std::collections::VecDeque<(Key, Pending)>);
+
+impl Desktop {
+    pub(in crate::desktop) fn park_server_checks(&mut self) {
+        let Some(old) = self.instance.as_ref().filter(|v| v.kind == Kind::Server) else {
+            return;
+        };
+        let key = Key::for_server(old, &self.server);
+        let mut pending = std::mem::take(&mut self.server.pending);
+        let next = self.profile.data.selected();
+        // A reader may continue only if the user reselected the same server.
+        if !next.is_some_and(|v| v.id == old.id && v.path == old.path && v.kind == Kind::Server) {
+            pending.scan = None;
+        }
+        let recent = &mut self.recent_checks.0;
+        recent.retain(|(k, _)| {
+            k.instance != old.id
+                && self
+                    .profile
+                    .data
+                    .instances
+                    .iter()
+                    .any(|item| item.id == k.instance)
+        });
+        if !pending.checked.is_empty() || pending.scan.is_some() {
+            recent.push_front((key, pending));
+            recent.truncate(4);
+        }
+    }
+
+    pub(in crate::desktop) fn restore_server_checks(&mut self) {
+        let Some(item) = self.instance.as_ref().filter(|v| v.kind == Kind::Server) else {
+            return;
+        };
+        let key = Key::for_server(item, &self.server);
+        let recent = &mut self.recent_checks.0;
+        if let Some(index) = recent.iter().position(|(k, _)| k.instance == key.instance)
+            && let Some((old, mut pending)) = recent.remove(index)
+            && old == key
+            && self.recovery.is_none()
+            && !item.blocked
+            && self.auto_updates()
+        {
+            pending.checked.retain(|_, t| t.elapsed() < INTERVAL);
+            pending
+                .reports
+                .retain(|loc, _| pending.checked.contains_key(loc));
+            self.server.pending = pending;
+        }
+    }
 }
 
 impl Listing {
+    pub(super) fn same_update_input(&self, incoming: &Self) -> bool {
+        matches!((self.input(), incoming.input()), (Ok(before), Ok(after)) if before == after)
+    }
     pub(super) fn server(root: &Root, location: Location, job: &Job) -> Result<Self> {
         let mut data = Self::local(root, Kind::Server, location, job)?;
         if location == Location::Mods {
@@ -74,12 +156,11 @@ impl Listing {
             } else {
                 ""
             };
-            let projects = mods::rows::project_rows(&self.items);
-            if !projects.is_empty() {
+            if !self.items.is_empty() {
                 offers = mods::updates(
                     root,
                     &hub.web,
-                    &projects,
+                    &self.items,
                     &rt.minecraft_version,
                     loader,
                     job,
@@ -92,16 +173,15 @@ impl Listing {
 
 impl Pending {
     pub(in crate::desktop) fn count(&self) -> usize {
-        self.count
-    }
-    fn recount(&mut self) {
-        self.count = self
-            .reports
+        self.reports
             .values()
-            .flat_map(|r| &r.offers)
-            .map(|(item, _)| item.file.to_lowercase())
-            .collect::<BTreeSet<_>>()
-            .len();
+            .map(|report| report.offers.len())
+            .sum()
+    }
+    // Catalog offers already group identical copies on both sides. A
+    // resource pack and shader may legitimately share the same file name.
+    pub(super) fn count_for(&self, loc: Location) -> usize {
+        self.reports.get(&loc).map_or(0, |r| r.offers.len())
     }
     pub(in crate::desktop) fn stop(&self) {
         if let Some((_, scan)) = &self.scan {
@@ -112,8 +192,13 @@ impl Pending {
         self.scan = None;
         self.checked.clear();
     }
+    pub(super) fn progress(&self) -> Option<crate::job::Progress> {
+        self.scan.as_ref().map(|(_, scan)| scan.job.progress())
+    }
     pub(super) fn checking(&self, location: Location) -> bool {
-        self.scan.as_ref().is_some_and(|(loc, _)| *loc == location)
+        self.scan
+            .as_ref()
+            .is_some_and(|(locations, _)| locations.contains(&location))
     }
     pub(super) fn cancel(&mut self, location: Location) {
         if self.checking(location) {
@@ -124,32 +209,115 @@ impl Pending {
         self.cancel(location);
         self.reports.remove(&location);
         self.checked.remove(&location);
-        self.recount();
     }
     fn put(&mut self, location: Location, report: Report) {
         self.cancel(location);
         self.checked.insert(location, Instant::now());
         self.reports.insert(location, report);
-        self.recount();
+    }
+    fn due(&self, location: Location, managed: bool) -> bool {
+        !(managed && location == Location::Mods)
+            && self
+                .checked
+                .get(&location)
+                .is_none_or(|at| at.elapsed() >= INTERVAL)
     }
     fn next(&self, preferred: Option<Location>, managed: bool) -> Option<Location> {
-        preferred.into_iter().chain(LOCATIONS).find(|loc| {
-            !(managed && *loc == Location::Mods)
-                && self
-                    .checked
-                    .get(loc)
-                    .is_none_or(|at| at.elapsed() >= INTERVAL)
-        })
+        preferred
+            .into_iter()
+            .chain(LOCATIONS)
+            .find(|&loc| self.due(loc, managed))
     }
 }
 
 impl Desktop {
+    /// An accepted update already has a verified receipt. Patch only that
+    /// server's open listing. A changed row loses its offer on both sides,
+    /// while unrelated offers keep the original 30-minute check deadline.
+    pub(super) fn apply_server_updates(&mut self, changes: Vec<mods::FileChange>) -> Result<bool> {
+        if self.kind() != Some(Kind::Server)
+            || self.page != Page::Mods
+            || !self.content.checked
+            || !matches!(self.content.mode, Mode::Installed | Mode::Updates)
+            || self.content.updates.is_none()
+            || changes.is_empty()
+        {
+            return Ok(false);
+        }
+        let loc = self.content.location;
+        let Some(report) = self.server.pending.reports.get(&loc) else {
+            return Ok(false);
+        };
+        let Some(checked) = self.server.pending.checked.get(&loc).copied() else {
+            return Ok(false);
+        };
+        let data = &mut self.content.data;
+        if report.input != data.input()? {
+            return Ok(false);
+        }
+        let mut remove = BTreeSet::new();
+        let mut affected = BTreeSet::new();
+        for change in &changes {
+            let new = &change.installed;
+            if new.location.kind() != loc.kind() {
+                return Ok(false);
+            }
+            if let Some(old) = &change.previous {
+                let Some(i) = data.items.iter().position(|item| {
+                    old.location == item.location
+                        && same_entry(old, item)
+                        && old.project_id == item.project_id
+                        && old.version_id == item.version_id
+                }) else {
+                    return Ok(false);
+                };
+                remove.insert(i);
+                affected.insert(mods::rows::key(old));
+            }
+            affected.insert(mods::rows::key(new));
+        }
+        for i in remove.into_iter().rev() {
+            data.items.swap_remove(i);
+        }
+        data.items
+            .extend(changes.into_iter().map(|change| change.installed));
+        data.items.sort_by_cached_key(|v| v.name.to_lowercase());
+        data.index.take();
+        data.issues = mods::issues(
+            &data.items,
+            data.rt.as_ref().map_or("", |r| r.loader_family.as_str()),
+        );
+        if !self.server.config.allow_server_downloads && !data.managed {
+            data.unmatched = mods::unmatched_shared_file_indices(&data.items).collect();
+            data.show_unmatched &= !data.unmatched.is_empty();
+        }
+        self.content.inspection = None;
+        self.content.changelog = None;
+        self.content.selected.retain(|key| !affected.contains(key));
+        self.content.expanded.retain(|key| !affected.contains(key));
+        self.content
+            .suggestions
+            .retain(|key, _| !affected.contains(key));
+        if let Some(offers) = &mut self.content.updates {
+            offers.retain(|(item, _)| !affected.contains(&mods::rows::key(item)));
+        }
+        self.remember_updates()?;
+        self.server.pending.checked.insert(loc, checked);
+        Ok(true)
+    }
+
     pub(super) fn remember_updates(&mut self) -> Result<()> {
-        if self.kind() == Some(Kind::Server)
+        let server = self.kind() == Some(Kind::Server);
+        if (server || self.friend.managed || self.content.location != Location::Mods)
             && let Some(offers) = &self.content.updates
         {
             let input = self.content.data.input()?;
-            self.server.pending.put(
+            let cache = if server {
+                &mut self.server.pending
+            } else {
+                &mut self.friend.asset_updates
+            };
+            cache.put(
                 self.content.location,
                 Report {
                     input,
@@ -164,12 +332,34 @@ impl Desktop {
     /// before offering an update from a different view of the same server.
     pub(super) fn adopt_updates(&mut self) -> Result<()> {
         let loc = self.content.location;
-        if let Some(report) = self.server.pending.reports.get(&loc) {
+        let server = self.kind() == Some(Kind::Server);
+        if !server && !self.friend.managed && loc == Location::Mods {
+            return Ok(());
+        }
+        let cache = if server {
+            &mut self.server.pending
+        } else {
+            &mut self.friend.asset_updates
+        };
+        if !server
+            && cache
+                .checked
+                .get(&loc)
+                .is_some_and(|t| t.elapsed() >= INTERVAL)
+        {
+            cache.forget(loc);
+            self.content.checked_at = None;
+            self.content.updates = None;
+        }
+        if let Some(report) = cache.reports.get(&loc) {
             if report.input == self.content.data.input()? {
                 self.content.updates = Some(report.offers.clone());
+                self.content.checked_at = cache.checked.get(&loc).copied();
             } else {
                 self.content.updates = None;
-                self.server.pending.forget(loc);
+                self.content.checked_at = None;
+                self.content.update_scan = None;
+                cache.forget(loc);
             }
         }
         Ok(())
@@ -187,16 +377,29 @@ impl Desktop {
         }
         let visible =
             (self.page == Page::Mods && self.content.checked).then_some(self.content.location);
-        if let Some((location, scan)) = &self.server.pending.scan {
-            let location = *location;
-            let result = match scan.result.try_recv() {
-                Ok(out) => out,
+        // Publish each category as soon as it is ready, even if the rest of
+        // the background scan is still running.
+        while let Some((waiting, scan)) = &mut self.server.pending.scan {
+            let (location, result) = match scan.result.try_recv() {
+                Ok(Ok(row)) => row,
                 Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Err(anyhow::anyhow!("Update check stopped"))
+                failed => {
+                    for loc in std::mem::take(waiting) {
+                        self.server.pending.checked.insert(loc, Instant::now());
+                    }
+                    self.server.pending.scan = None;
+                    let message = match failed {
+                        Ok(Err(error)) => error.to_string(),
+                        _ => "Update check stopped".into(),
+                    };
+                    self.record(&message, crate::diagnostics::Level::Debug);
+                    break;
                 }
             };
-            self.server.pending.scan = None;
+            waiting.retain(|loc| *loc != location);
+            if waiting.is_empty() {
+                self.server.pending.scan = None;
+            }
             match result {
                 Ok(report) => {
                     self.server.pending.put(location, report);
@@ -206,11 +409,22 @@ impl Desktop {
                         self.record(&e.to_string(), crate::diagnostics::Level::Debug);
                     }
                 }
-                Err(e) => self.record(&e.to_string(), crate::diagnostics::Level::Debug),
+                Err(e) => {
+                    self.server.pending.checked.insert(location, Instant::now());
+                    self.record(&e.to_string(), crate::diagnostics::Level::Debug);
+                }
             }
         }
-        let Some(location) = self.server.pending.next(visible, self.server.managed) else {
-            if let Some(time) = self.server.pending.checked.values().min() {
+        let Some(first) = self.server.pending.next(visible, self.server.managed) else {
+            if let Some(time) = self
+                .server
+                .pending
+                .checked
+                .iter()
+                .filter(|(loc, _)| !self.server.managed || **loc != Location::Mods)
+                .map(|(_, time)| time)
+                .min()
+            {
                 self.ctx
                     .request_repaint_after(INTERVAL.saturating_sub(time.elapsed()));
             }
@@ -219,19 +433,24 @@ impl Desktop {
         let Some(instance) = self.instance.clone() else {
             return;
         };
+        let mut due = vec![first];
+        due.extend(
+            LOCATIONS
+                .into_iter()
+                .filter(|&loc| loc != first && self.server.pending.due(loc, self.server.managed)),
+        );
         let job = Job::default();
         let hub = self.hub.for_job(&job);
         let (tx, rx) = mpsc::channel();
-        self.server.pending.checked.insert(location, Instant::now());
         self.server.pending.scan = Some((
-            location,
+            due.clone(),
             Scan {
                 job: job.clone(),
                 result: rx,
             },
         ));
         let repaint = self.repaint.clone();
-        let current = (visible == Some(location)).then(|| Listing {
+        let mut current = (visible == Some(first)).then(|| Listing {
             items: self.content.data.items.clone(),
             rt: self.content.data.rt.clone(),
             managed: self.content.data.managed,
@@ -239,19 +458,133 @@ impl Desktop {
             ..Default::default()
         });
         std::thread::spawn(move || {
-            let result = (|| {
-                let root = instance.root()?;
-                job.check()?;
-                let listing = match current {
-                    Some(data) => data,
-                    None => Listing::server(&root, location, &job)?,
+            // Inventory first, then one meter across all due project lookups.
+            // Reuse both the visible inventory and the inventories read here.
+            let root = match instance.root() {
+                Ok(root) => root,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    repaint.request_repaint();
+                    return;
+                }
+            };
+            let mut batches = vec![];
+            let mut total = 0;
+            for location in due {
+                if job.check().is_err() {
+                    return;
+                }
+                let listing = match current.take() {
+                    Some(data) => Ok(data),
+                    None => Listing::server(&root, location, &job),
                 };
-                listing.scan(location, &root, &hub, &job)
-            })();
-            if tx.send(result).is_ok() {
+                let offset = total;
+                if let Ok(data) = &listing
+                    && data.rt.is_some()
+                    && !(data.managed && location == Location::Mods)
+                {
+                    total += mods::project_count(&data.items);
+                }
+                batches.push((location, listing, offset));
+            }
+            for (location, listing, offset) in batches {
+                if job.check().is_err() {
+                    return;
+                }
+                let part = job.catalog_range(offset, total);
+                let report = listing.and_then(|data| data.scan(location, &root, &hub, &part));
+                if tx.send(Ok((location, report))).is_err() {
+                    return;
+                }
                 repaint.request_repaint();
             }
         });
+    }
+}
+
+#[cfg(test)]
+impl Desktop {
+    pub(in crate::desktop) fn fixture_tab_totals(&mut self, resources: usize) -> Result<()> {
+        self.fixture_mods("mods-managed")?;
+        let example = self
+            .content
+            .data
+            .items
+            .first()
+            .context("No test content")?
+            .clone();
+        for (loc, count) in [(Location::Shaders, 2), (Location::Resources, resources)] {
+            self.server.pending.put(
+                loc,
+                Report {
+                    input: Listing::default().input()?,
+                    offers: vec![(example.clone(), Release::default()); count],
+                },
+            );
+        }
+        Ok(())
+    }
+    pub(in crate::desktop) fn fixture_content_check(&mut self, catalog: bool) {
+        let job = Job::default();
+        if catalog {
+            job.catalog_step("Checking mod updates".into(), 268, 400);
+        }
+        let (_, rx) = mpsc::channel();
+        self.server.pending.scan = Some((LOCATIONS.to_vec(), Scan { job, result: rx }));
+    }
+
+    pub(in crate::desktop) fn fixture_server_updates(&mut self) -> Result<()> {
+        let update = mods::fixtures::cached(&self.hub.profile)?;
+        self.content.updates = Some(
+            self.content
+                .project_rows()
+                .into_iter()
+                .map(|row| {
+                    let mut next = update.clone();
+                    next.project = row.project_id.clone();
+                    next.file = format!("{}-2.jar", row.project_id);
+                    (row, next)
+                })
+                .collect(),
+        );
+        self.content.filter = "jar".into();
+        self.remember_updates()
+    }
+    pub(in crate::desktop) fn assert_remaining_server_updates(&self, n: usize) {
+        assert_eq!(self.server.pending.count(), n);
+        assert_eq!(self.content.updates.as_ref().map(Vec::len), Some(n));
+        assert!(self.content.checked);
+        assert_eq!(self.content.filter, "jar");
+        assert_ne!(
+            self.server.pending.next(Some(Location::Mods), false),
+            Some(Location::Mods)
+        );
+        assert!(!self.server.pending.checking(Location::Mods));
+    }
+    pub(in crate::desktop) fn fixture_host_releases(
+        &mut self,
+        releases: Vec<Release>,
+    ) -> Result<()> {
+        let rows = self.content.project_rows();
+        let mut updates = vec![];
+        for file in releases {
+            let row = rows
+                .iter()
+                .find(|v| v.project_id == file.project)
+                .context("Missing temporary mod")?;
+            updates.push((row.clone(), file));
+        }
+        self.content.filter = "jar".into();
+        self.content.updates = Some(updates);
+        self.remember_updates()
+    }
+    pub(in crate::desktop) fn verify_host_receipt(&self) -> Result<()> {
+        let listed = Listing::server(&self.root()?, Location::Mods, &Job::default())?;
+        ensure!(
+            listed.input()? == self.content.data.input()?,
+            "Fresh scan disagrees with the update"
+        );
+        Ok(())
     }
 }
 
@@ -274,6 +607,101 @@ mod tests {
             p.edit(|data| data.register(instance))?;
         }
         Desktop::with_profile(p, &Context::default())
+    }
+
+    #[test]
+    fn identically_named_shader_and_resource_are_two_independent_updates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Root::open(dir.path())?;
+        let mut app = app(&root)?;
+        let host = app.root()?;
+        for loc in [Location::Shaders, Location::Resources] {
+            let folder = Store::new(&host, Kind::Server);
+            fs::write(
+                host.dir(&format!("client/{}", loc.folder()))?
+                    .child("extra.zip")?,
+                b"pack",
+            )?;
+            let installed = folder
+                .list(loc, &Job::default())?
+                .pop()
+                .context("Missing test pack")?;
+            app.content.location = loc;
+            app.content.data = Listing::server(&host, loc, &Job::default())?;
+            app.content.updates = Some(vec![(installed, Release::default())]);
+            app.remember_updates()?;
+        }
+        assert_eq!(app.server.pending.count(), 2);
+        app.server.pending.forget(Location::Shaders);
+        assert_eq!(app.server.pending.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn client_pack_badges_survive_navigation_but_revalidate_changed_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = Root::open(tmp.path())?;
+        let game = base.dir("game")?;
+        let mut app = app(&base)?;
+        app.register(Instance::new(Kind::Client, "Client", game.path())?)?;
+        let loc = Location::Shaders;
+        let path = game.dir(loc.folder())?.child("sample.zip")?;
+        fs::write(&path, b"first")?;
+        app.content.location = loc;
+        app.content.data = Listing::local(&game, Kind::Client, loc, &Job::default())?;
+        let sample = app
+            .content
+            .data
+            .items
+            .first()
+            .context("Missing test shader")?
+            .clone();
+        app.content.updates = Some(vec![(sample, Release::default())]);
+        app.remember_updates()?;
+        app.content = Default::default();
+        assert_eq!(app.client_update_count(), 1);
+        app.content.location = loc;
+        app.content.data = Listing::local(&game, Kind::Client, loc, &Job::default())?;
+        app.adopt_updates()?;
+        assert_eq!(app.content.updates.as_deref().map(<[_]>::len), Some(1));
+        fs::write(path, b"new shader")?;
+        app.content.data = Listing::local(&game, Kind::Client, loc, &Job::default())?;
+        app.adopt_updates()?;
+        assert_eq!(app.client_update_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn checking_badge_follows_catalog_ranges_and_never_counts_local_reads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Root::open(dir.path())?;
+        let mut app = app(&root)?;
+        let job = Job::default();
+        let (_tx, rx) = mpsc::channel();
+        app.server.pending.scan = Some((
+            LOCATIONS.to_vec(),
+            Scan {
+                job: job.clone(),
+                result: rx,
+            },
+        ));
+        let value = |app: &Desktop| app.content_progress().unwrap().catalog_percent();
+        job.report("Reading files", 6, 10);
+        assert_eq!(value(&app), None);
+        let mods = job.catalog_range(0, 10);
+        mods.catalog_step("Reading".into(), 0, 7);
+        assert_eq!(value(&app), Some(0));
+        mods.catalog_step("Done".into(), 7, 7);
+        assert_eq!(value(&app), Some(70));
+        let packs = job.catalog_range(7, 10);
+        packs.catalog_step("Checking packs".into(), 2, 3);
+        assert_eq!(value(&app), Some(90));
+        packs.catalog_step("Done".into(), 3, 3);
+        assert_eq!(value(&app), Some(100));
+        app.save_auto_updates(false)?;
+        assert!(app.content_progress().is_none());
+        assert!(packs.check().is_err());
+        Ok(())
     }
 
     #[test]
@@ -324,6 +752,76 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_returns_reuse_recent_results_until_content_or_target_changes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = Root::open(tmp.path())?;
+        let mut app = app(&base)?;
+        let first = app.id();
+        let other = app
+            .profile
+            .data
+            .instances
+            .iter()
+            .find(|i| i.id != first)
+            .unwrap()
+            .id
+            .clone();
+        let now = Instant::now();
+        for loc in LOCATIONS {
+            let input = Listing::server(&app.root()?, loc, &Job::default())?.input()?;
+            app.server.pending.put(
+                loc,
+                Report {
+                    input,
+                    offers: Vec::new(),
+                },
+            );
+            app.server.pending.checked.insert(loc, now);
+        }
+        for _ in 0..8 {
+            app.go(Page::Settings);
+            app.go(Page::Dashboard);
+            app.poll_server_updates();
+            ensure!(app.server.pending.scan.is_none());
+            ensure!(app.server.pending.checked.get(&Location::Mods) == Some(&now));
+        }
+        let root = app.root()?;
+        let mut config = Server::load(&root)?;
+        config.port = 25578;
+        config.save(&root)?;
+        app.go(Page::Dashboard);
+        ensure!(
+            app.server.pending.checked.get(&Location::Mods) == Some(&now),
+            "A port change discarded the catalog"
+        );
+        app.select(&first)?;
+        ensure!(
+            app.server.pending.checked.get(&Location::Mods) == Some(&now),
+            "Reselecting the same server restarted the check"
+        );
+        app.select(&other)?;
+        ensure!(app.server.pending.checked.is_empty());
+        app.select(&first)?;
+        app.poll_server_updates();
+        ensure!(
+            app.server.pending.scan.is_none()
+                && app.server.pending.checked.get(&Location::Mods) == Some(&now)
+        );
+        fs::write(root.dir("mods")?.child("added.jar")?, b"custom")?;
+        app.content.location = Location::Mods;
+        app.content.data = Listing::server(&root, Location::Mods, &Job::default())?;
+        app.adopt_updates()?;
+        ensure!(!app.server.pending.checked.contains_key(&Location::Mods));
+        ensure!(app.server.pending.checked.get(&Location::Shaders) == Some(&now));
+        let mut config = Server::load(&root)?;
+        config.version = Some("1.21.2".into());
+        config.save(&root)?;
+        app.go(Page::Dashboard);
+        ensure!(app.server.pending.checked.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn redraw_reuses_the_grouping_until_the_listing_is_replaced() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = Root::open(dir.path())?;
@@ -351,6 +849,58 @@ mod tests {
         assert_eq!(changed.len(), 2);
         assert!(changed.iter().any(|r| r.key == original && r.category == 1));
         assert!(changed.iter().any(|r| r.key != original && r.category == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn single_update_in_a_library_of_400_preserves_the_other_399_and_the_scan_deadline()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Root::open(dir.path())?;
+        let mut app = app(&root)?;
+        let host = app.root()?;
+        mods::fixtures::seed(&host, "sample.jar", "sample")?;
+        app.page = Page::Mods;
+        app.content.location = Location::Mods;
+        app.content.mode = Mode::Updates;
+        app.content.checked = true;
+        app.content.data = Listing::server(&host, Location::Mods, &Job::default())?;
+        let sample = app.content.data.items.pop().unwrap();
+        app.content.data.items = (0..400)
+            .map(|n| Item {
+                file: format!("sample-{n}.jar"),
+                project_id: format!("example-{n}"),
+                ..sample.clone()
+            })
+            .collect();
+        app.fixture_server_updates()?;
+        let then = Instant::now() - Duration::from_secs(450);
+        app.server.pending.checked.insert(Location::Mods, then);
+        let old = app.content.data.items[341].clone();
+        let new = Item {
+            version_id: "new".into(),
+            file: "updated.jar".into(),
+            ..old.clone()
+        };
+        let start = Instant::now();
+        assert!(app.apply_server_updates(vec![mods::FileChange {
+            previous: Some(old),
+            installed: new
+        }])?);
+        eprintln!("Apply one of 400 offers in memory: {:?}", start.elapsed());
+        app.assert_remaining_server_updates(399);
+        assert_eq!(app.server.pending.checked[&Location::Mods], then);
+        assert_eq!(app.content.rows().len(), 400);
+        app.content.updates = None;
+        app.adopt_updates()?;
+        app.assert_remaining_server_updates(399);
+        assert!(
+            app.content
+                .updates
+                .unwrap()
+                .iter()
+                .all(|(item, _)| item.project_id != "example-341")
+        );
         Ok(())
     }
 

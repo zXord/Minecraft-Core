@@ -6,6 +6,96 @@ fn panel(ui: &Ui, rect: Rect) {
 }
 
 impl Desktop {
+    pub(in crate::desktop) fn review_client_location(
+        &mut self,
+        parent: std::path::PathBuf,
+    ) -> Result<()> {
+        use crate::profile::relocation::Review;
+        let id = self.selected()?.id.clone();
+        self.run(
+            "Checking new location",
+            move |hub, _| Review::inspect(&hub, &id, &parent),
+            |app, plan| {
+                app.confirm_client_move(
+                    plan.source().to_owned(),
+                    plan.destination().to_owned(),
+                    plan.across_drives(),
+                    move |app| app.move_client(plan),
+                );
+                Ok(())
+            },
+        );
+        Ok(())
+    }
+
+    pub(in crate::desktop) fn confirm_client_move(
+        &mut self,
+        source: std::path::PathBuf,
+        target: std::path::PathBuf,
+        cross_drive: bool,
+        action: impl FnOnce(&mut Self) -> Result<()> + Send + 'static,
+    ) {
+        let detail = if cross_drive {
+            "Core will verify the copy on the new drive before removing the originals."
+        } else {
+            "All versions, saves, mods and settings will move together."
+        };
+        let message = format!(
+            "From\n{}\n\nTo\n{}\n\n{detail}",
+            source.display(),
+            target.display()
+        );
+        self.confirm(
+            Confirmation::Standard,
+            "Move the entire profile?",
+            message,
+            "Move folder",
+            action,
+        );
+    }
+
+    fn move_client(&mut self, plan: crate::profile::relocation::Review) -> Result<()> {
+        self.stop_mod_check();
+        self.reset_client_checks();
+        let previous = plan.source().to_owned();
+        self.run(
+            "Moving profile folder",
+            move |hub, job| plan.prepare(&hub, &job),
+            move |app, ready| {
+                let Some(cleanup) = ready.publish(&app.hub, &mut app.profile)? else {
+                    return app.finish_client_move(Ok(()));
+                };
+                app.instance = app.profile.data.selected().cloned();
+                app.run(
+                    "Finishing folder move",
+                    move |hub, job| Ok(cleanup.finish(&hub, &job)),
+                    move |app, result| {
+                        app.finish_client_move(result.with_context(|| {
+                            format!(
+                                "The new folder is active. Some files may remain in {}.",
+                                previous.display()
+                            )
+                        }))
+                    },
+                );
+                Ok(())
+            },
+        );
+        Ok(())
+    }
+
+    fn finish_client_move(&mut self, result: Result<()>) -> Result<()> {
+        // Rebuild the session and all caches with the new root. Keeping the old
+        // transport would leave later invite refreshes pointing at the old path.
+        self.preferences.size = None;
+        self.reload();
+        self.page = Page::Settings;
+        self.profile_tab = ProfileTab::Files;
+        result?;
+        self.notify("Profile folder moved.");
+        Ok(())
+    }
+
     pub(super) fn friend_settings(&mut self, ui: &mut Ui, item: &Instance) -> Result<()> {
         let enabled = !self.busy() && !self.hub.active(&item.id);
         if self.profile_tab == ProfileTab::Versions && item.is_standalone() {
@@ -52,8 +142,13 @@ impl Desktop {
                 self.account_settings(ui, item, enabled && !self.busy())?;
             }
             ProfileTab::Files => {
+                let gap = if ui.ctx().content_rect().height() < 640. {
+                    8.
+                } else {
+                    12.
+                };
                 self.instance_folder(ui, item);
-                row(ui, 12.);
+                row(ui, gap);
                 if item.is_standalone()
                     && self.friend.config.personal_pack.is_none()
                     && self.game_version_entry(ui, item, enabled)?
@@ -98,7 +193,7 @@ impl Desktop {
                 } else {
                     self.management_actions(ui, enabled)?;
                     if !item.is_standalone() {
-                        row(ui, 12.);
+                        row(ui, gap);
                         self.download_preferences(ui, enabled && !self.busy())?;
                     }
                 }
@@ -162,6 +257,18 @@ impl Desktop {
             enabled,
         ) {
             self.sign_in();
+        }
+        if !signed
+            && self.friend.retry_saved
+            && pack_button(
+                ui,
+                at(login.right() + 12., login.top(), 167., 42.),
+                "Retry saved login",
+                false,
+                enabled,
+            )
+        {
+            self.refresh_saved_login();
         }
         if signed
             && pack_button(
@@ -243,12 +350,13 @@ impl Desktop {
     fn management_actions(&mut self, ui: &mut Ui, enabled: bool) -> Result<()> {
         if !self.standalone() && (self.friend.matching() || self.friend.session.is_none()) {
             let connected = self.friend.session.is_some();
-            let r = row(ui, 94.);
+            let compact = ui.ctx().content_rect().height() < 640.;
+            let r = row(ui, if compact { 76. } else { 94. });
             panel(ui, r);
             let x = r.left() + 17.;
             left(
                 ui,
-                pos2(x, r.top() + 27.),
+                pos2(x, r.center().y - if compact { 15. } else { 20. }),
                 if connected {
                     "Managed by your server"
                 } else {
@@ -257,23 +365,26 @@ impl Desktop {
                 bold(18.),
                 WHITE,
             );
-            left(
-                ui,
-                pos2(x, r.top() + 61.),
-                if connected {
-                    "Check or repair the shared pack in Content."
-                } else {
-                    "Connect before checking or repairing files."
-                },
-                regular(15.),
-                DIM,
-            );
+            let hint = if !connected {
+                "Connect before checking or repairing files.".into()
+            } else if let Some(version) = self.friend.info["clientModpack"]["serverVersion"]
+                .as_str()
+                .filter(|v| !v.trim().is_empty())
+            {
+                format!("Paired pack {version}  ·  Check or repair in Modpack.")
+            } else {
+                "Check or repair files in the Modpack tab.".into()
+            };
+            let area = at(x, r.center().y + 1., r.width() - 208., 26.);
+            truncate(ui, area, &hint, regular(15.), DIM, Align::Min);
+            ui.interact(area, ui.id().with("paired-version"), egui::Sense::hover())
+                .on_hover_text(hint);
             let paired = self.friend.paired();
             if pack_button(
                 ui,
-                at(r.right() - 179., r.top() + 26., 162., 42.),
+                at(r.right() - 179., r.center().y - 21., 162., 42.),
                 if connected {
-                    "Open Content"
+                    "Open Modpack"
                 } else if paired {
                     "Reconnect"
                 } else {
@@ -283,6 +394,7 @@ impl Desktop {
                 enabled,
             ) {
                 if connected {
+                    self.content.pack_tab = self.friend.managed;
                     self.go(Page::Mods)
                 } else if paired {
                     self.reconnect()
@@ -292,9 +404,10 @@ impl Desktop {
             }
             return Ok(());
         }
-        let r = row(ui, 130.);
+        let compact = ui.ctx().content_rect().height() < 640.;
+        let r = row(ui, if compact { 108. } else { 130. });
         panel(ui, r);
-        let a = r.shrink(18.);
+        let a = r.shrink2(vec2(18., if compact { 11. } else { 18. }));
         left(
             ui,
             a.left_top() + vec2(0., 14.),
@@ -330,10 +443,10 @@ impl Desktop {
                 return Ok(());
             }
         };
-        let (state, ink) = if self.friend.ready {
-            ("Ready", GOOD)
-        } else {
-            ("Download needed", WARN)
+        let (state, ink) = match self.friend.files {
+            GameFiles::Ready => ("Ready", GOOD),
+            GameFiles::Repair => ("Repair needed", WARN),
+            GameFiles::Missing => ("Download needed", WARN),
         };
         end(
             ui,
@@ -350,7 +463,7 @@ impl Desktop {
         if pack_button(
             ui,
             at(x + 130., y, 143., 41.),
-            if self.friend.ready {
+            if self.friend.files != GameFiles::Missing {
                 "Repair files"
             } else {
                 "Get Minecraft"
@@ -379,12 +492,15 @@ impl Desktop {
         Ok(())
     }
     fn download_preferences(&mut self, ui: &mut Ui, enabled: bool) -> Result<()> {
-        if self.friend.session.is_none() || self.friend.matching() {
+        if self.friend.session.is_none()
+            || self.friend.matching() && self.friend.info["clientModpack"]["status"] != "ready"
+        {
             return Ok(());
         }
-        let r = row(ui, 88.);
+        let compact = ui.ctx().content_rect().height() < 640.;
+        let r = row(ui, if compact { 76. } else { 88. });
         panel(ui, r);
-        let a = r.shrink(18.);
+        let a = r.shrink2(vec2(18., if compact { 12. } else { 18. }));
         left(
             ui,
             a.left_top() + vec2(0., 13.),
@@ -393,11 +509,24 @@ impl Desktop {
             WHITE,
         );
         let source = self.friend.source();
+        let publisher = self.friend.publisher();
         let hint = if !self.friend.direct_allowed() {
-            end(ui, a.right_center(), "Modrinth only", medium(16.), MUTED);
-            "Direct downloads are off for this server."
+            end(
+                ui,
+                a.right_center(),
+                format!("{publisher} only"),
+                medium(16.),
+                MUTED,
+            );
+            if !management::server_downloads_allowed(&self.friend.info) || !self.friend.matching() {
+                "Direct downloads are off for this server."
+            } else if self.friend.info.get("clientPackDownload").is_none() {
+                "Update the host launcher to share the client pack."
+            } else {
+                "The host has no saved client pack."
+            }
         } else {
-            let labels = ["Modrinth", "Server"];
+            let labels = [publisher, "Server"];
             let current = usize::from(source == Source::Server);
             let field = at(a.right() - 206., a.top() + 5., 206., 42.);
             if let Some(chosen) = select_box(ui, field, labels[current], &labels, enabled, 16.)
@@ -405,19 +534,18 @@ impl Desktop {
             {
                 self.switch_source()?;
             }
-            if self.friend.source() == Source::Modrinth {
+            if self.friend.matching() && self.friend.source() == Source::Server {
+                "Missing files come from the publisher."
+            } else if self.friend.source() == Source::Modrinth {
                 "Your host also allows direct downloads."
             } else {
                 "Shared files come directly from your server."
             }
         };
-        left(
-            ui,
-            a.left_bottom() - vec2(0., 7.),
-            hint,
-            regular(15.),
-            MUTED,
-        );
+        let note = at(a.left(), a.bottom() - 19., a.width() - 222., 24.);
+        truncate(ui, note, hint, regular(15.), MUTED, Align::Min);
+        ui.interact(note, ui.id().with("source-note"), egui::Sense::hover())
+            .on_hover_text(hint);
         Ok(())
     }
     fn invite_settings(&mut self, ui: &mut Ui, enabled: bool) -> Result<()> {

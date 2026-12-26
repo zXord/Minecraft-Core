@@ -49,6 +49,7 @@ pub(crate) struct Entry {
 #[derive(Debug)]
 pub struct Bundle {
     source: Arc<Source>,
+    pub(crate) delivery: Option<Arc<crate::management::PackDelivery>>,
     #[cfg(feature = "desktop")]
     pub(super) download: Option<Arc<tempfile::TempDir>>,
     pub roots: Vec<String>,
@@ -296,6 +297,7 @@ pub(super) fn guided(path: &Path, side: Kind, folder: Option<&str>, job: &Job) -
     }
     let mut result = Bundle {
         archive_type: source.kind(),
+        delivery: None,
         source: Arc::new(source),
         #[cfg(feature = "desktop")]
         download: None,
@@ -336,6 +338,27 @@ pub(super) fn guided(path: &Path, side: Kind, folder: Option<&str>, job: &Job) -
     Ok(result)
 }
 impl Bundle {
+    /// Only an embedded, unconditional override is independent of downloads
+    /// and saved choices. The key is the installed path, after root mapping.
+    pub(super) fn embedded_default(&self, key: &str) -> Option<&str> {
+        let entry = self.entries.get(key)?;
+        match (&entry.payload, self.source.as_ref(), &entry.optional) {
+            (Payload::File(name), Source::Zip(files), None) => Some(&files.get(name)?.hash),
+            _ => None,
+        }
+    }
+
+    /// Only remote entries retained by the client-side manifest parser.
+    /// Server-only files, overrides and arbitrary cache keys never qualify.
+    pub(crate) fn remote_files(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.entries
+            .values()
+            .filter_map(|entry| match &entry.payload {
+                Payload::Remote(file) => Some((file.sha512.as_deref()?, file.size?)),
+                Payload::File(_) => None,
+            })
+    }
+
     fn classify(&mut self, files: &[String], folder: Option<&str>) -> Result<()> {
         let side = self.side;
         let entries = select_root(files, folder)?;
@@ -1017,11 +1040,16 @@ impl Bundle {
                 Payload::Remote(file) => downloads.push((entry.path.clone(), file.clone())),
             }
         }
-        Ok(StagedInputs { members, downloads })
+        Ok(StagedInputs {
+            members,
+            downloads,
+            delivery: self.delivery.clone(),
+        })
     }
 }
 
 pub(super) struct StagedInputs {
+    delivery: Option<Arc<crate::management::PackDelivery>>,
     pub members: BTreeMap<String, archive::Member>,
     pub downloads: Vec<(String, Artifact)>,
 }
@@ -1033,7 +1061,7 @@ impl StagedInputs {
         }
         job.pack_step(crate::job::PackStep::Downloads);
         job.report("Downloading pack files", 0, self.downloads.len() as u64);
-        web.download_many(target, &self.downloads, job)
+        web.download_from(target, &self.downloads, job, self.delivery.as_deref())
     }
 
     // An absent file can be reviewed from its path and pinned manifest.

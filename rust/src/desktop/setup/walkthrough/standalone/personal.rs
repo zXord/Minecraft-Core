@@ -218,6 +218,33 @@ impl Desktop {
 }
 
 #[test]
+fn personal_pack_offers_import_after_install_and_keeps_its_version() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let mut w = start(&base)?;
+    w.drop_file(archive(&base)?);
+    w.click("Import data after setup");
+    w.click("Install modpack");
+    w.expect("Choose folder");
+    let target = w.app.selected()?.root()?;
+    let previous = base.dir("Original")?;
+    fs::write(previous.child("instance.json")?,br#"{"id":"1.21.1","launcher":{"version":"v2","loaderVersion":{"type":"fabric","version":"0.16.5"}}}"#)?;
+    previous.dir("config")?;
+    fs::write(previous.child("config/trails.txt")?, b"edited")?;
+    fs::write(previous.child("options.txt")?, b"clouds:false")?;
+    let before = fs::read(target.child(CLIENT_CONFIG)?)?;
+    w.app.review_data_folder(previous.path().into())?;
+    w.settle();
+    w.expect("Replace changed files");
+    w.click("Import data");
+    w.expect("Import complete");
+    assert_eq!(before, fs::read(target.child(CLIENT_CONFIG)?)?);
+    assert_eq!(fs::read(target.child("options.txt")?)?, b"clouds:false");
+    assert_eq!(fs::read(target.child("config/trails.txt")?)?, b"personal");
+    Ok(())
+}
+
+#[test]
 fn personal_pack_install_and_customize_survives_restart() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let base = Root::open(tmp.path())?;

@@ -5,6 +5,58 @@ use std::fs;
 use crate::desktop::sample_pack as pack;
 
 #[test]
+fn upgrade_defaults_to_no_boot_and_optional_full_edit_review() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let game = base.dir("Game")?;
+    pack::fixture(&game)?;
+    let mut w = Window::open(&base.dir("Profile")?)?;
+    w.app
+        .register(Instance::new(Kind::Server, "Winter", game.path())?)?;
+    w.settle();
+    w.app.fixture_lifecycle("pack-update-summary")?;
+    w.settle();
+    w.expect("Update modpack");
+    w.expect("Test startup before updating");
+    w.expect("Start server after update");
+    w.expect("Local edits  ·  1 kept  ·  1 replaced");
+    assert!(
+        !w.output
+            .iter()
+            .any(|(t, _)| t == "Remove file" || t == "config/clouds.toml")
+    );
+    w.click("Review files");
+    w.expect("Remove file");
+    w.click("Keep all my files");
+    w.click("Search files");
+    w.tick(vec![Event::Text("sNoW.JAr".into())]);
+    w.tick(vec![]);
+    w.expect("mods/Snow.jar");
+    assert!(!w.output.iter().any(|(t, _)| t == "config/clouds.toml"));
+    w.click("Use pack for matches");
+    w.click("Done");
+    w.expect("Local edits  ·  1 kept  ·  1 removed");
+    w.click("Review files");
+    w.expect("Search files");
+    w.click("Use all pack changes");
+    w.click("Done");
+    w.expect("Local edits  ·  0 kept  ·  1 replaced  ·  1 removed");
+    w.click("Review files");
+    w.click("Keep all my files");
+    w.click("Done");
+    w.expect("Keeping 2 local edits");
+    w.click("Update modpack");
+    w.settle();
+    ensure!(
+        game.child("mods/Spring.jar")?.exists(),
+        "The update never completed"
+    );
+    assert_eq!(fs::read(game.child("config/clouds.toml")?)?, b"rain");
+    assert_eq!(fs::read(game.child("mods/Snow.jar")?)?, b"custom");
+    Ok(())
+}
+
+#[test]
 fn verification_survives_navigation_but_is_never_live_authority() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let base = Root::open(tmp.path())?;
@@ -282,6 +334,8 @@ fn different_shared_mods_prioritize_an_alternative_and_require_an_explicit_overr
         .register(Instance::new(Kind::Server, "Server", game.path())?)?;
     w.app.fixture_companion("companion-different")?;
     w.settle();
+    w.expect("example-1.0.jar");
+    w.expect("other-1.jar");
     w.click("Pair anyway");
     w.expect("Pair despite mod differences?");
     w.click("Cancel");
@@ -289,5 +343,47 @@ fn different_shared_mods_prioritize_an_alternative_and_require_an_explicit_overr
     w.expect("Suggested");
     w.expect("Test Pack - MultiMC.zip");
     w.expect("From GitHub  ·  3.8 MB");
+    Ok(())
+}
+
+#[test]
+fn invites_inspect_only_one_clear_match_and_do_not_retry_after_cancel() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = Root::open(temp.path())?;
+    let mut w = Window::open(&base.dir("profile")?)?;
+    let game = base.dir("server")?;
+    crate::profile::Server::default().save(&game)?;
+    w.app
+        .register(Instance::new(Kind::Server, "Server", game.path())?)?;
+    for (fixture, on_invite, automatic) in [
+        ("invite-auto", false, false),
+        ("invite-uncertain", true, false),
+        ("invite-large", true, false),
+        ("invite-auto", true, true),
+        ("invite-auto", true, false),
+    ] {
+        w.app.fixture_companion(fixture)?;
+        if on_invite {
+            w.app.page = crate::desktop::Page::Dashboard;
+            w.app.host_tools = true;
+            w.app.server.managed = true;
+            w.app.server.tools_tab = 1;
+        }
+        w.tick(vec![]);
+        if automatic {
+            assert!(
+                w.app.inspecting_companion(),
+                "expected automatic inspection"
+            );
+            w.app.task.as_ref().unwrap().job.request_cancel();
+            w.settle();
+        } else {
+            assert!(!w.app.inspecting_companion());
+        }
+        w.expect("Download & check");
+        if on_invite {
+            assert!(w.app.needs_invite_pairing());
+        }
+    }
     Ok(())
 }

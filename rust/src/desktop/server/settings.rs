@@ -3,7 +3,6 @@ use egui::{Align, Rect, Stroke, pos2};
 mod editor;
 mod versions;
 pub(super) use editor::Editor;
-pub(in crate::desktop) use versions::VersionChoices;
 pub(super) use versions::Versions;
 
 const BG: Color32 = PANEL;
@@ -251,9 +250,9 @@ impl Desktop {
         )
         .changed();
         let detail = if direct {
-            "Invited players can download shared mods, shaders and resource packs here."
+            "Players can get shared files and the paired client pack here."
         } else {
-            "Players need a Modrinth match or a local copy. Modpack downloads stay separate."
+            "Players need a local copy or a download from the publisher."
         };
         left(
             ui,

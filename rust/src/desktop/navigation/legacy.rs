@@ -1,6 +1,8 @@
 use super::*;
 use crate::profile::legacy::{self, Candidate, Status};
 
+const PROMPT_SEEN: &str = "legacyImportPromptSeen";
+
 impl Desktop {
     pub(in crate::desktop) fn legacy_source(profile: &Root) -> Option<Root> {
         // Never read the user's original setup from an isolated --profile,
@@ -15,7 +17,67 @@ impl Desktop {
         old.child(legacy::FILE).ok()?.is_file().then_some(old)
     }
 
-    pub(in crate::desktop) fn find_legacy(&mut self) {
+    pub(in crate::desktop) fn set_legacy_source(&mut self, source: Root) {
+        self.legacy_prompt_pending = !self.legacy_prompt_seen()
+            && legacy::has_unlisted(&source, &self.profile.data.instances).unwrap_or(false);
+        self.legacy_source = Some(source);
+    }
+
+    fn legacy_prompt_seen(&self) -> bool {
+        self.settings()
+            .extra
+            .get(PROMPT_SEEN)
+            .is_some_and(|v| v == true)
+    }
+
+    pub(in crate::desktop) fn offer_legacy_import(&mut self, ctx: &Context) {
+        if !self.legacy_prompt_pending
+            || self.busy()
+            || self.confirm.is_some()
+            || self.recovery.is_some()
+            || self.preferences.open
+            || self.sidebar
+            || self.notifications_open
+            || self.updates.popup
+            || self.downloads.visible()
+            || self.logger_open()
+            || egui::Popup::is_any_open(ctx)
+        {
+            return;
+        }
+        self.legacy_prompt_pending = false;
+        self.confirm = Some(Confirm {
+            kind: Confirmation::Standard,
+            title: "We found your previous profiles".into(),
+            body: "Would you like to bring them into Core Launcher?".into(),
+            button: "Review profiles".into(),
+            focus_before: None,
+            opened: false,
+            action: ConfirmAction::Choice {
+                secondary: "Skip",
+                apply: Box::new(Self::choose_legacy_import),
+            },
+        });
+    }
+
+    pub(in crate::desktop) fn choose_legacy_import(&mut self, review: bool) -> Result<()> {
+        self.legacy_prompt_pending = false;
+        if !self.legacy_prompt_seen() {
+            self.profile
+                .edit(|data| {
+                    data.settings.extra.insert(PROMPT_SEEN.into(), true.into());
+                    Ok(())
+                })
+                .context("Could not save the import preference")?;
+        }
+        if review {
+            self.preferences.open = false;
+            self.find_legacy();
+        }
+        Ok(())
+    }
+
+    fn find_legacy(&mut self) {
         let Some(source) = self.legacy_source.clone() else {
             return;
         };
@@ -127,7 +189,7 @@ impl Desktop {
         }
         if ActionStyle::Secondary.button(ui, footer, None, "Done", enabled, 16.) {
             self.legacy_rows = None;
-            self.sidebar = !self.profile.data.instances.is_empty();
+            self.sidebar = false;
         }
     }
 
@@ -164,10 +226,17 @@ impl Desktop {
                     d.instances.push(item);
                     Ok(())
                 })?;
-                app.hub.update(&app.profile.data.instances);
                 if app.instance.is_none() {
+                    // Loading the first profile normally closes the drawer. Keep
+                    // the review open so the rest can be added in the same visit.
+                    let rows = app.legacy_rows.take();
                     app.reload();
-                } else if let Some(rows) = &mut app.legacy_rows {
+                    app.legacy_rows = rows;
+                    app.sidebar = true;
+                } else {
+                    app.hub.update(&app.profile.data.instances);
+                }
+                if let Some(rows) = &mut app.legacy_rows {
                     for entry in rows
                         .iter_mut()
                         .filter(|row| crate::storage::overlaps(row.path(), candidate.path()))

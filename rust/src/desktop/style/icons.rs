@@ -21,6 +21,7 @@ pub enum Icon {
     ChevronDown = 9,
     ChevronUp = 10,
     ChevronRight = 11,
+    ChevronLeft = 12,
     ArrowLeft = 13,
     X = 14,
     Minus = 15,
@@ -84,6 +85,7 @@ pub enum Icon {
     Info = 86,
     Clipboard = 87,
     Folder = 92,
+    Camera = 97,
 }
 
 pub(crate) fn release(ctx: &Context) {
@@ -131,6 +133,36 @@ pub(in crate::desktop) fn brand(ui: &Ui, center: Pos2, size: f32) {
 pub fn glyph(ui: &Ui, center: Pos2, icon: Icon, size: f32, tint: Color32) {
     let r = Rect::from_center_size(center, vec2(size, size));
     if !ui.is_rect_visible(r) {
+        return;
+    }
+    if matches!(icon, Icon::Camera) {
+        // Draw the camera at the same scale and stroke weight as the atlas.
+        let step = size / 24.;
+        let p = |x, y| r.min + vec2(x, y) * step;
+        let pen = Stroke::new(1.9 * step, tint);
+        let points = [
+            (2., 9.),
+            (2.6, 7.6),
+            (4., 7.),
+            (7., 7.),
+            (9., 4.),
+            (15., 4.),
+            (17., 7.),
+            (20., 7.),
+            (21.4, 7.6),
+            (22., 9.),
+            (22., 18.),
+            (21.4, 19.4),
+            (20., 20.),
+            (4., 20.),
+            (2.6, 19.4),
+            (2., 18.),
+        ];
+        ui.painter().add(egui::Shape::closed_line(
+            points.into_iter().map(|(x, y)| p(x, y)).collect(),
+            pen,
+        ));
+        ui.painter().circle_stroke(p(12., 13.), step * 3.5, pen);
         return;
     }
     let tex = texture(ui, "lucide", ATLAS);

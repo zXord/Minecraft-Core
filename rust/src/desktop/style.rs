@@ -10,6 +10,7 @@ use egui::{
     Response, RichText, Stroke, TextStyle, Ui, vec2,
 };
 pub use layout::*;
+pub(crate) use media::mod_icon;
 pub use media::thumbnail;
 
 pub const BACK: Color32 = rgb(0x091728);
@@ -185,6 +186,48 @@ pub(super) fn transfer_summary(job: &crate::job::Job) -> String {
         (_, true) => origin,
         _ => format!("{origin}  ·  {amount}"),
     }
+}
+
+/// Keep backup progress out of provider/download meters. A scan has no total
+/// until the last directory has been read.
+pub(super) fn backup_summary(p: &crate::job::Progress) -> Option<(&'static str, String)> {
+    use crate::job::BackupStep;
+    let amount = || {
+        let (scale, unit) = match p.total {
+            0..1024 => return format!("{} of {} bytes", number(p.completed), number(p.total)),
+            1024..1_048_576 => (1024., "KiB"),
+            1_048_576..1_073_741_824 => (1048576., "MiB"),
+            _ => (1073741824., "GiB"),
+        };
+        format!(
+            "{:.1} of {:.1} {unit}",
+            p.completed as f64 / scale,
+            p.total as f64 / scale
+        )
+    };
+    Some(match p.backup? {
+        BackupStep::Scan => (
+            "Creating restore point",
+            format!("Scanning files  ·  {} found", number(p.completed)),
+        ),
+        BackupStep::Write { files, count } => {
+            let rows = format!("{} of {} files", number(files as u64), number(count as u64));
+            (
+                "Creating restore point",
+                if p.total == 0 {
+                    rows
+                } else {
+                    format!("{}  ·  {rows}", amount())
+                },
+            )
+        }
+        BackupStep::Seal => ("Creating restore point", "Finishing archive…".into()),
+        BackupStep::Contents => ("Checking backup files", amount()),
+        BackupStep::Extract => ("Extracting backup", amount()),
+        BackupStep::Export => ("Copying backup", amount()),
+        BackupStep::Verify => ("Checking backup", amount()),
+        BackupStep::Ready => ("Backup complete", "All files saved".into()),
+    })
 }
 
 pub fn human_bytes(bytes: u64) -> String {

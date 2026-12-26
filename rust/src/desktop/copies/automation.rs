@@ -14,7 +14,7 @@ const SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 impl Desktop {
     pub(super) fn backup_header(&mut self, ui: &mut Ui) {
         let enabled = !self.busy();
-        let stats = !self.copies.items.is_empty();
+        let stats = self.copies.reading.is_none() && !self.copies.items.is_empty();
         let saved = self.copies.tab == 0;
         let narrow = saved && ui.available_width() < 622.;
         let head = row(ui, if narrow { 122. } else { 72. });
@@ -123,7 +123,7 @@ impl Desktop {
         let enabled = !self.busy();
         let old = self.server.clock.clone();
         let clock = &mut self.server.clock;
-        let body = tile(ui, if clock.enabled { 242. } else { 64. });
+        let body = tile(ui, if clock.enabled { 304. } else { 64. });
         let x = body.left();
         let y = body.top();
         let w = body.width();
@@ -254,7 +254,34 @@ impl Desktop {
                     Stroke::NONE,
                 );
             }
-            rule(ui, x, target + 16., w, EDGE);
+            toggle(
+                ui,
+                at(x, target + 15., 267., 26.),
+                "Only after player activity",
+                &mut clock.only_after_play,
+                editable,
+                15.,
+            );
+            toggle(
+                ui,
+                at(body.right() - 183., target + 15., 183., 26.),
+                "Run on app launch",
+                &mut clock.run_on_launch,
+                editable,
+                15.,
+            );
+            left(
+                ui,
+                pos2(x + 30., target + 55.),
+                if clock.only_after_play {
+                    "Skip idle periods. Players still online count, too."
+                } else {
+                    "Back up even when nobody has played."
+                },
+                regular(14.),
+                HINT,
+            );
+            rule(ui, x, target + 77., w, EDGE);
             let next = if clock.frequency >= 86_400_000 {
                 let day = if clock.frequency == 604_800_000 {
                     DAYS[clock.day.min(6) as usize]
@@ -275,7 +302,7 @@ impl Desktop {
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|t| timestamp(t.timestamp_millis()))
                 .unwrap_or_else(|| "Never".into());
-            let cy = target + 45.;
+            let cy = target + 106.;
             left(ui, pos2(x, cy), format!("Runs {next}"), medium(14.4), TEXT);
             end(
                 ui,
@@ -293,6 +320,8 @@ impl Desktop {
             clock.minute,
             clock.day,
             clock.scope,
+            clock.only_after_play,
+            clock.run_on_launch,
         ) != (
             old.enabled,
             old.frequency,
@@ -300,6 +329,8 @@ impl Desktop {
             old.minute,
             old.day,
             old.scope,
+            old.only_after_play,
+            old.run_on_launch,
         ) && let Err(e) = self.save_schedule()
         {
             self.server.clock = old;

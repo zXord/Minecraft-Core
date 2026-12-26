@@ -22,7 +22,7 @@ impl Side {
         }
     }
 
-    fn target(location: Location, kind: Kind) -> Self {
+    pub(super) fn target(location: Location, kind: Kind) -> Self {
         match location {
             Location::Unassigned => Self::Unassigned,
             Location::Mods if kind == Kind::Server => Self::Server,
@@ -105,10 +105,15 @@ pub(super) struct FileRow {
     pub role: Role,
     pub support: Option<Side>,
     pub target: Side,
-    pub replaced: Vec<String>,
+    pub changes: Vec<String>,
+    pub installed: Option<usize>,
+    pub replaces: Vec<String>,
 }
 
 impl FileRow {
+    pub(super) fn inline_change(&self) -> bool {
+        self.choice.is_none() && self.changes.len() == 1
+    }
     pub(super) fn mismatch(&self) -> bool {
         self.support.is_some_and(|side| !side.accepts(self.target))
     }
@@ -119,12 +124,41 @@ pub(in crate::desktop::content) struct Guide {
     pub(in crate::desktop::content) projects: Projects,
     pub(super) rows: Vec<FileRow>,
     pub(super) required: usize,
+    pub(in crate::desktop::content) linked: Option<String>,
+    pub(super) missing_copy: Option<String>,
     pub(super) suggestion: Option<Side>,
     pub(super) warning: Option<String>,
     pub(super) problem: Option<String>,
 }
 
 impl Guide {
+    pub(super) fn optional_side(
+        &self,
+        dep: &catalog::Dependency,
+        target: &[Location],
+        kind: Kind,
+    ) -> Option<Side> {
+        let support = dep
+            .project_id
+            .as_ref()
+            .and_then(|id| self.projects.get(id))
+            .and_then(Project::support);
+        target
+            .iter()
+            .map(|&location| Side::target(location, kind))
+            .filter(|&side| support.is_none_or(|s| s.accepts(side)))
+            .reduce(|a, b| if a == b { a } else { Side::Both })
+    }
+
+    pub(super) fn optional_label<'a>(&'a self, dep: &'a catalog::Dependency) -> Option<&'a str> {
+        dep.project_id
+            .as_ref()
+            .and_then(|id| self.projects.get(id))
+            .map(|p| p.title.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| dep.file_name.as_deref().filter(|s| !s.trim().is_empty()))
+    }
+
     pub(in crate::desktop::content) fn load(
         copies: &mods::Copies,
         plan: &Proposal,
@@ -149,7 +183,8 @@ impl Guide {
         fetch: impl Fn(&[&str]) -> Result<Vec<Project>> + Sync,
     ) -> Result<Self> {
         job.check()?;
-        if !plan.groups.iter().any(|g| g.files.len() > 1) {
+        let show_table = plan.groups.iter().any(|g| g.files.len() > 1);
+        if !show_table && plan.optional.is_empty() {
             return Ok(Self {
                 projects,
                 ..Self::default()
@@ -161,8 +196,10 @@ impl Guide {
             .groups
             .iter()
             .chain(copies.group.iter())
+            .filter(|_| show_table)
             .flat_map(|g| &g.files)
             .map(|r| r.project.as_str())
+            .chain(plan.optional.iter().filter_map(|d| d.project_id.as_deref()))
             .filter(|id| !projects.contains_key(*id) && crate::net::segment(id).is_ok())
             .collect::<BTreeSet<_>>();
         // Apply the same request budget as modpack advice. Even the largest
@@ -185,7 +222,14 @@ impl Guide {
             }
             job.check()
         })?;
-        Ok(Self::build_for(copies, plan, request, kind, projects))
+        if show_table {
+            Ok(Self::build_for(copies, plan, request, kind, projects))
+        } else {
+            Ok(Self {
+                projects,
+                ..Self::default()
+            })
+        }
     }
 
     #[cfg(test)]
@@ -284,7 +328,9 @@ impl Guide {
                         role,
                         support,
                         target,
-                        replaced: Vec::new(),
+                        changes: Vec::new(),
+                        installed: None,
+                        replaces: Vec::new(),
                     });
                     rows.len() - 1
                 });
@@ -298,10 +344,35 @@ impl Guide {
                 }
                 if primary {
                     line.role = Role::Requested;
-                    if let Some(old) = &group.replace
-                        && !line.replaced.contains(&old.file)
+                }
+                let dependency = plan.dependency_replacement(group.location, &release.project);
+                let previous = dependency.or_else(|| group.replace.as_ref().filter(|_| primary));
+                if let Some(old) = previous {
+                    if line.title.eq_ignore_ascii_case(&old.name)
+                        && line.title.chars().all(|c| !c.is_uppercase())
                     {
-                        line.replaced.push(old.file.clone());
+                        line.title.clone_from(&old.name);
+                    }
+                    let from = if old.version.is_empty() {
+                        &old.file
+                    } else {
+                        &old.version
+                    };
+                    let note = match (
+                        dependency.filter(|item| !item.enabled),
+                        old.version_id == release.id,
+                    ) {
+                        (Some(_), true) => format!("Enable {from}"),
+                        (Some(_), false) => {
+                            format!("Update & enable  ·  {from} → {}", release.number)
+                        }
+                        _ => format!("{from} → {}", release.number),
+                    };
+                    if !line.changes.contains(&note) {
+                        line.changes.push(note);
+                    }
+                    if !line.replaces.contains(&old.file) {
+                        line.replaces.push(old.file.clone());
                     }
                 }
             }
@@ -338,9 +409,56 @@ impl Guide {
                 format!("{} only runs on the client.", row.title)
             }
         });
+        let linked = rows
+            .iter()
+            .filter(|row| row.role == Role::Required)
+            .find_map(|lib| {
+                let parents = plan
+                    .groups
+                    .iter()
+                    .filter_map(|group| group.files.first())
+                    .filter(|parent| {
+                        parent.dependencies.iter().any(|dep| {
+                            dep.dependency_type == "required"
+                                && dep.pin() == Some(lib.version.as_str())
+                        })
+                    })
+                    .map(|parent| parent.project.as_str())
+                    .collect::<BTreeSet<_>>();
+                let names = rows
+                    .iter()
+                    .filter(|r| r.role == Role::Requested && parents.contains(r.project.as_str()))
+                    .map(|r| r.title.as_str())
+                    .collect::<Vec<_>>();
+                if names.len()
+                    != rows
+                        .iter()
+                        .filter(|row| row.role == Role::Requested)
+                        .count()
+                {
+                    return None;
+                }
+                match names.as_slice() {
+                    [a, b] => Some(format!(
+                        "{a} and {b} need the same version of {}.",
+                        lib.title
+                    )),
+                    names if names.len() > 2 => Some(format!(
+                        "{} mods need the same version of {}.",
+                        names.len(),
+                        lib.title
+                    )),
+                    _ => None,
+                }
+            });
+        if linked.is_some() {
+            rows.sort_by_key(|r| r.role != Role::Requested);
+        }
         Self {
             rows,
             warning,
+            linked,
+            missing_copy: None,
             problem: None,
             required,
             suggestion,

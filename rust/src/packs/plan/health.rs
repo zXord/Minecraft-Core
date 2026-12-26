@@ -11,12 +11,14 @@ use std::{
 mod failure;
 mod status;
 
-/// Options shown on the last review screen. A new server must boot from its
-/// canonical directory, while changes to existing servers get a private boot.
+/// Updating files, testing a private copy and running the updated server
+/// are separate requests. Neither startup is implicit during an upgrade.
 #[derive(Default, Clone, Copy)]
 pub struct Start {
     pub new_server: bool,
+    pub test_before_update: bool,
     pub running: bool,
+    pub import_before_start: bool,
     pub accept: bool,
     pub allow_world: bool,
 }
@@ -143,6 +145,38 @@ fn endpoint(props: &Properties, port: u16) -> Result<SocketAddr> {
     };
     Ok(SocketAddr::new(ip, port))
 }
+fn checked_settings(root: &Root, runtime: &Runtime, job: &Job) -> Result<Server> {
+    job.check()?;
+    let settings = Server::load(root)?;
+    settings.validate()?;
+    ensure!(
+        runtime.matches(&settings) && install::verify_runtime(root, job)?.as_ref() == Some(runtime),
+        "The server runtime did not pass validation"
+    );
+    Ok(settings)
+}
+
+/// No game process, world generation or settings writes. Safe inside either
+/// transaction, before accepting the new files.
+pub(crate) fn check_files(root: &Root, runtime: &Runtime, job: &Job) -> Result<Installation> {
+    job.report("Checking server files", 0, 0);
+    let settings = checked_settings(root, runtime, job)?;
+    ensure!(
+        install::eula_accepted(root)?,
+        "Accept the Minecraft EULA first"
+    );
+    crate::backup::world_names(root)?;
+    crate::runtime::server_args(root, &settings)?;
+    let pack =
+        crate::packs::state::read(root, Kind::Server)?.context("Missing installed server pack")?;
+    ensure!(
+        &pack.runtime == runtime,
+        "The installed pack needs a different runtime"
+    );
+    job.check()?;
+    Ok(Installation::default())
+}
+
 pub(crate) fn validate(
     root: &Root,
     java: &Path,
@@ -151,13 +185,7 @@ pub(crate) fn validate(
     keep_running: bool,
     job: &Job,
 ) -> Result<Installation> {
-    job.check()?;
-    let settings = Server::load(root)?;
-    settings.validate()?;
-    ensure!(
-        runtime.matches(&settings) && install::verify_runtime(root, job)?.as_ref() == Some(runtime),
-        "The server runtime did not pass validation"
-    );
+    let settings = checked_settings(root, runtime, job)?;
     let live = lease.is_some();
     let private = !live || !keep_running;
     let lock;

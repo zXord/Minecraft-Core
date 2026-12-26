@@ -4,14 +4,17 @@ mod activity;
 mod closing;
 mod content;
 mod copies;
+mod data_import;
 mod downloads;
 mod friend;
 #[cfg(any(all(windows, feature = "distribution"), test))]
 mod installer;
 mod market;
 mod packs;
+mod picker;
 mod preferences;
 mod recovery;
+mod screenshots;
 mod server;
 mod setup;
 mod startup;
@@ -22,6 +25,8 @@ mod updates;
 
 #[cfg(test)]
 mod appearance;
+#[cfg(test)]
+mod test_surface;
 #[cfg(test)]
 mod sample_pack {
     use crate as minecraft_core;
@@ -66,6 +71,7 @@ enum Page {
     Backups,
     Settings,
     Play,
+    Screenshots,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Hash)]
 enum PlayPanel {
@@ -96,6 +102,7 @@ const HOST_TABS: &[(Page, &str)] = &[
 const CLIENT_TABS: &[(Page, &str)] = &[
     (Page::Play, "Play"),
     (Page::Mods, "Mods"),
+    (Page::Screenshots, "Screenshots"),
     (Page::Settings, "Settings"),
 ];
 
@@ -110,9 +117,10 @@ enum Event {
         result: Result<String>,
     },
     AutomaticBackup(String, Option<String>, Box<crate::profile::Server>),
+    BackupHistory(Job, Result<(Vec<crate::backup::Backup>, u64)>),
     Availability(String, Vec<serde_json::Value>),
     Release(Result<Option<crate::update::Release>>),
-    MinecraftVersions(u64, Result<server::VersionChoices>),
+    MinecraftVersions(server::VersionChoices),
     FolderStatus(Instance, bool),
     FolderSize(String, Result<u64>),
 }
@@ -139,6 +147,11 @@ struct Confirm {
 }
 enum ConfirmAction {
     Plain(Callback),
+    // Either choice has an effect. Dismissing the dialog takes the secondary one.
+    Choice {
+        secondary: &'static str,
+        apply: ChoiceCallback,
+    },
     WithOption {
         label: &'static str,
         checked: bool,
@@ -179,6 +192,7 @@ pub struct Desktop {
     page: Page,
     sidebar: bool,
     legacy_source: Option<Root>,
+    legacy_prompt_pending: bool,
     legacy_rows: Option<Vec<crate::profile::legacy::Candidate>>,
     host_tools: bool,
     play_panel: PlayPanel,
@@ -189,13 +203,22 @@ pub struct Desktop {
     recovery: Option<recovery::Pending>,
     instance: Option<Instance>,
     setup: setup::Wizard,
+    data_import: Option<data_import::Dialog>,
+    folder_picker: Option<picker::Pending>,
+    picker_owner: std::sync::Weak<egui_winit::winit::window::Window>,
     setup_versions: Option<(Instant, Vec<String>)>,
     server: server::ServerView,
+    recent_checks: content::Recent,
+    server_catalog: server::Catalog,
     friend: friend::Friend,
+    gallery: screenshots::Gallery,
     content: content::Content,
     searches: market::Cache,
     downloads: downloads::Drawer,
     pack: packs::Packs,
+    // Invitations may prepare the same release once per session. Cancelling
+    // or changing pages must never cause a second automatic transfer.
+    prepared_invites: std::collections::HashSet<(String, String, String)>,
     verifications: packs::Observations,
     copies: copies::Copies,
     preferences: preferences::Preferences,
@@ -235,7 +258,8 @@ impl Desktop {
         };
         let (sender, receiver) = mpsc::channel();
         let mut app = Self {
-            legacy_source: Self::legacy_source(&profile.root),
+            legacy_source: None,
+            legacy_prompt_pending: false,
             legacy_rows: None,
             repaint,
             health: Default::default(),
@@ -260,13 +284,20 @@ impl Desktop {
             recovery: None,
             instance: None,
             setup: Default::default(),
+            data_import: None,
+            folder_picker: None,
+            picker_owner: Default::default(),
             setup_versions: None,
             server: Default::default(),
+            recent_checks: Default::default(),
+            server_catalog: Default::default(),
             friend: Default::default(),
+            gallery: Default::default(),
             content: Default::default(),
             searches: Default::default(),
             downloads: Default::default(),
             pack: Default::default(),
+            prepared_invites: Default::default(),
             verifications: Default::default(),
             copies: Default::default(),
             preferences: Default::default(),
@@ -293,6 +324,9 @@ impl Desktop {
             app.error(error.context("Could not open the application log"));
         }
         app.load_inbox();
+        if let Some(source) = Self::legacy_source(&app.profile.root) {
+            app.set_legacy_source(source);
+        }
         Ok(app)
     }
     pub fn profile_path(&self) -> &Path {
@@ -302,12 +336,13 @@ impl Desktop {
         &self.profile.data.settings
     }
     pub fn busy(&self) -> bool {
-        self.task.is_some()
+        self.task.is_some() || self.folder_picker.is_some() && !self.quit
     }
     pub fn running(&self) -> bool {
         !self.hub.running().is_empty()
     }
     pub fn shutdown(&self) {
+        self.copies.cancel_read();
         self.friend.cancel();
         self.server.pending.stop();
         if let Some(task) = &self.task {
@@ -365,6 +400,7 @@ impl Desktop {
                     Page::Backups => "Backups",
                     Page::Settings => "Settings",
                     Page::Play => "Play",
+                    Page::Screenshots => "Screenshots",
                     _ => "Application",
                 };
                 (
@@ -422,7 +458,8 @@ impl Desktop {
         }
         let (message, id) = self.record_task_error(&err, task);
         if task.is_some_and(|t| {
-            self.show_launch_failure(&t.label, &message, id)
+            self.show_import_error(&t.label, &message)
+                || self.show_launch_failure(&t.label, &message, id)
                 || self.content.review_error(&t.label, &message)
         }) {
             return;
@@ -529,6 +566,8 @@ impl Desktop {
                 .unwrap_or_default();
             let message = if snapshot.shutdown_failed {
                 crate::process::STOP_ERROR.to_owned()
+            } else if let Some(failure) = &snapshot.server_failure {
+                failure.summary()
             } else {
                 format!("{what} closed unexpectedly{code}.")
             };
@@ -539,15 +578,16 @@ impl Desktop {
                 &instance.name,
                 Default::default(),
             );
-            if snapshot.shutdown_failed {
-                if self.quit {
-                    self.closing_failures.push(instance);
-                } else if self.id() != instance.id || self.page != Page::Dashboard {
-                    self.enqueue_notice(
-                        format!("{} · {message}", instance.name),
-                        Some(self.logs.latest_id()),
-                    );
-                }
+            if snapshot.shutdown_failed && self.quit {
+                self.closing_failures.push(instance);
+            } else if !self.quit
+                && (snapshot.shutdown_failed || snapshot.server_failure.is_some())
+                && (self.id() != instance.id || self.page != Page::Dashboard)
+            {
+                self.enqueue_notice(
+                    format!("{} · {message}", instance.name),
+                    Some(self.logs.latest_id()),
+                );
             }
         }
     }
@@ -577,7 +617,8 @@ impl Desktop {
                     let abandoned = cancelled
                         && (self.showing_preparation()
                             || self.inspecting_companion()
-                            || self.signing_in());
+                            || self.signing_in()
+                            || self.checking_login());
                     let finished = self.task.take();
                     self.friend.browser = None;
                     if epoch == self.epoch
@@ -620,7 +661,16 @@ impl Desktop {
                             && self.epoch == epoch
                             && let Err(error) = &applied
                         {
-                            self.version_failed(updating, error);
+                            if cancelled && error.root_cause().to_string() == "Operation cancelled"
+                            {
+                                self.notify(if updating {
+                                    "Server update cancelled"
+                                } else {
+                                    "Check cancelled"
+                                });
+                            } else {
+                                self.version_failed(updating, error);
+                            }
                         } else if pairing
                             && self.epoch == epoch
                             && let Err(error) = &applied
@@ -661,11 +711,7 @@ impl Desktop {
                     let result = self.mod_availability(&id, &rows);
                     self.handle(result);
                 }
-                Event::MinecraftVersions(epoch, result) => {
-                    if epoch == self.epoch && self.page == Page::Settings {
-                        self.server.version_choices(result, &mut self.setup);
-                    }
-                }
+                Event::MinecraftVersions(result) => self.catalog_arrived(result),
                 Event::Release(result) => self.update_available(result, true),
                 Event::FolderStatus(item, missing) => {
                     if self
@@ -698,6 +744,10 @@ impl Desktop {
                         }
                     }
                 }
+                Event::BackupHistory(reader, result) => {
+                    let result = self.finish_history(reader, result);
+                    self.handle(result);
+                }
                 Event::AutomaticBackup(id, previous, saved) => {
                     let result = self.scheduled_backup(&id, previous, *saved);
                     self.handle(result);
@@ -717,22 +767,29 @@ impl Desktop {
         self.reload_with(None);
     }
     fn reload_with(&mut self, verified: Option<crate::management::Session>) {
+        self.data_import = None;
         self.friend.stop_poll();
         self.epoch = self.epoch.wrapping_add(1);
         self.recovery = None;
-        let worlds = self.profile.recover_world_move();
+        let worlds = self
+            .profile
+            .recover_client_move()
+            .and_then(|()| self.profile.recover_world_move());
         self.hub.update(&self.profile.data.instances);
         self.missing_folders
             .retain(|id| self.profile.data.instances.iter().any(|i| i.id == *id));
+        self.park_server_checks();
         self.instance = self.profile.data.selected().cloned();
         self.setup = Default::default();
         self.content = Default::default();
         self.searches = Default::default();
         self.downloads = Default::default();
         self.pack = Default::default();
+        self.copies.stop_reading();
         self.copies = Default::default();
         self.server = Default::default();
         self.friend = Default::default();
+        self.gallery.clear();
         self.sidebar = false;
         self.legacy_rows = None;
         self.host_tools = false;
@@ -751,6 +808,8 @@ impl Desktop {
             return;
         }
         self.refresh();
+        self.restore_server_checks();
+        self.restore_data_import();
         if self.kind() == Some(Kind::Client) && self.friend.paired() {
             self.friend.session = verified.filter(|s| s.client_id == self.id());
             self.reconnect();
@@ -799,12 +858,20 @@ impl Desktop {
         if page != Page::Mods {
             self.stop_mod_check();
         }
-        // A quick trip to account or launch preferences does not invalidate
+        if page != Page::Backups {
+            self.copies.stop_reading();
+        }
+        if page != Page::Screenshots {
+            self.gallery.clear();
+        }
+        // A quick trip to the gallery or launch preferences does not invalidate
         // the file review. Edits and file actions update the in-memory state.
         // Packs/mods, a stale session and explicit Refresh still recheck it,
         // and launch itself checks live requirements independently.
-        let recent_profile = self.page == Page::Settings && self.friend.recently_inspected();
-        self.friend.returning_to_play = self.page == Page::Play && page == Page::Settings;
+        let recent_profile = matches!(self.page, Page::Settings | Page::Screenshots)
+            && self.friend.recently_inspected();
+        self.friend.returning_to_play =
+            self.page == Page::Play && matches!(page, Page::Settings | Page::Screenshots);
         self.page = page;
         if page == Page::Settings {
             self.profile_tab = if self.kind() == Some(Kind::Client) {
@@ -854,6 +921,7 @@ impl Desktop {
     }
     fn register_setup(&mut self, mut instance: Instance) -> Result<()> {
         self.setup.record_created_folder(&mut instance);
+        self.setup.remember_import(&mut instance);
         self.register(instance)
     }
     fn register(&mut self, instance: Instance) -> Result<()> {
@@ -865,6 +933,7 @@ impl Desktop {
         self.start_setup(Page::Choose);
     }
     fn start_setup(&mut self, page: Page) {
+        self.data_import = None;
         self.recovery = None;
         self.setup = Default::default();
         self.pack = Default::default();
@@ -906,6 +975,7 @@ impl Desktop {
     }
     pub fn draw(&mut self, ctx: &Context) {
         self.dispatch();
+        self.poll_directory();
         if self.quit {
             self.closing(ctx);
             return;
@@ -914,9 +984,11 @@ impl Desktop {
         if self.hidden {
             return;
         }
+        self.offer_legacy_import(ctx);
         // Offscreen tests supply a single viewport. Draw the logger in the
         // active viewport, with the main window suspended behind it.
         if self.confirm.is_none()
+            && !self.import_visible()
             && !egui::Popup::is_any_open(ctx)
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::L))
         {
@@ -926,17 +998,22 @@ impl Desktop {
             self.show_logger(ctx);
             return;
         }
-        if !self.folder_unavailable() {
+        if !self.folder_unavailable() && !self.import_visible() {
             self.poll_client();
             if self.worker.is_some() {
                 self.poll_server_updates();
             }
         }
         self.interface(ctx);
-        self.show_compatibility(ctx);
+        self.show_import(ctx);
+        if !self.import_visible() {
+            self.show_compatibility(ctx);
+        }
         self.show_task(ctx);
+        self.show_directory_wait(ctx);
         self.show_content_downloads(ctx);
         if !self.preferences.open
+            && !self.import_visible()
             && self.confirm.is_none()
             && !self.downloads.visible()
             && !self.updates.popup

@@ -46,11 +46,10 @@ pub fn check_files(root: &Root, rt: &Runtime, job: &Job) -> Result<FileCheck> {
     job.check()?;
     rt.validate()?;
     let mut report = FileCheck::default();
-    let Some(id) = installed(root, rt)? else {
+    let Some((_, version)) = detected_version(root, rt)? else {
         report.incomplete = true;
         return Ok(report);
     };
-    let version = resolved(root, &id)?;
     let mc = &rt.minecraft_version;
     let jar = Artifact::mojang(&version["downloads"]["client"])?;
     report.inspect(root, &format!("versions/{mc}/{mc}.jar"), Some(&jar), job)?;
@@ -148,17 +147,21 @@ fn publish(
         },
         job,
     )?;
-    let mut new = HashSet::new();
-    for (i, (path, source)) in files.iter().enumerate() {
-        job.check()?;
-        job.report("Preparing client files", i as u64, files.len() as u64);
-        new.insert(path.to_lowercase());
-        batch.copy(path, source)?;
-    }
+    let paths: Vec<_> = files.iter().map(|(path, _)| path.as_str()).collect();
+    let new: HashSet<_> = paths.iter().map(|path| path.to_lowercase()).collect();
     ensure!(
         new.contains(COMPLETE) && new.contains(&format!("versions/{mc}/{mc}.jar").to_lowercase()),
         "Incomplete replacement client"
     );
+    // Redownload still obtains a complete clean candidate. Only publish the
+    // differences, with the same final checks and rollback as a restore.
+    batch.stage_differences(
+        stage,
+        &paths,
+        job,
+        "Comparing client files",
+        "Preparing client files",
+    )?;
     for (path, _) in archive::files(root, managed, job)? {
         if !new.contains(&path.to_lowercase()) {
             batch.remove(&path)?;
@@ -173,6 +176,83 @@ fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Model a fresh download with thousands of valid assets, one changed
+    // JAR and one obsolete file. Measure publication separately from the
+    // network so the result does not depend on the public download servers.
+    fn republish(objects: usize) -> Result<()> {
+        use std::time::{Duration, Instant, SystemTime};
+        let tmp = tempfile::tempdir()?;
+        let root = Root::open(tmp.path())?;
+        let stage = root.dir(".minecraft-core-stage-verified")?;
+        let library = "versions/1.21.1/1.21.1.jar";
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let folder = "assets/objects/ab";
+        for target in [&root, &stage] {
+            target.dir("versions/1.21.1")?;
+            fs::write(target.child(COMPLETE)?, b"{}")?;
+            let assets = target.dir(folder)?;
+            for i in 0..objects {
+                fs::write(assets.child(&format!("{i:040x}"))?, [i as u8; 8192])?;
+            }
+        }
+        let first = root.child(&format!("{folder}/{:040x}", 0))?;
+        fs::File::options()
+            .write(true)
+            .open(&first)?
+            .set_modified(stamp)?;
+        fs::write(root.child(library)?, b"old")?;
+        fs::write(stage.child(library)?, b"new")?;
+        let stray = root.dir("libraries")?.child("stray.jar")?;
+        fs::write(&stray, b"obsolete")?;
+        #[cfg(windows)]
+        let before = crate::test_io_counters()?.WriteTransferCount;
+        let started = Instant::now();
+        publish(
+            Batch::start(&root)?,
+            &root,
+            &stage,
+            "1.21.1",
+            "1.21.1",
+            &Job::default(),
+        )?;
+        let elapsed = started.elapsed();
+        #[cfg(windows)]
+        let writes = crate::test_io_counters()?.WriteTransferCount - before;
+        assert_eq!(fs::read(root.child(library)?)?, b"new");
+        assert!(!stray.exists());
+        let assets = root.dir(folder)?;
+        for i in 0..objects {
+            assert_eq!(
+                fs::read(assets.child(&format!("{i:040x}"))?)?,
+                [i as u8; 8192]
+            );
+        }
+        let preserved = first.metadata()?.modified()? == stamp;
+        println!(
+            "REPUBLISH same={objects} changed=1 removed=1 ms={} preserved={preserved}",
+            elapsed.as_millis()
+        );
+        assert!(preserved, "Replaced an identical client asset");
+        #[cfg(windows)]
+        if objects >= 4000 {
+            println!("REPUBLISH write_bytes={writes}");
+            assert!(writes < 1 << 20, "Staged identical files again");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_client_files_does_not_rewrite_identical_assets() -> Result<()> {
+        republish(17)
+    }
+
+    #[test]
+    #[ignore = "Measure publication of 4,000 assets in isolation. Use --test-threads=1"]
+    fn large_verified_client_refresh() -> Result<()> {
+        republish(4000)
+    }
+
     #[test]
     fn full_refresh_replaces_only_client_runtime_files_and_keeps_existing_data_on_cancel()
     -> Result<()> {

@@ -29,6 +29,48 @@ fn choose(w: &mut Window, current: &str, next: &str) {
 }
 
 #[test]
+fn move_profile_includes_the_active_version_original_files_and_only_world() -> Result<()> {
+    use crate::desktop::picker::Purpose;
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let mut w = profile(&base, "1.9")?;
+    let id = w.app.id();
+    let old = w.app.root()?;
+    fs::write(old.dir("screenshots")?.child("original.png")?, b"picture")?;
+    let world = level(&old, 19133, "1.9")?;
+    choose(&mut w, "1.9", "1.21.1");
+    w.expect("Install & play");
+    let current = w.app.root()?;
+    assert_ne!(current, old);
+    image::RgbImage::new(55, 44).save(current.dir("screenshots")?.child("active.png")?)?;
+    let saves = FolderId::read(&current.child("saves")?)?;
+    let destination = base.dir("New parent")?;
+    let path = destination.path().join(old.path().file_name().unwrap());
+    w.click("Profile settings");
+    w.click("Game files");
+    w.expect("Move folder…");
+    w.app
+        .choose_directory_with(Purpose::Move, move || Some(destination.path().to_owned()));
+    w.settle();
+    w.click("Move folder");
+    assert_eq!(w.app.id(), id);
+    assert_eq!(w.app.selected()?.path, path);
+    assert!(!old.path().exists());
+    assert_eq!(fs::read(path.join("screenshots/original.png"))?, b"picture");
+    assert!(!path.join("saves").exists());
+    let game = w.app.root()?;
+    assert!(game.path().starts_with(&path) && game.path() != path);
+    w.dock("Screenshots");
+    w.wait_for_step("55 × 44")?;
+    w.expect("active.png");
+    assert!(!w.output.iter().any(|(s, _)| s == "original.png"));
+    assert_eq!(FolderId::read(&game.child("saves")?)?, saves);
+    assert_eq!(fs::read(game.child("saves/Home/level.dat")?)?, world);
+    assert_eq!(w.app.selected()?.saved_versions()?.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn mod_support_keeps_the_profile_and_single_save_directory_for_both_loaders() -> Result<()> {
     for (loader, build) in [("fabric", "0.16.12"), ("forge", "52.0.1")] {
         let tmp = tempfile::tempdir()?;

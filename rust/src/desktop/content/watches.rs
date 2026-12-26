@@ -13,6 +13,10 @@ pub(in crate::desktop) struct Alerts {
 }
 
 impl Alerts {
+    pub(in crate::desktop) fn pending(&self) -> bool {
+        !self.list.is_empty()
+    }
+
     pub(super) fn push(&mut self, events: &[Value]) {
         for event in events {
             let name = event["modName"]

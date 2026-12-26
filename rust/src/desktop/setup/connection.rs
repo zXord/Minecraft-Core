@@ -159,6 +159,7 @@ impl Desktop {
                 Ok((session, instance))
             },
             |app, (session, mut instance)| {
+                app.setup.remember_import(&mut instance);
                 app.setup.record_created_folder(&mut instance);
                 app.profile.edit(move |d| d.register(instance))?;
                 app.reload_with(Some(session));
@@ -208,8 +209,16 @@ impl Desktop {
         let saving = self.update_registration_log();
         let details = !self.setup.connection_log.is_empty();
         let show = details && self.setup.connection_details;
-        let Some(area) = self.setup_panel(ui, "Join a server", 346. + if show { 179. } else { 0. })
-        else {
+        let import_h = if self.setup.player().is_ok() && !self.setup.existing {
+            34.
+        } else {
+            0.
+        };
+        let Some(area) = self.setup_panel(
+            ui,
+            "Join a server",
+            346. + import_h + if show { 179. } else { 0. },
+        ) else {
             return Ok(());
         };
         let x = area.left();
@@ -295,7 +304,10 @@ impl Desktop {
             return Ok(());
         }
         let valid = invite.is_ok() && !busy && self.setup.destination().is_ok();
-        let test = at(x, y + 256., 166., 50.);
+        if import_h > 0. {
+            self.setup.import_check(ui, at(x, y + 241., w, 33.), !busy);
+        }
+        let test = at(x, y + 256. + import_h, 166., 50.);
         let join = at(x + 178., test.top(), w - 178., test.height());
         if self.setup.player().is_err() {
             let saved = self.setup.suggested_player.clone();

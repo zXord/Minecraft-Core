@@ -105,7 +105,7 @@ impl Copies {
             web,
             &roots,
             &base.files,
-            &installed,
+            catalog::Installed::Fixed(&installed),
             &request.mc,
             &request.loader,
             job,

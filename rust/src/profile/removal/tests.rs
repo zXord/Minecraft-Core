@@ -258,20 +258,9 @@ fn settings_cleanup_cannot_delete_a_game_or_a_replaced_data_directory() -> Resul
 #[cfg(windows)]
 #[test]
 fn junction_inside_a_selected_game_is_never_followed_or_removed() -> Result<()> {
-    use std::os::windows::process::CommandExt;
     let f = fixture()?;
     let junction = f.host.join("external");
-    let status = std::process::Command::new(
-        PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join("System32/WindowsPowerShell/v1.0/powershell.exe")
-    )
-    .creation_flags(0x08000000)
-    .args(["-NoProfile", "-NonInteractive", "-Command",
-        "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET | Out-Null"])
-    .env("TEST_LINK", &junction)
-    .env("TEST_TARGET", &f.imported)
-    .status()?;
-    assert!(status.success());
+    test_junction(&junction, &f.imported)?;
     let result = Review::inspect(&f.app)?.apply(Choices {
         data: true,
         games: true,

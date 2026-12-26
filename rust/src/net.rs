@@ -217,6 +217,7 @@ impl Artifact {
             return Ok(false);
         }
         // Check every requested checksum while copying. Only publish a match.
+        let _write = job.placing_file();
         crate::storage::atomic_if(path, |out| {
             self.stream(job.read_cached(file, size), out, job)
         })
@@ -307,8 +308,8 @@ pub(crate) fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
 #[derive(Clone)]
 pub struct Web {
     client: Client,
+    pub(crate) requirements: crate::catalog::Requirements,
     cache: Root,
-    #[cfg(feature = "desktop")]
     pub(crate) profile: Root,
     job: Job,
 }
@@ -361,7 +362,7 @@ impl Web {
         Ok(Self {
             client,
             cache: profile.dir("cache/objects")?,
-            #[cfg(feature = "desktop")]
+            requirements: Default::default(),
             profile: profile.clone(),
             job: Job::default(),
         })
@@ -405,6 +406,15 @@ impl Web {
         Err(last.unwrap_or_else(|| anyhow::anyhow!("No download source")))
     }
     pub fn fetch(&self, artifact: &Artifact, path: &Path, job: &Job) -> Result<()> {
+        self.fetch_from(artifact, path, job, None)
+    }
+    fn fetch_from(
+        &self,
+        artifact: &Artifact,
+        path: &Path,
+        job: &Job,
+        delivery: Option<&crate::management::PackDelivery>,
+    ) -> Result<()> {
         job.check()?;
         artifact.validate()?;
         if artifact.matches_with_job(path, job)? {
@@ -419,8 +429,13 @@ impl Web {
             if artifact.restore(&cache, path, job)? {
                 return Ok(());
             }
-            self.remote(artifact, &cache, job)?;
+            if let Some(peer) = delivery.filter(|p| p.provides(artifact)) {
+                peer.fetch(artifact, &cache, job)?;
+            } else {
+                self.remote(artifact, &cache, job)?;
+            }
             job.stage_file(crate::job::downloads::Stage::Verifying);
+            let _write = job.placing_file();
             artifact.store(File::open(&cache)?, path, job)
         } else {
             self.remote(artifact, path, job)
@@ -431,6 +446,15 @@ impl Web {
         root: &Root,
         files: &[(String, Artifact)],
         job: &Job,
+    ) -> Result<()> {
+        self.download_from(root, files, job, None)
+    }
+    pub(crate) fn download_from(
+        &self,
+        root: &Root,
+        files: &[(String, Artifact)],
+        job: &Job,
+        delivery: Option<&crate::management::PackDelivery>,
     ) -> Result<()> {
         let mut names = std::collections::HashMap::new();
         let mut work = Vec::new();
@@ -448,7 +472,13 @@ impl Web {
             }
         }
         let queue = job.schedule(work.len(), |i| {
-            (work[i].0.as_str(), work[i].1.origin(), work[i].1.size)
+            let (name, artifact) = work[i];
+            let source = if delivery.is_some_and(|p| p.provides(artifact)) {
+                crate::job::downloads::Origin::Server
+            } else {
+                artifact.origin()
+            };
+            (name.as_str(), source, artifact.size)
         });
         let mut directories = std::collections::HashSet::new();
         for (name, _) in &work {
@@ -464,7 +494,7 @@ impl Web {
             |i| work[i].0.as_str(),
             |index, worker| {
                 let (name, file) = work[index];
-                self.fetch(file, &root.child(name)?, worker)
+                self.fetch_from(file, &root.child(name)?, worker, delivery)
                     .with_context(|| format!("Could not install {name}"))
             },
         )?;

@@ -81,23 +81,25 @@ impl Blend {
             .collect();
         let size = [width as usize, height as usize];
         let mut pixels = vec![Color32::TRANSPARENT; size[0] * size[1]];
-        let left = a.as_raw().as_chunks::<4>().0.chunks_exact(size[0]);
-        let right = b.as_raw().as_chunks::<4>().0.chunks_exact(size[0]);
-        for (y, ((left, right), out)) in left
-            .zip(right)
-            .zip(pixels.chunks_exact_mut(size[0]))
-            .enumerate()
-        {
-            let sky = ((0.40 - y as f32 / height as f32) / 0.25).clamp(0., 1.);
-            let sky = (sky * sky * (3. - 2. * sky) * 65536.) as u32;
-            for (x, (((&p, &q), &(base, extra)), dst)) in
-                left.iter().zip(right).zip(&weights).zip(out).enumerate()
-            {
-                let w = (base + ((extra * sky) >> 16)) as i32;
-                let threshold = ((x * 40503 + y * 25173) & 65535) as i32;
-                *dst = mix_pixel(p, q, w, threshold);
+        let left = a.as_raw().as_chunks::<4>().0;
+        let right = b.as_raw().as_chunks::<4>().0;
+        crate::desktop::style::backdrop::stripes(&mut pixels, size[0], |start, band| {
+            for (i, out) in band.chunks_exact_mut(size[0]).enumerate() {
+                let y = start + i;
+                let range = y * size[0]..(y + 1) * size[0];
+                let left = &left[range.clone()];
+                let right = &right[range];
+                let sky = ((0.40 - y as f32 / height as f32) / 0.25).clamp(0., 1.);
+                let sky = (sky * sky * (3. - 2. * sky) * 65536.) as u32;
+                for (x, (((&p, &q), &(base, extra)), dst)) in
+                    left.iter().zip(right).zip(&weights).zip(out).enumerate()
+                {
+                    let w = (base + ((extra * sky) >> 16)) as i32;
+                    let threshold = ((x * 40503 + y * 25173) & 65535) as i32;
+                    *dst = mix_pixel(p, q, w, threshold);
+                }
             }
-        }
+        });
         ColorImage::new(size, pixels)
     }
 }

@@ -141,11 +141,13 @@ impl Desktop {
     // Large modpacks can contain thousands of files. A path lookup stays
     // cheap and the folder walk only runs when the user requests a size.
     pub(super) fn instance_folder(&mut self, ui: &mut Ui, item: &Instance) {
-        let r = row(ui, 94.);
+        let server = item.kind == Kind::Server;
+        let compact = !server && ui.ctx().content_rect().height() < 640.;
+        let inline = server || compact;
+        let r = row(ui, if inline { 94. } else { 126. });
         surface(ui, r, 11, PANEL, egui::Stroke::new(1_f32, BORDER));
         let x = r.left() + 18.;
         let right = r.right() - 17.;
-        let server = item.kind == Kind::Server;
         let path = item.game_path().map_or_else(
             |_| "Unavailable".to_owned(),
             |path| path.display().to_string(),
@@ -177,10 +179,48 @@ impl Desktop {
             regular(15.),
             DIM,
         );
-        let line = at(x, r.top() + 46., r.width() - 126., 32.);
+        let line = if inline {
+            at(
+                x,
+                r.top() + 47.,
+                r.width() - if compact { 440. } else { 279. },
+                34.,
+            )
+        } else {
+            at(x, r.top() + 39., r.width() - 38., 32.)
+        };
         path_label(ui, line, &path, 15., MUTED);
         ui.interact(line, ui.id().with("folder-path"), egui::Sense::hover())
             .on_hover_text(&path);
+        let buttons = r.bottom() - 48.;
+        let actions = if compact { right - 393. } else { x };
+        if !server
+            && ActionStyle::Secondary.button(
+                ui,
+                at(actions, buttons, 155., 37.),
+                Some(Icon::Folder),
+                "Move folder…",
+                !self.busy() && !measuring && !self.hub.active(&item.id),
+                15.,
+            )
+        {
+            self.choose_directory(picker::Purpose::Move);
+        }
+        if ActionStyle::Quiet.button(
+            ui,
+            at(
+                if server { right - 230. } else { actions + 163. },
+                buttons,
+                145.,
+                37.,
+            ),
+            Some(Icon::Download),
+            "Import data…",
+            !self.busy(),
+            15.,
+        ) {
+            self.open_data_import();
+        }
         for (i, label, icon) in [
             (0, "Calculate folder size", Icon::RefreshCw),
             (1, "Copy path", Icon::Copy),
@@ -198,7 +238,7 @@ impl Desktop {
         ] {
             let area = at(
                 right - if i == 1 { 78. } else { 36. },
-                r.top() + if i == 0 { 8. } else { 48. },
+                if i == 0 { r.top() + 8. } else { buttons + 2. },
                 36.,
                 34.,
             );

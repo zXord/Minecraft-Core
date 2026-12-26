@@ -8,10 +8,35 @@ pub(super) const LOCATION_NAMES: [&str; 4] = [
 ];
 pub(super) const CATEGORIES: [&str; 4] = ["server-only", "client-only", "both", "unassigned"];
 
+fn counter_width(n: usize) -> f32 {
+    match n {
+        0 => 0.,
+        1..=9 => 20.,
+        10..=99 => 24.,
+        100..=999 => 31.,
+        _ => 39.,
+    }
+}
+
+pub(in crate::desktop) fn counter(ui: &Ui, center: egui::Pos2, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let rect = Rect::from_center_size(center, vec2(counter_width(n), 20.));
+    surface(ui, rect, 10, STOP, Stroke::NONE);
+    let label = if n > 999 {
+        "999+".into()
+    } else {
+        n.to_string()
+    };
+    mid(ui, center, label, bold(11.), WHITE);
+}
+
 // Category and task are separate. Moving between Shaders and Resource
 // Packs keeps a search open, but never carries a pending install with it.
 impl Desktop {
     pub(in crate::desktop) fn open_installed(&mut self, location: Location) {
+        self.content.pack_tab = false;
         if self.content.location != location {
             self.content = Content {
                 location,
@@ -34,13 +59,16 @@ impl Desktop {
                 22.,
                 CORAL,
             );
-            left(
+            let title = left(
                 ui,
                 bar.left_center() + vec2(38., 0.),
                 "Resource Packs",
                 bold(18.),
                 WHITE,
             );
+            let n = self.tab_update_count(Some(Location::Resources));
+            let extra = counter_width(n);
+            counter(ui, title.right_center() + vec2(8. + extra / 2., 0.), n);
             let playing = self.hub.active(&self.id());
             let hint = if playing {
                 "Close Minecraft to add mods."
@@ -50,9 +78,9 @@ impl Desktop {
             truncate(
                 ui,
                 at(
-                    bar.left() + 186.,
+                    bar.left() + 186. + extra,
                     bar.top(),
-                    (bar.width() - 395.).max(0.),
+                    (bar.width() - 395. - extra).max(0.),
                     bar.height(),
                 ),
                 hint,
@@ -80,10 +108,11 @@ impl Desktop {
             (Some(Location::Resources), "Resource Packs", Icon::Palette),
             (None, "Modpack", Icon::Box),
         ];
+        let paired = !server && self.friend.managed;
         let choices = if self.vanilla_profile() {
             &choices[2..3]
         } else {
-            &choices[..choices.len() - usize::from(!server)]
+            &choices[..choices.len() - usize::from(!server && !paired)]
         };
         let header = row(ui, 58.);
         let w = (header.width() / choices.len() as f32).min(211.);
@@ -91,8 +120,12 @@ impl Desktop {
         for (i, &(location, name, icon)) in choices.iter().enumerate() {
             let r = at(x + i as f32 * w + 3., header.top() + 6., w - 6., 45.);
             let chosen = match location {
-                None => self.page == Page::Modpack,
-                Some(l) => self.page == Page::Mods && l == self.content.location,
+                None => self.page == Page::Modpack || paired && self.content.pack_tab,
+                Some(l) => {
+                    self.page == Page::Mods
+                        && l == self.content.location
+                        && !(paired && self.content.pack_tab)
+                }
             };
             let res = hit(ui, r, name, enabled);
             if chosen || res.hovered() {
@@ -109,13 +142,36 @@ impl Desktop {
                 );
             }
             let color = if chosen { CORAL } else { DIM };
-            let font = medium(if w < 181. { 15. } else { 17. });
-            let p = r.center() - vec2((width(ui, name, font.clone()) + 10.) * 0.5, 0.);
-            glyph(ui, p, icon, 20., color);
-            left(ui, p + vec2(20., 0.), name, font, color);
+            let count = self.tab_update_count(location);
+            let badge = counter_width(count);
+            let pad = if count > 0 { badge + 8. } else { 0. };
+            let mut font = medium(if w < 181. { 15. } else { 17. });
+            let mut label = width(ui, name, font.clone());
+            if label + pad + 8. > r.width() {
+                font = medium(13.);
+                label = width(ui, name, font.clone());
+            }
+            let icon_width = if label + pad + 36. <= r.width() {
+                28.
+            } else {
+                0.
+            };
+            let p = r.center() - vec2((label + icon_width + pad) * 0.5, 0.);
+            if icon_width > 0. {
+                glyph(ui, p + vec2(10., 0.), icon, 20., color);
+            }
+            left(ui, p + vec2(icon_width, 0.), name, font, color);
+            if count > 0 {
+                counter(
+                    ui,
+                    p + vec2(icon_width + label + 8. + badge * 0.5, 0.),
+                    count,
+                );
+            }
             focus(ui, &res);
             if res.clicked() && enabled && !chosen {
                 if let Some(location) = location {
+                    self.content.pack_tab = false;
                     if location != self.content.location {
                         self.content = Content {
                             location,
@@ -134,6 +190,8 @@ impl Desktop {
                     } else {
                         self.go(Page::Mods);
                     }
+                } else if paired {
+                    self.content.pack_tab = true;
                 } else {
                     self.go(Page::Modpack);
                 }
@@ -208,7 +266,12 @@ pub(super) fn drop_zone(
     )
 }
 
-pub(super) fn empty_library(ui: &mut Ui, location: Location, enabled: bool) -> (bool, bool) {
+pub(super) fn empty_library(
+    ui: &mut Ui,
+    location: Location,
+    enabled: bool,
+    personal: bool,
+) -> (bool, bool) {
     let r = row(ui, 163.);
     let hovering = enabled && ui.input(|i| !i.raw.hovered_files.is_empty());
     surface(
@@ -229,7 +292,11 @@ pub(super) fn empty_library(ui: &mut Ui, location: Location, enabled: bool) -> (
     left(
         ui,
         pos2(x + 53., r.top() + 31.),
-        format!("No {kind} installed"),
+        if personal {
+            format!("Add your own {kind}")
+        } else {
+            format!("No {kind} installed")
+        },
         bold(22.),
         WHITE,
     );
@@ -407,7 +474,7 @@ impl Desktop {
         if server {
             self.imported_matches()?;
         }
-        if !server && self.content.location != Location::Mods {
+        if !server && (self.content.location != Location::Mods || self.friend.managed) {
             self.update_check_tick(ui)?;
         }
         section(ui, 1160., if server { 16. } else { 0. }, |ui| {
@@ -421,8 +488,10 @@ impl Desktop {
         let data = &self.content.data;
         let edits = enabled
             && self.content.checked
-            && (server || !self.hub.active(&self.id()) && !data.managed);
-        let writable = edits && (!data.managed || self.content.location.kind() != "mod");
+            && (server
+                || !self.hub.active(&self.id())
+                    && (!data.managed || self.friend.managed && data.rt.is_some()));
+        let writable = edits && (!server || !data.managed || self.content.location.kind() != "mod");
         if server && data.managed && self.content.location == Location::Mods {
             let msg = "Your modpack controls these mods. Customize to edit them individually.";
             let h =

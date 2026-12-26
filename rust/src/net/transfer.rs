@@ -208,13 +208,18 @@ pub(crate) fn from_server(request: RequestBuilder, job: &Job) -> Result<Transfer
 fn send_from(request: RequestBuilder, job: &Job, origin: Option<&'static str>) -> Result<Transfer> {
     job.check()?;
     let pool = runtime()?;
-    let response = pool.block_on(async {
+    // A new Windows TLS connection on a short-lived caller can retain
+    // two semaphore handles past thread exit. Poll the handshake on our
+    // long-lived network workers, including the cancellation branch.
+    let observer = job.clone();
+    let pending = pool.spawn(async move {
         tokio::select! {
             biased;
-            _=job.cancelled()=>anyhow::bail!("Operation cancelled"),
-            response=request.send()=>Ok(response.map_err(reqwest::Error::without_url)?)
+            _ = observer.cancelled() => anyhow::bail!("Operation cancelled"),
+            response = request.send() => Ok(response.map_err(reqwest::Error::without_url)?)
         }
-    })?;
+    });
+    let response = pool.block_on(pending).context("Network worker stopped")??;
     let status = response.status();
     let retry_after = response
         .headers()

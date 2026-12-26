@@ -117,13 +117,31 @@ impl Inbox {
         Ok(result)
     }
     pub fn unread_for(&self, id: &str) -> usize {
+        self.unread_matching(id, None)
+    }
+    pub(crate) fn unread_matching(&self, id: &str, identity: Option<&str>) -> usize {
         self.state
             .lock()
             .unwrap()
             .notices
             .iter()
-            .filter(|n| !n.read && n.server == id)
+            .filter(|n| !n.read && n.server == id && identity.is_none_or(|key| n.identity == key))
             .count()
+    }
+    /// Only a release observed for this exact installation can appear on
+    /// the overview. Reading its notification does not install the update.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn newer_for(&self, watch: &Watch) -> Option<Release> {
+        let saved = self.state.lock().unwrap();
+        let last = saved.last.get(&watch.server)?;
+        (last.identity == watch.identity
+            && last.seen.id != watch.installed.id
+            && last.seen.published > watch.installed.published
+            && (!last.seen.preview || watch.installed.preview)
+            && saved.notices.iter().any(|n| {
+                n.server == watch.server && n.identity == watch.identity && n.release == last.seen
+            }))
+        .then(|| last.seen.clone())
     }
     pub fn list_for(&self, id: &str) -> Vec<Notice> {
         self.state
@@ -348,6 +366,21 @@ fn timestamp(iso: &str) -> Result<i64> {
 }
 
 impl Watch {
+    /// The dashboard already reads this small header. Don't hash every
+    /// managed file or query a provider to draw an update card.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn from_header(server: &str, header: &serde_json::Value) -> Option<Self> {
+        if header["schemaVersion"] != 1 || header["modpackManaged"] != true {
+            return None;
+        }
+        let source: Source = serde_json::from_value(header["source"].clone()).ok()?;
+        let runtime = serde_json::from_value(header["runtime"].clone()).ok()?;
+        let options: Vec<String> =
+            serde_json::from_value(header["selectedOptionalFiles"].clone()).ok()?;
+        let identity = source.fingerprint(&runtime, &options).ok()?;
+        Self::new(server, &source, &identity).ok().flatten()
+    }
+
     fn new(server: &str, source: &Source, fingerprint: &str) -> Result<Option<Self>> {
         let id = match &source.identity {
             Identity::Modrinth { version_id, .. } => version_id,

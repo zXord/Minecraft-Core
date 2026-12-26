@@ -10,7 +10,13 @@ pub struct Invite {
     pub pin: String,
 }
 mod downloads;
+mod pack_delivery;
+pub(crate) use pack_delivery::PackDelivery;
+pub use pack_delivery::pack_download_size;
 mod host;
+pub(crate) mod legacy;
+mod reconcile;
+pub use reconcile::{Replacement, repair_copies};
 mod pairing;
 mod sharing;
 use sharing::Routes;
@@ -19,6 +25,7 @@ pub(crate) use sharing::has_catalog_ids;
 pub use sharing::server_downloads_allowed;
 pub(crate) use sharing::{DownloadsDisabled, RequestSource};
 pub(crate) mod tls;
+const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 use crate::{
     auth::{protect, unprotect},
     client::Target,
@@ -391,17 +398,54 @@ impl Session {
         Ok(next)
     }
     fn get(&self, path: &str, job: &Job) -> Result<Transfer> {
+        self.get_from(path, 0, job)
+    }
+    fn get_from(&self, path: &str, offset: u64, job: &Job) -> Result<Transfer> {
+        ensure!(
+            offset == 0 || path.starts_with("/api/client-pack/download/"),
+            "Unexpected partial request"
+        );
         let request = |token: &str| {
-            let req = self
-                .web
-                .get(format!("{}{path}", self.origin))
-                .header("x-session-token", token)
-                .timeout(Duration::from_secs(if path.contains("/download/") {
-                    600
+            // The host may need to read and index a large pack on first use.
+            let budget =
+                if path.contains("/download/") || path.starts_with("/api/client-pack/files/") {
+                    DOWNLOAD_TIMEOUT
                 } else {
-                    10
-                }));
-            from_server(req, job)
+                    Duration::from_secs(10)
+                };
+            let start = std::time::Instant::now();
+            let send = |web: &Client| {
+                let left = budget.saturating_sub(start.elapsed());
+                ensure!(!left.is_zero(), "Server request timed out");
+                let req = web
+                    .get(format!("{}{path}", self.origin))
+                    .header("x-session-token", token)
+                    .timeout(left);
+                let req = if offset == 0 {
+                    req
+                } else {
+                    req.header(reqwest::header::RANGE, format!("bytes={offset}-"))
+                };
+                from_server(req, job)
+            };
+            // A pooled peer can close between checkout and the first header.
+            // Replay one read on a new pinned connection within the original
+            // budget. Never replay a POST, an HTTP status or a partial body.
+            match send(&self.web) {
+                Err(error)
+                    if error
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(|e| e.is_request() && !e.is_connect() && !e.is_timeout()) =>
+                {
+                    job.check()?;
+                    ensure!(
+                        self.current_token()? == token,
+                        "Session changed during request"
+                    );
+                    send(&tls::transfer_client(&self.invite.pin)?)
+                }
+                result => result,
+            }
         };
         let token = self.current_token()?;
         let response = request(&token)?;
@@ -500,7 +544,10 @@ impl Session {
             "mods",
             &selected,
             RequestSource::from(provider).reviewed(&info),
-            Default::default(),
+            ContentScope {
+                host_mods: Some(files),
+                ..Default::default()
+            },
             job,
         )
     }
@@ -633,9 +680,43 @@ impl Session {
             );
             offers.push(offer);
         }
+        let mut replacements = BTreeMap::new();
+        if let Some(host) = scope.host_mods {
+            ensure!(kind == "mods", "Only mods can have renamed releases");
+            let imported = legacy::imports(root, &ownership, job)?;
+            let mut selected = unique.clone();
+            if let Some(review) = scope.review {
+                selected.extend(review.replaced.values().map(|r| r.current.to_lowercase()));
+            }
+            let mut previous = ownership.clone();
+            reconcile::extend(&mut previous, &imported);
+            replacements = reconcile::plan(root, host, &selected, &previous, &imported, job)?;
+            if let Some(review) = scope.review {
+                ensure!(
+                    review.replaced == replacements,
+                    "The list of renamed mods changed. Refresh first."
+                );
+            }
+            // Matching required files can join the ledger after a full
+            // review. Never adopt an optional file as a side effect.
+            if scope.review.is_some() {
+                selected.extend(
+                    host.iter()
+                        .filter(|r| r["required"] != false)
+                        .filter_map(|r| r["fileName"].as_str())
+                        .map(str::to_lowercase),
+                );
+            }
+            for (name, record) in imported {
+                if selected.contains(&name.to_lowercase()) || replacements.contains_key(&name) {
+                    ownership.insert(name, record.digest);
+                }
+            }
+        }
         for (name, hash) in &before {
             job.check()?;
             if unique.contains(&name.to_lowercase())
+                || replacements.contains_key(name)
                 || removals.is_some_and(|names| !names.contains(name))
             {
                 continue;
@@ -662,6 +743,7 @@ impl Session {
             routes,
         }
         .stage(&offers, &mut ownership, &mut batch, job)?;
+        reconcile::stage(root, &mut batch, &mut ownership, &replacements, job)?;
         if ownership != before {
             batch.json(&manifest, &ownership)?;
         }
@@ -724,6 +806,8 @@ pub use shared::{SharedAction, SharedRequest};
 #[derive(Default)]
 struct ContentScope<'a> {
     removals: Option<&'a [String]>,
+    host_mods: Option<&'a [Value]>,
+    review: Option<&'a Changes>,
     config: Option<crate::control::Client>,
     local: Option<(&'a crate::net::Web, crate::mods::Proposal)>,
 }
@@ -779,12 +863,24 @@ pub struct Changes {
     pub restore: std::collections::BTreeSet<String>,
     pub changed: Vec<String>,
     pub withdrawn: Vec<String>,
+    /// Old server filenames replaced by a verified release of the same mod.
+    pub replaced: BTreeMap<String, Replacement>,
     pub keep: Vec<String>,
+    /// An import with no proven replacement can be kept as a personal mod.
+    pub previous: Vec<String>,
     pub optional: usize,
 }
 impl Changes {
+    pub fn repairs(&self) -> usize {
+        self.replaced.values().filter(|r| r.installed).count()
+    }
     pub fn count(&self) -> usize {
-        self.missing.len() + self.changed.len() + self.withdrawn.len() + self.keep.len()
+        self.missing.len()
+            + self.changed.len()
+            + self.withdrawn.len()
+            + self.keep.len()
+            + self.previous.len()
+            + self.repairs()
     }
     pub fn ready(&self) -> bool {
         self.count() == 0
@@ -818,14 +914,16 @@ pub(crate) fn inspect_changes(
     let mut diff = Changes::default();
     let selected = selection.iter().map(String::as_str).collect::<HashSet<_>>();
     let mut names = HashSet::new();
-    let owned: BTreeMap<String, String> =
+    let mut owned: BTreeMap<String, String> =
         read_or_default(&root.child(&format!(".minecraft-core-synced-{kind}.json"))?)?;
+    let mut unselected = HashSet::new();
     let mut checks = Vec::with_capacity(offered.len());
     for row in offered {
         job.check()?;
         let name = text(row, "fileName")?;
         check_content(kind, name)?;
         if (kind != "mods" || row["required"] == false) && !selected.contains(name) {
+            unselected.insert(name.to_lowercase());
             if kind == "mods"
                 && !root.child(&format!("mods/{name}"))?.try_exists()?
                 && !root.child(&format!("mods/{name}.disabled"))?.try_exists()?
@@ -887,12 +985,29 @@ pub(crate) fn inspect_changes(
             Checked::Match(hash) => matched(name, hash),
         }
     }
+    let imported = if kind == "mods" {
+        let imported = legacy::imports(root, &owned, job)?;
+        reconcile::extend(&mut owned, &imported);
+        diff.replaced = reconcile::plan(root, offered, &names, &owned, &imported, job)?;
+        imported
+    } else {
+        BTreeMap::new()
+    };
     for name in owned.keys() {
         check_content(kind, name)?;
         if !names.contains(&name.to_lowercase())
+            && !diff.replaced.contains_key(name)
             && root.child(&format!("{kind}/{name}"))?.try_exists()?
         {
-            diff.withdrawn.push(name.clone());
+            if imported.contains_key(name) {
+                // A former server file without a proven successor needs
+                // an explicit choice. Never discard it during migration.
+                if !unselected.contains(&name.to_lowercase()) {
+                    diff.previous.push(name.clone());
+                }
+            } else {
+                diff.withdrawn.push(name.clone());
+            }
         }
     }
     if kind == "mods" && !diff.withdrawn.is_empty() {

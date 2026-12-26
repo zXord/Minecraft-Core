@@ -4,11 +4,18 @@
 use super::*;
 use crate::{profile::Server, runtime::Runtime, storage};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
+mod catalog;
+pub(super) use catalog::Summary;
+
 pub(super) const KIND: &str = "minecraft-core-lifecycle-restore-point";
-const LIMIT: u64 = 8 << 20;
+// Each file needs its own path, size and hexadecimal digest. Even a map
+// with ordinary short paths outgrows 8 MiB at about 60,000 files. Keep
+// this allowance specific to restore points, never to ordinary settings.
+const LIMIT: u64 = 64 << 20;
+const MAX_ENTRIES: usize = 200_000;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +72,32 @@ fn digest(text: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 fn entries_digest(entries: &[Entry]) -> Result<String> {
-    Ok(hex::encode(Sha256::digest(serde_json::to_vec(entries)?)))
+    // Hash the canonical JSON in bounded chunks. Avoid constructing a
+    // second copy of a large manifest while validating the first one.
+    use std::io::{BufWriter, Write};
+    let mut digest = Sha256::new();
+    let mut out = BufWriter::new(&mut digest);
+    serde_json::to_writer(&mut out, entries)?;
+    out.flush()?;
+    drop(out);
+    Ok(hex::encode(digest.finalize()))
+}
+
+// Count the same explicit parent entries as the ZIP writer. An oversized
+// inventory must fail before compressing gigabytes of server data.
+fn check_capacity<'a>(names: impl Iterator<Item = &'a str>, job: &Job) -> Result<()> {
+    let mut parents = HashSet::new();
+    for (i, name) in names.enumerate() {
+        job.check()?;
+        for (end, _) in name.match_indices('/') {
+            parents.insert(&name[..end]);
+        }
+        ensure!(
+            i + parents.len() < MAX_ENTRIES,
+            "A modpack restore point can contain up to 200,000 files and folders"
+        );
+    }
+    Ok(())
 }
 fn entries(path: &Path, job: &Job) -> Result<Vec<Entry>> {
     let files = archive::verified_entries(path, job)?;
@@ -103,7 +135,7 @@ impl Metadata {
                 && size > 0
                 && digest(&self.sha256)
                 && self.scope.schema_version == 1
-                && self.scope.entries.len() <= 200_000
+                && self.scope.entries.len() <= MAX_ENTRIES
                 && self.scope_sha256 == self.scope.scope_sha256
                 && self.scope_sha256 == entries_digest(&self.scope.entries)?,
             "Invalid restore point metadata"
@@ -161,38 +193,8 @@ impl Metadata {
         );
         Ok(())
     }
-    pub(super) fn summary(&self) -> Value {
-        json!({"createdAt":self.created_at,"sha256":self.sha256,"kind":self.kind})
-    }
-    pub(super) fn pinned(&self) -> bool {
-        !self.pins.is_empty()
-    }
     pub(super) fn verify_history(&self, root: &Root) -> Result<()> {
-        let records = crate::packs::state::history(root)?;
-        self.link(&records)?;
-        Ok(())
-    }
-    fn link(&self, records: &[Value]) -> Result<usize> {
-        let mut rows = records
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v["restorePointId"] == self.id);
-        let (i, row) = rows
-            .next()
-            .context("This restore point has no linked operation")?;
-        ensure!(
-            rows.next().is_none()
-                && row["outcome"] == "completed"
-                && row["operationId"] == self.operation_id
-                && row["restorePointSha256"] == self.sha256
-                && row["sourceRevision"] == self.source_revision
-                && row["sourceRuntime"] == json!(self.source_runtime)
-                && row.get("restorePointTotalBytes").is_none_or(|v| v
-                    .as_str()
-                    .is_some_and(|text| text == self.scope.total_bytes.to_string())),
-            "The recorded operation does not match its restore point"
-        );
-        Ok(i)
+        catalog::History::from(self).verify_history(root)
     }
     pub(super) fn verify_contents(&self, path: &Path, job: &Job) -> Result<()> {
         let mut expected = self
@@ -242,17 +244,16 @@ pub(crate) fn available(root: &Root, history: &mut [Value]) -> Result<Vec<Backup
         let Some(name) = name.to_str().filter(|n| n.ends_with(".zip")) else {
             continue;
         };
-        if name.starts_with("restore-point-") {
-            let Ok(Some(point)) = metadata(root, name) else {
-                continue;
-            };
-            let Ok(i) = point.link(history) else {
+        let Ok((backup, data, point)) = read_record(root, name) else {
+            continue;
+        };
+        if let Some(point) = point {
+            let Ok(i) = point.history.link(history) else {
                 continue;
             };
             history[i]["safetyPoint"] = name.into();
-            items.push(read_info(root, name)?.0);
-        } else if let Ok((backup, data)) = read_info(root, name)
-            && backup.scope == Scope::Full
+            items.push(backup);
+        } else if backup.scope == Scope::Full
             && backup.trigger == "pre-update"
             && data["sha256"].as_str().is_some_and(digest)
         {
@@ -272,6 +273,18 @@ pub(crate) fn metadata(root: &Root, name: &str) -> Result<Option<Metadata>> {
     if !name.starts_with("restore-point-") {
         return Ok(None);
     }
+    let (_archive, info) = inspect_archive(root, &zip)?;
+    let bytes = read_manifest(root, &meta)?;
+    Ok(Some(parse_manifest(&bytes, name, info.len())?))
+}
+
+fn parse_manifest(bytes: &[u8], name: &str, length: u64) -> Result<Metadata> {
+    let data: Metadata = serde_json::from_slice(bytes)?;
+    data.validate(name, length)?;
+    Ok(data)
+}
+
+fn read_manifest(root: &Root, meta: &str) -> Result<Vec<u8>> {
     let pending = format!(
         "{}.pending.json",
         meta.strip_suffix(".json")
@@ -281,12 +294,11 @@ pub(crate) fn metadata(root: &Root, name: &str) -> Result<Option<Metadata>> {
         !root.child(&pending)?.try_exists()?,
         "There is an unfinished restore point"
     );
-    let data: Metadata = serde_json::from_slice(&storage::bytes(&root.child(&meta)?, LIMIT)?)?;
-    data.validate(name, root.child(&zip)?.metadata()?.len())?;
-    Ok(Some(data))
+    storage::bytes(&root.child(meta)?, LIMIT)
 }
 
-pub(super) fn publish(root: &Root, job: &Job, items: &[(String, PathBuf)]) -> Result<Backup> {
+pub(super) fn publish(root: &Root, job: &Job, items: &archive::Sources) -> Result<Backup> {
+    check_capacity(items.names(), job)?;
     let dir = root.dir("backups")?;
     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let token = Uuid::new_v4();
@@ -299,7 +311,7 @@ pub(super) fn publish(root: &Root, job: &Job, items: &[(String, PathBuf)]) -> Re
         "Restore point already exists"
     );
     let mut temp = tempfile::NamedTempFile::new_in(dir.path())?;
-    archive::write_zip(temp.as_file_mut(), items, 1, job, true)?;
+    items.write(temp.as_file_mut(), 1, job, true)?;
     temp.as_file().sync_all()?;
     let size = temp.as_file().metadata()?.len();
     let entries = entries(temp.path(), job)?;
@@ -323,7 +335,7 @@ pub(super) fn publish(root: &Root, job: &Job, items: &[(String, PathBuf)]) -> Re
         kind: KIND.into(),
         id: format!("restore-{token}"),
         name: name.clone(),
-        sha256: sha256(temp.path())?,
+        sha256: archive_digest(temp.as_file_mut(), job)?,
         size,
         scope_sha256,
         scope,
@@ -337,10 +349,82 @@ pub(super) fn publish(root: &Root, job: &Job, items: &[(String, PathBuf)]) -> Re
     let json = serde_json::to_vec(&metadata)?;
     ensure!(
         json.len() as u64 <= LIMIT,
-        "Restore point metadata exceeds 8 MiB"
+        "Restore point metadata exceeds 64 MiB"
     );
-    job.check()?;
-    temp.persist_noclobber(&archive_path)?;
-    storage::write_bytes(&metadata_path, &json)?;
+    publish_pair(temp, &archive_path, &metadata_path, &json, job)?;
     Ok(read_info(root, &name)?.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_restore_point_invalidates_the_previous_review_even_at_the_same_size() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let root = Root::open(temp.path())?;
+        Server::default().save(&root)?;
+        let point = create(&root, Scope::Full, "pre-update", &Job::default())?;
+        let (zip, json) = paths(&point.name)?;
+        let zip = root.child(&zip)?;
+        let json = root.child(&json)?;
+        let mut data: Metadata = serde_json::from_slice(&fs::read(&json)?)?;
+        // Keep length and timestamp constant. The ZIP and its digest never change.
+        let write = |record: &Metadata| -> Result<()> {
+            let mut bytes = serde_json::to_vec(record)?;
+            bytes.resize(1 << 20, b' ');
+            fs::write(&json, bytes)?;
+            fs::File::options()
+                .write(true)
+                .open(&json)?
+                .set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+            Ok(())
+        };
+        write(&data)?;
+        let original = list(&root)?;
+        assert_eq!(original.len(), 1);
+        assert_eq!(list(&root)?, original);
+        data.pins.push("in-use".into());
+        write(&data)?;
+        let pinned = list(&root)?;
+        assert_eq!(pinned.len(), 1);
+        assert!(delete_reviewed(&root, &pinned, &Job::default()).is_err());
+        data.pins.clear();
+        write(&data)?;
+        assert!(delete_reviewed(&root, &pinned, &Job::default()).is_err());
+        assert_eq!(list(&root)?, original);
+        let pending = json.with_extension("pending.json");
+        fs::write(&pending, b"{}")?;
+        assert!(list(&root)?.is_empty());
+        fs::remove_file(pending)?;
+        let other = root.child("backups/restore-point-other.zip")?;
+        fs::copy(&zip, &other)?;
+        fs::copy(&json, other.with_extension("json"))?;
+        assert_eq!(list(&root)?, original);
+        data.scope.total_bytes += 1;
+        write(&data)?;
+        assert!(list(&root)?.is_empty());
+        data.scope.total_bytes -= 1;
+        write(&data)?;
+        assert_eq!(list(&root)?, original);
+        fs::File::options()
+            .write(true)
+            .open(&zip)?
+            .set_len(point.size + 1)?;
+        assert!(list(&root)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn count_parent_directories_once_before_writing_a_restore_point() -> Result<()> {
+        let job = Job::default();
+        let leaf = "world/region/part.mca";
+        let names = |n| std::iter::repeat_n(leaf, n);
+        check_capacity(names(MAX_ENTRIES - 2), &job)?;
+        assert!(check_capacity(names(MAX_ENTRIES - 1), &job).is_err());
+        job.cancel();
+        assert!(check_capacity(names(1), &job).is_err());
+        Ok(())
+    }
 }

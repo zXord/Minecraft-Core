@@ -189,7 +189,7 @@ impl Desktop {
             move |hub, job| {
                 let root = hub.server(&id)?;
                 ensure!(
-                    Server::load(&root)?.stamp == state && backup::list(&root)? == items,
+                    Server::load(&root)?.stamp == state,
                     "Backups or settings changed. Review cleanup again."
                 );
                 backup::prune(&root, &items, &names, &job)

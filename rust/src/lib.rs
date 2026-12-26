@@ -8,6 +8,8 @@ pub mod control;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 pub mod diagnostics;
+#[cfg(feature = "desktop")]
+mod folder_import;
 pub mod install;
 pub mod job;
 pub mod management;
@@ -24,3 +26,18 @@ pub mod schedule;
 pub mod storage;
 pub mod transaction;
 pub mod update;
+
+/// For isolated I/O regression tests run with a single test thread.
+#[cfg(all(test, windows))]
+pub(crate) fn test_io_counters()
+-> std::io::Result<windows_sys::Win32::System::Threading::IO_COUNTERS> {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
+    };
+    let mut counters = IO_COUNTERS::default();
+    // SAFETY: the current-process pseudo-handle is valid and the output is writable.
+    if unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut counters) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(counters)
+}

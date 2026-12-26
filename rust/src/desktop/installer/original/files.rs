@@ -13,8 +13,7 @@ use windows_sys::Win32::{
     Foundation::{GENERIC_READ, GENERIC_WRITE},
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FileDispositionInfo,
-        GetFileInformationByHandle, SetFileInformationByHandle,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, GetFileInformationByHandle,
     },
 };
 
@@ -100,31 +99,13 @@ impl Batch {
         let result = self
             .0
             .iter()
-            .try_for_each(|f| disposition(f, true))
+            .try_for_each(|f| storage::set_delete_on_close(f, true))
             .and_then(|()| unregister());
         if result.is_err() {
             for file in &self.0 {
-                let _ = disposition(file, false);
+                let _ = storage::set_delete_on_close(file, false);
             }
         }
         result
     }
-}
-
-fn disposition(file: &File, remove: bool) -> Result<()> {
-    let info = FILE_DISPOSITION_INFO { DeleteFile: remove };
-    // SAFETY: this owned handle was opened with DELETE. The disposition
-    // structure and its exact byte count stay valid through the call.
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileDispositionInfo,
-            std::ptr::from_ref(&info).cast(),
-            size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    Ok(())
 }

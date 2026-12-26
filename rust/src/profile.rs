@@ -16,9 +16,13 @@ pub(crate) mod legacy;
 #[cfg(feature = "desktop")]
 pub(crate) mod ownership;
 mod recovery;
+#[cfg(feature = "desktop")]
+pub(crate) mod relocation;
 #[cfg(any(all(windows, feature = "distribution"), all(test, feature = "desktop")))]
 pub(crate) mod removal;
 pub(crate) mod versions;
+#[cfg(feature = "desktop")]
+pub(crate) mod world_header;
 
 type Extras = BTreeMap<String, Value>;
 
@@ -515,6 +519,50 @@ impl Server {
     }
 }
 
+/// Never treat a system directory, a user profile or its standard folders as
+/// an instance, even if a game configuration has been copied into it.
+fn check_dedicated_folder(path: &Path) -> Result<()> {
+    for key in [
+        "WINDIR",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "PROGRAMDATA",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "HOME",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            let folder = Path::new(&value);
+            ensure!(
+                !folder.starts_with(path) && !crate::storage::same_path(path, folder),
+                "Protected folder"
+            );
+            if matches!(key, "USERPROFILE" | "HOME") {
+                for name in [
+                    "Desktop",
+                    "Documents",
+                    "Downloads",
+                    "Pictures",
+                    "Videos",
+                    "Music",
+                ] {
+                    ensure!(
+                        !crate::storage::same_path(path, &folder.join(name)),
+                        "Protected folder"
+                    );
+                }
+            }
+        }
+    }
+    ensure!(
+        !std::env::current_exe()?.starts_with(path),
+        "This folder contains the application"
+    );
+    Ok(())
+}
+
 impl Profile {
     /// Include every registered instance in the folder. Older clients could
     /// share a directory with a server. Permanent deletion requires a single
@@ -531,24 +579,7 @@ impl Profile {
             item.path == path && !super::storage::overlaps(path, self.root.path()),
             "Cannot remove the profile folder or a linked folder"
         );
-        for key in [
-            "WINDIR",
-            "ProgramFiles",
-            "ProgramFiles(x86)",
-            "PROGRAMDATA",
-            "USERPROFILE",
-            "APPDATA",
-            "LOCALAPPDATA",
-            "TEMP",
-        ] {
-            if let Some(folder) = std::env::var_os(key) {
-                ensure!(!Path::new(&folder).starts_with(path), "Protected folder");
-            }
-        }
-        ensure!(
-            !std::env::current_exe()?.starts_with(path),
-            "This folder contains the application"
-        );
+        check_dedicated_folder(path)?;
         let config = if item.kind == Kind::Server {
             SERVER_CONFIG
         } else {
@@ -636,7 +667,7 @@ fn removal_guards(affected: &[Instance]) -> Result<Vec<File>> {
                 ensure!(
                     !crate::transaction::needs_recovery(&root)?
                         && !root.child(crate::client::PENDING)?.try_exists()?,
-                    "Complete recovery before removing files"
+                    "Complete recovery before moving or removing files"
                 );
             }
             if instance.kind == Kind::Server || root.child(SERVER_CONFIG)?.is_file() {
@@ -645,4 +676,21 @@ fn removal_guards(affected: &[Instance]) -> Result<Vec<File>> {
         }
     }
     Ok(guards)
+}
+
+#[cfg(all(test, windows, feature = "desktop"))]
+fn test_junction(junction: &Path, target: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let status = std::process::Command::new(
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe")
+    )
+    .creation_flags(0x08000000)
+    .args(["-NoProfile", "-NonInteractive", "-Command",
+        "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET | Out-Null"])
+    .env("TEST_LINK", junction)
+    .env("TEST_TARGET", target)
+    .status()?;
+    assert!(status.success());
+    Ok(())
 }

@@ -120,9 +120,9 @@ impl Page<'_> {
                 cfg.allow_server_downloads
             ),
             if cfg.allow_server_downloads {
-                "Invited players can download shared mods, shaders and resource packs here."
+                "Players can get shared files and the paired client pack here."
             } else {
-                "Players need a Modrinth match or a local copy. Modpack downloads stay separate."
+                "Players need a local copy or a download from the publisher."
             }
         )?;
         let restart = &cfg.auto_restart;

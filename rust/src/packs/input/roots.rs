@@ -77,6 +77,7 @@ impl Bundle {
         );
         let mut selected = Bundle {
             source: self.source.clone(),
+            delivery: self.delivery.clone(),
             #[cfg(feature = "desktop")]
             download: self.download.clone(),
             side: self.side,

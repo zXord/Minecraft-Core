@@ -60,6 +60,7 @@ fn same_offer(a: Option<&&Value>, b: Option<&&Value>) -> bool {
             "checksum",
             "sha256",
             "projectId",
+            "primaryModId",
             "versionId",
             "required",
         ]
@@ -223,7 +224,8 @@ impl Session {
                 ContentScope {
                     removals: Some(&[]),
                     config: Some(config),
-                    local: None,
+                    host_mods: (kind == "mods").then_some(current),
+                    ..Default::default()
                 },
                 job,
             );
@@ -235,7 +237,16 @@ impl Session {
         );
         let manifest = format!(".minecraft-core-synced-{kind}.json");
         let mut owned: BTreeMap<String, String> = read_or_default(&root.child(&manifest)?)?;
+        let original = owned.clone();
+        let imported = if kind == "mods" {
+            legacy::imports(root, &owned, job)?
+        } else {
+            BTreeMap::new()
+        };
         for name in names {
+            if let Some(record) = imported.get(name) {
+                owned.insert(name.clone(), record.digest.clone());
+            }
             job.check()?;
             let digest = owned
                 .get(name)
@@ -261,6 +272,7 @@ impl Session {
             if matches!(action, SharedAction::Remove | SharedAction::Keep) {
                 owned.remove(name);
                 if action == SharedAction::Keep {
+                    legacy::keep(root, &mut batch, name, src, job)?;
                     continue;
                 }
             } else {
@@ -272,7 +284,7 @@ impl Session {
             }
             batch.remove(from)?;
         }
-        if matches!(action, SharedAction::Remove | SharedAction::Keep) {
+        if owned != original {
             batch.json(&manifest, &owned)?;
         }
         commit(root, batch, Some(&config), job)?;
@@ -381,6 +393,7 @@ impl Session {
             .iter()
             .chain(&changes.changed)
             .chain(&changes.withdrawn)
+            .chain(changes.replaced.values().map(|r| &r.current))
         {
             job.check()?;
             let key = name.to_lowercase();
@@ -409,6 +422,8 @@ impl Session {
             source.reviewed(&info),
             ContentScope {
                 removals: Some(&changes.withdrawn),
+                host_mods: Some(current),
+                review: Some(&changes),
                 config: None,
                 local,
             },

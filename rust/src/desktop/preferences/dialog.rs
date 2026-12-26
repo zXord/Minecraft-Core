@@ -392,6 +392,32 @@ impl Desktop {
                 &mut self.settings.start_minimized,
             );
         }
+        if self.legacy_source.is_some() {
+            let space = row(ui, 22.);
+            rule(ui, space.left(), space.center().y, space.width(), BORDER);
+            let line = row(ui, 40.);
+            let dirty = self.settings_changed();
+            if ActionStyle::Quiet.button(
+                ui,
+                at(line.left(), line.top(), 232., 40.),
+                Some(Icon::FolderOpen),
+                "Import from Minecraft Core",
+                !self.busy() && !dirty,
+                15.,
+            ) {
+                let result = self.choose_legacy_import(true);
+                self.handle(result);
+            }
+            if dirty {
+                left(
+                    ui,
+                    line.left_center() + vec2(248., 0.),
+                    "Save or cancel changes first.",
+                    regular(14.),
+                    DIM,
+                );
+            }
+        }
     }
     fn logging_settings(&mut self, ui: &mut Ui) {
         self.startup_banner(ui);

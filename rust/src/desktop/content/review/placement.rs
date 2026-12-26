@@ -48,10 +48,43 @@ impl Content {
     }
 
     pub(in crate::desktop::content) fn show_review(&mut self, mut review: InstallReview) {
+        if self
+            .proposal
+            .as_ref()
+            .is_none_or(|old| old.request.release.id != review.request.release.id)
+        {
+            self.extra_open = false;
+        }
+        // A client-only optional project can already exist outside the
+        // requested destinations. Never propose installing another copy.
+        review.plan.optional.retain(|dep| {
+            !self.data.items.iter().any(|m| {
+                matches!(m.location, Location::Mods | Location::Shared) && m.matches_dependency(dep)
+            })
+        });
+        let parent = review
+            .guide
+            .rows
+            .first()
+            .map(|r| r.title.clone())
+            .unwrap_or_default();
+        let shared = review
+            .plan
+            .groups
+            .iter()
+            .any(|g| g.location == Location::Shared);
         for row in &mut review.guide.rows {
-            let (other, side) = match row.choice {
-                Some(Side::Client) => (Location::Mods, "server"),
-                Some(Side::Server) => (Location::Shared, "client"),
+            row.installed = self
+                .data
+                .items
+                .iter()
+                .position(|m| m.project_id == row.project && m.mod_icon().is_some());
+            if row.role == guide::Role::Requested {
+                continue;
+            }
+            let (other, side, target) = match row.target {
+                Side::Client if shared => (Location::Mods, "server", "client"),
+                Side::Server => (Location::Shared, "client", "server"),
                 _ => continue,
             };
             if let Some(item) = self.data.items.iter().find(|m| {
@@ -62,6 +95,19 @@ impl Content {
                 row.detail = if !item.enabled {
                     format!("Disabled copy on the {side}")
                 } else if item.project_id == row.project && item.version_id == row.version {
+                    if review.guide.required == 1
+                        && row.role == guide::Role::Required
+                        && row.changes.is_empty()
+                        && review.guide.linked.is_none()
+                        && review.plan.groups.iter().all(|g| {
+                            g.files
+                                .first()
+                                .is_some_and(|f| f.project == review.request.release.project)
+                        })
+                    {
+                        review.guide.missing_copy =
+                            Some(format!("{parent} needs {} on the {target}.", row.title));
+                    }
                     format!("Already on the {side}  ·  {}", item.version)
                 } else {
                     format!("Different copy on the {side}")
@@ -74,10 +120,23 @@ impl Content {
 }
 
 impl Placement {
+    pub(in crate::desktop::content) fn accepts(
+        &self,
+        kind: Kind,
+        location: Location,
+        dep: &catalog::Dependency,
+    ) -> bool {
+        dep.project_id
+            .as_ref()
+            .and_then(|id| self.projects.get(id))
+            .and_then(Project::support)
+            .is_none_or(|support| support.accepts(Side::target(location, kind)))
+    }
+
     pub(in crate::desktop::content) fn review(
         self,
-        request: Request,
-        plan: Proposal,
+        mut request: Request,
+        mut plan: Proposal,
         kind: Kind,
         selected: Option<Item>,
         hub: &Hub,
@@ -107,6 +166,10 @@ impl Placement {
         let copies =
             mods::Copies::resolve(&hub.web, &request, &plan, choices, self.inventory, job)?;
         let guide = Guide::load(&copies, &plan, &request, kind, self.projects, &hub.web, job)?;
+        let applicable =
+            |dep: &catalog::Dependency| guide.optional_side(dep, &request.target, kind).is_some();
+        plan.optional.retain(applicable);
+        request.optional.retain(applicable);
         if let Some(group) = &copies.group {
             for file in &group.files {
                 if let Some(row) = guide

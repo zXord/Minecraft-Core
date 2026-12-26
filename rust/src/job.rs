@@ -26,14 +26,41 @@ pub(crate) enum PackStep {
     Changes,
     Capacity,
 }
+/// Discovery has no denominator. Writing, extraction and contents checks
+/// count uncompressed bytes. Copy and checksum count bytes in the ZIP.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BackupStep {
+    Scan,
+    Write { files: usize, count: usize },
+    Seal,
+    Contents,
+    Extract,
+    Export,
+    Verify,
+    Ready,
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct Progress {
     pub(crate) pack_step: Option<PackStep>,
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub(crate) backup: Option<BackupStep>,
+    pub(crate) catalog: bool,
     pub label: String,
     pub completed: u64,
     pub total: u64,
 }
 impl Progress {
+    pub(crate) fn percent(&self) -> Option<u64> {
+        self.completed
+            .saturating_mul(100)
+            .checked_div(self.total)
+            .map(|n| n.min(100))
+    }
+    /// Progress through distinct catalog projects, once the total is known.
+    pub fn catalog_percent(&self) -> Option<u64> {
+        if self.catalog { self.percent() } else { None }
+    }
     pub fn fraction(&self) -> f32 {
         (self.completed as f32 / self.total.max(1) as f32).clamp(0.0, 1.0)
     }
@@ -51,8 +78,10 @@ enum Commit {
 pub struct Job {
     downloads: Option<downloads::Tracker>,
     meter: Option<Arc<Mutex<meter::Meter>>>,
+    counted_download: bool,
     cancelled: CancellationToken,
     progress: Arc<Mutex<Progress>>,
+    catalog_range: Option<(u64, u64)>,
     committing: Arc<Mutex<Commit>>,
 }
 impl Job {
@@ -106,8 +135,49 @@ impl Job {
         };
     }
     pub fn report(&self, label: impl Into<String>, completed: u64, total: u64) {
+        self.set_progress(label.into(), completed, total, false, None);
+    }
+    pub(crate) fn backup_step(&self, step: BackupStep, done: u64, total: u64) {
+        let label = match step {
+            BackupStep::Scan => "Scanning files",
+            BackupStep::Write { .. } => "Creating restore point",
+            BackupStep::Seal => "Finishing archive",
+            BackupStep::Contents => "Checking backup files",
+            BackupStep::Extract => "Extracting backup",
+            BackupStep::Export => "Copying backup",
+            BackupStep::Verify => "Checking backup",
+            BackupStep::Ready => "Backup complete",
+        };
+        self.set_progress(label.into(), done, total, false, Some(step));
+    }
+    /// Share the cancellation token and meter while counting distinct projects
+    /// across multiple libraries. Reading local files is a separate phase.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn catalog_range(&self, offset: u64, total: u64) -> Self {
+        Self {
+            catalog_range: Some((offset, total)),
+            ..self.clone()
+        }
+    }
+    pub(crate) fn catalog_step(&self, label: String, done: u64, count: u64) {
+        let (offset, total) = self.catalog_range.unwrap_or((0, count));
+        self.set_progress(
+            label,
+            offset.saturating_add(done).min(total),
+            total,
+            true,
+            None,
+        );
+    }
+    fn set_progress(
+        &self,
+        label: String,
+        completed: u64,
+        total: u64,
+        catalog: bool,
+        backup: Option<BackupStep>,
+    ) {
         let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        let label = label.into();
         if label != p.label
             && let Some(meter) = &self.meter
         {
@@ -119,6 +189,8 @@ impl Job {
         }
         *p = Progress {
             pack_step: p.pack_step,
+            backup,
+            catalog,
             label,
             completed,
             total,

@@ -1,119 +1,6 @@
-//! Exercise the real CPU painter as well as the egui layout pass.
-//! These timings exclude the desktop compositor and physical mouse latency.
 use super::*;
-use egui::{Event as Input, Pos2, epaint::Shape};
-use egui_software_backend::BufferMutRef;
-
-fn label(shapes: &[egui::epaint::ClippedShape], name: &str) -> Pos2 {
-    shapes
-        .iter()
-        .rev()
-        .find_map(|s| match &s.shape {
-            Shape::Text(t) if t.galley.text() == name => Some(t.visual_bounding_rect().center()),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("Missing control {name}"))
-}
-
-fn click(pos: Pos2, pressed: bool) -> Input {
-    Input::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    }
-}
-
-struct Surface {
-    renderer: style::backdrop::Renderer,
-    pixels: Vec<[u8; 4]>,
-    width: usize,
-    height: usize,
-    tick: u64,
-}
-impl Surface {
-    fn new(width: usize, height: usize) -> Self {
-        Self {
-            renderer: Default::default(),
-            pixels: vec![[0; 4]; width * height],
-            width,
-            height,
-            tick: 0,
-        }
-    }
-
-    fn frame(
-        &mut self,
-        app: &mut Desktop,
-        events: Vec<Input>,
-    ) -> (Vec<egui::epaint::ClippedShape>, [u128; 3]) {
-        self.tick += 1;
-        // Include the once-per-second lighting update in the hover samples.
-        app.fixture_time = Some(scene::sky::Moment::at_second(
-            330 * 60 + (self.tick / 60) as u32,
-        ));
-        let ctx = app.ctx.clone();
-        let time = self.tick as f64 / 60.;
-        scene::motion::Frame::sample(&ctx, 12, time as f32);
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(
-                Pos2::ZERO,
-                vec2(self.width as f32, self.height as f32),
-            )),
-            time: Some(time),
-            events,
-            ..Default::default()
-        };
-        let start = Instant::now();
-        let out = ctx.run(input, |ctx| app.draw(ctx));
-        let layout = start.elapsed();
-        let shapes = out.shapes.clone();
-        let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
-        let paint = Instant::now();
-        style::backdrop::paint(
-            &mut self.renderer,
-            &mut BufferMutRef::new(&mut self.pixels, self.width, self.height),
-            &meshes,
-            out.textures_delta,
-            out.pixels_per_point,
-        );
-        let total = start.elapsed();
-        (
-            shapes,
-            [
-                layout.as_micros(),
-                paint.elapsed().as_micros(),
-                total.as_micros(),
-            ],
-        )
-    }
-
-    fn sample(&mut self, app: &mut Desktop, phase: &str, targets: &[Pos2]) {
-        let mut times = vec![];
-        for i in 0..68 {
-            let target = targets[i % targets.len()];
-            let (_, time) = self.frame(app, vec![Input::PointerMoved(target)]);
-            if i >= 8 {
-                times.push(time);
-            }
-        }
-        let percentile = |field: usize, p: usize| {
-            let mut values: Vec<_> = times.iter().map(|t| t[field]).collect();
-            values.sort_unstable();
-            values[(values.len() * p).div_ceil(100) - 1]
-        };
-        println!(
-            "HOVER width={} mode={phase} frames={} layout50_us={} raster50_us={} total50_us={} total95_us={} max_us={}",
-            self.width,
-            times.len(),
-            percentile(0, 50),
-            percentile(1, 50),
-            percentile(2, 50),
-            percentile(2, 95),
-            percentile(2, 100)
-        );
-    }
-}
+use crate::desktop::test_surface::{Surface, click, label};
+use egui::Event as Input;
 
 fn fixture(root: &Root) -> Result<Desktop> {
     let host = root.dir("server")?;
@@ -168,6 +55,90 @@ fn open_review(app: &mut Desktop) {
         plan,
         selected: None,
     });
+}
+
+#[test]
+#[ignore = "Time full clock updates separately from ordinary hover frames"]
+fn clock_frame_paint_times() -> Result<()> {
+    for (width, height) in [(800, 600), (1200, 800), (1920, 1080), (2560, 1440)] {
+        let tmp = tempfile::tempdir()?;
+        let mut app = fixture(&Root::open(tmp.path())?)?;
+        let mut screen = Surface::new(width, height);
+        for _ in 0..4 {
+            screen.frame(&mut app, vec![]);
+        }
+        open_review(&mut app);
+        screen.sample_clock(&mut app);
+    }
+    Ok(())
+}
+
+/// Exercise a changing backdrop and an interactive menu in one process.
+/// A quarter second between clock samples covers 24 in-app hours in six
+/// hours without continuously occupying a core. No real window or account.
+#[test]
+#[ignore = "A full day of 1200 × 800 clock frames and 1,440 location menu cycles"]
+fn clock_and_location_menu_endurance() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let minutes = std::env::var("MC_QA_CLOCK_MINUTES")
+        .unwrap_or_else(|_| "1440".into())
+        .parse::<u32>()?;
+    anyhow::ensure!((1..=1440).contains(&minutes));
+    let tmp = tempfile::tempdir()?;
+    let mut app = fixture(&Root::open(tmp.path())?)?;
+    let mut screen = Surface::new(1200, 800);
+    for _ in 0..4 {
+        screen.frame(&mut app, vec![]);
+    }
+    open_review(&mut app);
+    for _ in 0..4 {
+        screen.frame(&mut app, vec![]);
+    }
+    let location = label(&screen.frame(&mut app, vec![]).0, "Server Only");
+    let mut target = location;
+    let mut times = Vec::with_capacity(3600);
+    let start = Instant::now();
+    for second in 0..minutes * 60 {
+        if second % 30 == 0 {
+            for down in [true, false] {
+                screen.frame(
+                    &mut app,
+                    vec![Input::PointerMoved(location), click(location, down)],
+                );
+            }
+            for _ in 0..4 {
+                screen.frame(&mut app, vec![]);
+            }
+            let (out, _) = screen.frame(&mut app, vec![]);
+            if second % 60 == 0 {
+                target = label(&out, "Client & Server");
+            } else {
+                assert!(!egui::Popup::is_any_open(&app.ctx));
+                target = label(&out, "Server Only");
+            }
+        }
+        screen.next_clock_second();
+        let hover = if second % 2 == 0 { location } else { target };
+        let (out, timing) = screen.frame(&mut app, vec![Input::PointerMoved(hover)]);
+        let _ = label(&out, "Server Only");
+        times.push(timing[2]);
+        if times.len() == 3600 {
+            times.sort_unstable();
+            println!(
+                "DAY hours={} cycles={} elapsed_s={} p50_us={} p95_us={} max_us={}",
+                (second + 1) / 3600,
+                (second + 1) / 60,
+                start.elapsed().as_secs(),
+                times[1799],
+                times[3419],
+                times[3599],
+            );
+            times.clear();
+        }
+        let due = Duration::from_millis(250 * u64::from(second + 1));
+        std::thread::sleep(due.saturating_sub(start.elapsed()));
+    }
+    Ok(())
 }
 
 #[test]

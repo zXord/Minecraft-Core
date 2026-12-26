@@ -12,7 +12,9 @@ Back up important worlds before an upgrade. **Open existing** and **Open existin
 
 ### Import from Minecraft Core
 
-The installed launcher keeps its own list of profiles. Open the profile switcher at the top left and choose **Import from Minecraft Core** if the original list is available. On an empty launcher the option also appears on the welcome screen. Choose **Add** to link a client or server without moving its files. Review any saved automatic startup, sharing and backup settings before adding a server. Choose **Set up** to finish an incomplete server. For a missing folder, restore the folder or open its current location manually.
+When the installed launcher finds previous profiles missing from its list, it asks once whether you want to review them. Choose **Review profiles** to see the list or **Skip** to continue. Neither choice adds anything automatically. To return later, open **App settings → General → Import from Minecraft Core**. This option appears when Core Launcher detects the old configuration.
+
+Choose **Add** for each client or server you want to link, then **Done**. The files stay in place. Review any saved automatic startup, sharing and backup settings before adding a server. Choose **Set up** to finish an incomplete server. For a missing folder, restore the folder or open its current location manually.
 
 The import leaves your current profiles in place. Sign in again to play and ask the host for a new invite. Core leaves the old account store and launcher preferences alone.
 
@@ -50,7 +52,7 @@ Repairs reuse saved exclusions without querying the catalog again. If an older i
 
 A bundled world in `config/<namespace>/saves/<template>` can contain Minecraft’s temporary session marker. Core skips the standard three-byte marker only when there is a `level.dat` beside it. Packs still cannot replace a running world’s lock or install files directly into a player’s `saves` folder.
 
-For a new modpack server, **Install and start** keeps the game process that passed the startup check. If you turn off **Start server after install**, the app runs the check privately and stops the game. You can invite players later.
+For a new modpack server, **Install and start** starts Minecraft once and leaves it running. Turn off **Start server after install** to install and check the files without starting Minecraft. **Install, then import** also waits for you to choose **Start server** so you can bring over an existing world first.
 
 **This computer only** limits Minecraft and invite sharing to this PC. Mods can run separate services. The launcher recognizes common [Simple Voice Chat](https://modrepo.de/minecraft/voicechat/wiki/server_config) JAR names and temporarily sets its voice address to `127.0.0.1` for local launches and private verification. It restores the previous address after shutdown and keeps other edits. After an abrupt launcher termination, check `bind_address` before hosting for others. Review network settings for other mods, plugins and renamed JARs separately.
 
@@ -68,19 +70,45 @@ For a new modpack server, **Install and start** keeps the game process that pass
 - For local packs, choose or drop another supported client archive. Core cannot check whether a local archive is from the same author.
 - Review optional files and memory, then select **Install version**. With existing worlds, check the pack author’s upgrade instructions before **Install & switch**. Releases share your worlds. Each keeps its own mod edits and uses additional disk space. **Switch back** reopens that release with your current saves. Core checks Microsoft sign-in and game ownership before play.
 
-For a hosted modpack, stop the server and use **Content → Modpack → Versions**. Choose **Browse versions** for a remote pack. Review the proposed changes and keep a backup before applying them. A paired client follows the host.
+### Update a hosted modpack
+
+Stop the server and open **Content → Modpack → Versions**. Choose **Browse versions** for a remote pack. **Update modpack** saves a restore point, installs the update and checks the files. The server stays stopped until you start it. For an extra check, select **Test startup before updating** to boot a private copy first. **Start server after update** starts your actual server. Select both only if you want two starts.
+
+Pair the matching client release and have players choose **Download & review → Update client pack**. Core preselects file choices on both sides. It takes changed pack defaults for recognized gameplay settings and keeps personal preferences, unrelated local files and edited files the pack dropped. An exact Windows line-ending change alone does not count as a local edit. Keeping older gameplay settings can prevent players joining, even with identical mod versions.
+
+**Review files** is optional. Search by filename or folder. The bulk buttons apply to all matching local edits, even the ones below the visible rows. **Use all pack changes** also accepts the listed removals. You can still choose each file separately. If you see a warning about old settings, **Reset to suggested** restores the recommendations for the whole update. Replaced local edits on the client are recoverable under `.minecraft-core-state/previous-settings` in the game folder. On the server, use the pre-update restore point.
 
 For indexed Modrinth JARs, Core can recognize existing dependencies and check for mod updates. It looks up batches of public version IDs from the pack and verifies file sizes and checksums. Unidentified JARs stay editable. Use **Check for updates** when you want to scan your library.
 
+### Import game data from another folder
+
+This option is in the local review build. The published 26.12.2 installer predates it.
+
+1. Close the previous game or server. For a modpack, install the same release into a **separate** Core Launcher profile. Keep your old folder as the source.
+2. Check **Import data after setup** before installing. This keeps a new server stopped. If you join a host, sign in and finish syncing its required files first. You can switch profiles or restart Core while you wait. Core remembers the request for that profile until you dismiss it or finish the import.
+3. Choose the old server folder, game instance or individual world. For a server with separate Nether and End folders, select the whole server folder. For a client, you can select the instance containing `.minecraft` or `minecraft`.
+4. Select **View** to pick individual saves or files. Check the source, Minecraft version and loader if Core cannot confirm a match. Review **Skipped files** for conflicts. Select extra mods and scripts only if you trust them.
+5. Select **Import data**. If you replace a world, Core saves the previous world and its player data together. **Show previous files** opens the recovery copy under `backups/Before import …` in the destination. Keep it until you verify the result.
+
+You can return to **Import data…** beside the folder path in **Server settings → Overview**, **Settings → Game files** for standalone play, or **Connection → Files & downloads** for an invited client. Stop the game before importing. For a server import, stop the server and invite sharing too. For an invited client, stay connected to the host.
+
+The importer leaves the original folder intact. It skips matching files, keeps installed mods and uses the new profile’s runtime, account, network settings, operator list and pack records. Mods can store information in custom files. Check the selected settings and only import from a source you trust. A matching version alone cannot guarantee that every custom mod works.
+
 ### Invite players
 
-1. From **Server**, open **Invite players**. For a GitHub or Modrinth pack, choose the player download from the same release. Select **Download & check**, review the match, then **Pair client pack**. This is also available in **Content → Modpack → Overview**. Pairing records the source and checksum. Players download from the recorded provider or use a verified local copy.
+1. From **Server**, open **Invite players**. If exactly one client file matches the installed GitHub or Modrinth release and its known size is at most 1 GiB, Core starts checking it automatically. Otherwise choose a client file and select **Download & check**. Review the match and select **Pair client pack**. You can also do this under **Content → Modpack → Overview**. Pairing records the source and checksum. Players can reuse a verified local copy or download from the publisher or an eligible host.
 2. Choose **Start sharing**. Check who can connect. **This PC only** restricts the invite to local clients.
 3. Select **Copy invite**. The screen shows just the address and port. The copied link includes the invite key and certificate pin. Send the full link privately to players you trust.
 
 When Core Launcher is running your managed server, you can pair the client or start and stop sharing without restarting Minecraft. Stop that server before changing the port, address or invite key. The sliders beside the main server button open memory and maintenance options.
 
-If the check finds different shared mods, use **Choose another**. A matching release number alone cannot prove compatibility. **Pair anyway** requires a second confirmation and may leave players unable to join. A local pack needs a corresponding published release for automatic client downloads.
+If a shared mod differs, the review names the files. The client keeps the copy from its own pack. Check the publisher’s instructions or use **Choose another** before pairing. **Pair anyway** requires a second confirmation and may leave players unable to join. A local pack needs a corresponding published release for automatic client downloads.
+
+### Find updates
+
+Open **Content** and follow the counts beside **Mods**, **Shaders**, **Resource Packs** and **Modpack**. The modpack count includes unread notices for the installed release. Older notices remain in the history.
+
+On a managed server, **View modpack update** opens the notification list. Reviewing a notice clears its unread count. The version reminder stays on the server overview until you install the update or select **Hide these updates**. You can show it again in **Profile settings → Versions**.
 
 The optional **App settings → Web panel** controls the servers you select. Enter a username and password, keep **This computer only** checked for local use, then select **Start**. **Stop** disables automatic launch until you start the panel again. Generate and copy invites on the host desktop.
 
@@ -88,11 +116,13 @@ The optional **App settings → Web panel** controls the servers you select. Ent
 
 **Server settings → Overview → Allow downloads from this server** is on by default for new servers and existing settings that predate the switch. You can change it while the server runs. The web panel has the same option under **Server settings → Player downloads**.
 
-- **On** lets invited players choose the server for shared mods, shaders and resource packs. A server on the same network may be faster. Your upload speed matters.
+- **On** lets invited players choose the server for shared mods, shaders, resource packs and the paired client pack. A server on the same network may be faster. Your upload speed matters.
 - **Off** keeps the invite and file list working. Players can use matching local files or get matching versions from Modrinth. The server refuses new file requests, even from players who connected before the change. A file already being sent can finish. If a batch stops because the server refused a later file, the player's previous files stay in place.
 - **Content → Show files** filters the current list to shared files without a Modrinth match. Match them on Modrinth, let players supply the exact files, or use **Allow downloads…** to enable direct downloads for all invited players. Disabled and server-only files stay out of this warning.
 
-The switch applies to individual shared files. A paired modpack still comes from its recorded provider. If you turn direct downloads off, an older backup cannot turn them back on. A full restore or modpack rollback also keeps them off if the restored settings disable them or if the current settings were lost or damaged. Review this switch before sharing a restored server.
+For a modpack, use **Switch to server** on the client before the download, or choose **Connection → Files & downloads → Shared file downloads**. Both launchers need support for pack sharing and the host needs a saved copy of the paired client archive. The host can also send cached files listed in that client archive. Other files come from their original providers. Switch back to GitHub or Modrinth at any time. Server worlds, private settings and server-only files are never part of this download.
+
+If you turn direct downloads off, an older backup cannot turn them back on. A full restore or modpack rollback also keeps them off if the restored settings disable them or if the current settings were lost or damaged. Review this switch before sharing a restored server.
 
 ### Profile folders
 
@@ -109,6 +139,16 @@ For example, the installed build suggests `%LOCALAPPDATA%\Core Launcher\Clients\
 
 To reopen a saved profile, choose **Play Minecraft → Open existing** for a main-menu profile or **Join a server → Open existing** for an invited client. **Settings → Account** and **Game files** are specific to main-menu profiles. Invited clients use **Connection** for their host and shared files.
 
+To move a client, close Minecraft and open **Settings → Game files** for a standalone profile or **Connection → Files & downloads** for an invited client. Select **Move folder…** and choose the new parent folder. Core keeps the current folder name. Check both paths, then select **Move folder**. All versions, saves, mods, settings and screenshots move together. When moving across drives, Core verifies the copy before removing the originals.
+
+### Screenshots
+
+Press **F2** in Minecraft. In Core, select **Screenshots** beside **Content** on a standalone or invited client. The gallery shows the active game folder’s images, newest first. **Open folder** opens the originals in Explorer.
+
+Select a thumbnail to see the whole image. A single screenshot opens directly. Click the picture to zoom and move the pointer to inspect it. Use the left and right arrow keys to browse. **Esc** exits zoom, then returns to the grid.
+
+**Copy image** or **Ctrl+C** copies the original resolution. **Delete** asks before moving that screenshot to the Windows Recycle Bin. If it changed since you opened it, refresh the gallery first.
+
 ### Connect and play
 
 If you see **Missing key**, ask the host to select **Copy invite** and send the full link. The address alone cannot connect a player. When you change hosts, an incomplete link leaves your saved connection in place.
@@ -117,7 +157,13 @@ If you see **Missing key**, ask the host to select **Copy invite** and send the 
 
 When you review a new matching pack with more than 20 mods, check **Max RAM (GB)**. For a new profile, the suggested limit depends on the mod count and the memory on this PC. A saved limit stays in place unless you edit it. The launcher applies changes only if installation succeeds. **Launch options** lets you adjust the limit later. If Minecraft exits with a Java heap error, select **Adjust memory**.
 
-**Connection → Host & player** holds the invite, connection refresh and player settings. **Files & downloads** has file checks, repair and the preferred source for shared files. New players start on Modrinth.
+**Connection → Host & player** holds the invite, connection refresh and player settings. **Files & downloads** has file checks, repair and the preferred source for shared files. By default, Core gets individual files from Modrinth and paired packs from their original publisher. If the server message still mentions an older version, check the paired release under **Files & downloads**. Updating a pack keeps the host's custom message.
+
+The picture beside your name comes from your Minecraft skin, including the hat layer. If Core cannot load it, a profile icon appears instead. This does not prevent play.
+
+When Play finds an existing Minecraft version with a missing or incomplete game file, it offers **Repair files**. This includes older imported clients. The quick check covers the game JAR, libraries for Windows, asset index and logging configuration. Repair uses the official game and loader manifests, reuses verified files, and leaves worlds and mods in place. Use **Check files** for a full check of assets and available checksums. A server-managed pack has its own repair review under **Content**.
+
+If **Client pack needs repair** appears, check the filenames marked **Missing** or **Changed**. Choose **Verify files** to check again after fixing a file yourself. **Review repair** compares your files with the paired pack before you decide what to replace. Core recognizes local settings even when a mod moves a JSON configuration to a hidden filename during play.
 
 When a host allows it, use **Switch to server** on **Play** or **Content** to download shared files directly. **Switch to Modrinth** changes the preference back. When only some files have a Modrinth match, **Use both** approves just that selection. The unmatched files come from the host.
 
@@ -134,6 +180,7 @@ The numbered [Windows alpha](windows-releases.md#portable-alpha) uses `%APPDATA%
 **Live check, December 24, 2026** · Core Launcher signed in with its own registered app ID, verified Java Edition ownership and loaded the player profile. This one-time check saved no account and ended before game launch or a server connection. Server management works independently.
 
 - Choose **Sign in with Microsoft**. Finish in your usual browser, then return to Core Launcher. **Open browser again** resumes the same attempt. **Cancel** closes the local sign-in listener. Never paste a sign-in code or browser address into a bug report.
+- **Checking saved login** shows the current step and elapsed time. Choose **Cancel** if it takes too long. **Retry saved login** starts a new check. Cancelling keeps the saved account. Play still requires verification.
 - If Minecraft reports **Invalid app registration**, Microsoft and Xbox sign-in succeeded. The launcher needs [Minecraft API access](https://help.minecraft.net/hc/en-us/articles/16254801392141) before it can check your game license. You can leave your account settings alone.
 - Core Launcher checks Java Edition ownership and the player profile on sign-in and before launching a game. A server setting cannot grant access. A previous offline name cannot be used to play. To switch a legacy world to **Online Mode**, make a backup first. Player IDs can change, affecting inventories and permissions. Core Launcher leaves that decision to the host.
 - For contributors, the desktop uses [authorization code flow with PKCE](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow) and a local browser return address. The public client ID is built in. Forks should register their own public desktop client, set `MINECRAFT_CORE_MS_CLIENT_ID` at build time and request [Mojang approval](https://aka.ms/mce-reviewappid). This setting is a public ID. Never put passwords, secrets or tokens in it.
@@ -171,8 +218,16 @@ The console and the web panel show two different memory readings. **Java** shows
    When a mod needs other files, the window names it and counts its required dependencies. **Supports** shows where each mod can run according to Modrinth. **Install on** shows where Core will put each file. On a host, choose **Both** beside a compatible library to add a second copy while keeping the main mod in place. For example, Mod Menu can stay on the client while Fabric API goes to both sides. Choose the original side to undo. Required files always stay with the mod that needs them.
 
    Changing **Main mod** resets those choices. Core checks the other side for additional requirements and existing files before you confirm. **Not listed** means Core could not confirm support. **Cancel** leaves the files untouched.
+
+   In **Library**, enabled mods appear first. Scroll to **Disabled mods** to turn one back on. On a joined client, **My Mods** counts extra local files separately from identical **Required Mods**. Use **Show required** to manage your existing local copies. A different or disabled copy stays visible.
+
+   On a host, updating one file keeps the remaining offers in **Updates** or **Library**. **Check for updates** starts a fresh check. If a required library is disabled, review the proposed replacement and reactivation before confirming. Optional files are separate choices and can stay unchecked.
 3. On a client, review the source of each download, open **Launch options** for memory settings and select **Play** when ready.
-4. Back up your world. Compare **Saved backups**, **Schedule** and **Cleanup**. Check the scope before restoring a world or a full server. Review the proposed deletions before applying cleanup.
+4. In **Backups → Saved backups**, choose **World only** or **Full server** and select **Back up now**. Check the scope before restoring. Use **Cleanup** to preview which automatic backups would be removed.
+
+   In **Schedule**, enable **Automatic backups** and choose when to run them. The launcher needs to stay open, including in the system tray. **Only after player activity** skips a scheduled run and its cleanup if nobody played since the previous automatic backup. A player still online counts. **Run on app launch** respects the same rule. **Back up now** and **Run schedule now** always run when you ask.
+
+   New schedules start with the activity check on. Existing active schedules keep their previous behavior until you switch it on. Core uses player connections and player save timestamps. Leave the check off if you want to capture unattended farms, automated edits or changes to server settings during idle periods.
 5. Close Core Launcher before using the same folder in another launcher.
 
 ## Customize an installed modpack
@@ -190,6 +245,8 @@ While a pack is managed, the launcher reports local settings separately from cha
 Keep backups outside the game folder. A copied profile can still point to the original files. When testing a copy, register the folder separately and check the path before starting it. Review auto-start and scheduled backups before reopening the app. A host and its matching client each need their own folder.
 
 A restore compares files before replacing them. It skips writing identical copies and still checks them for later edits. For an existing managed server, a rollback checks that the restored server boots privately and again in its final folder.
+
+Keep each modpack restore point's ZIP and JSON file together. Core can track up to 200,000 files and folders in a restore point, with up to 64 MiB for the file list and its checksums. Older builds that limit this file to 8 MiB may hide larger restore points. Use the build that created them or a newer one to roll back.
 
 If **Recent changes may not have saved** appears, choose **View log**. Minecraft reported a shutdown error or returned an unsuccessful exit code during a requested stop. Core cancels a restart or file change waiting for that stop. It keeps the world locked while Java is still running. Wait for Java to exit, keep a copy of the world and its latest log, and check the last save before trying again. **Force stop** can lose unsaved changes.
 
@@ -212,6 +269,10 @@ cargo run --release --locked -- --profile "$env:LOCALAPPDATA\MinecraftCoreQA\Rev
 Packaging writes the standalone preview folder, its ZIP and its SHA-256 file under Cargo's target directory in `packages`. Use `-OutputDirectory` for a different destination. The script generates dependency notices, checks version resources, hashes the delivered files and compares them with the extracted ZIP entries.
 
 **Distribution builds** use a separate opt-in `distribution` feature. `.\scripts\package-rust.ps1 -Installer -MakeNsis 'C:\path\to\makensis.exe'` packages a per-user Windows installer with a native Core Launcher window. New installs use `%LOCALAPPDATA%\Programs\Core Launcher`. [Updates and removal](windows-releases.md#install-update-and-uninstall) preserve existing game folders by default. The default installed profile is `%APPDATA%\Minecraft Core Rust`. The release check looks for an exact native installer name and digest on a stable project release. The preview does not poll for or run application updates. This script performs no publishing or code signing.
+
+The installed app checks for new releases on startup and every 12 hours. Use **View details** in the notice or **App update** in the title bar. **Remind me later** keeps the update available. **Skip version** hides reminders for that version. You can still find it in **App settings → Updates**.
+
+Core servers require the same launcher version on the host and the player’s PC. Check the host version before installing an update. A regular **Play Minecraft** profile can start independently.
 
 For the pinned NSIS toolchain, local updater tests and the publication procedure, see [Windows releases and updates](windows-releases.md).
 

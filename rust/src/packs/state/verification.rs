@@ -27,11 +27,21 @@ pub struct Verification {
 
 impl Verification {
     pub fn requires_repair(&self) -> bool {
+        self.problems().next().is_some()
+    }
+
+    fn problems(&self) -> impl Iterator<Item = (&String, bool)> {
         self.absent
             .iter()
-            .chain(&self.modified)
-            .any(|path| !self.settings.contains(path))
+            .map(|p| (p, true))
+            .chain(self.modified.iter().map(|p| (p, false)))
+            .filter(|(path, _)| !self.settings.contains(*path))
     }
+}
+
+pub(crate) struct ClientProblem {
+    pub path: String,
+    pub missing: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,6 +87,19 @@ fn setting(name: &str) -> bool {
             "toml" | "json" | "json5" | "properties" | "yaml" | "yml" | "cfg" | "ini"
         ))
     )
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn accepts_setting(
+    key: &str,
+    path: &std::path::Path,
+    size: u64,
+    job: &Job,
+) -> Result<bool> {
+    if !setting(key) {
+        return Ok(false);
+    }
+    editable_text(path, size, job)
 }
 
 fn editable_text(path: &std::path::Path, size: u64, job: &Job) -> Result<bool> {
@@ -132,7 +155,46 @@ fn windows_comments(bytes: &[u8]) -> bool {
     has_key
 }
 
-fn line_endings_only(path: &std::path::Path, size: u64, entry: &Owned, job: &Job) -> Result<bool> {
+/// Only a known pack text file can qualify. Check the exact bytes observed by
+/// the plan too, so a concurrent edit cannot be mistaken for a line conversion.
+pub(in crate::packs) fn unchanged_text(
+    path: &std::path::Path,
+    observed: &str,
+    entry: &Owned,
+    job: &Job,
+) -> Result<bool> {
+    let key = entry.path.to_ascii_lowercase();
+    if !matches!(
+        key.rsplit_once('.').map(|(_, ext)| ext),
+        Some(
+            "snbt"
+                | "toml"
+                | "properties"
+                | "json"
+                | "json5"
+                | "jsonc"
+                | "yaml"
+                | "yml"
+                | "cfg"
+                | "ini"
+                | "conf"
+                | "txt"
+                | "lang"
+                | "mcmeta"
+        )
+    ) {
+        return Ok(false);
+    }
+    line_endings_only(path, path.metadata()?.len(), entry, Some(observed), job)
+}
+
+fn line_endings_only(
+    path: &std::path::Path,
+    size: u64,
+    entry: &Owned,
+    observed: Option<&str>,
+    job: &Job,
+) -> Result<bool> {
     if size > 4 << 20 || size == entry.bytes {
         return Ok(false);
     }
@@ -141,6 +203,16 @@ fn line_endings_only(path: &std::path::Path, size: u64, entry: &Owned, job: &Job
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return Ok(false);
     };
+    if text.contains('\0') {
+        return Ok(false);
+    }
+    if let Some(hash) = observed {
+        ensure!(
+            hex::encode(Sha256::digest(&bytes)) == hash,
+            "{} changed during review",
+            entry.path
+        );
+    }
     let mut normalized = text.replace("\r\n", "\n");
     if size < entry.bytes {
         normalized = normalized.replace('\n', "\r\n");
@@ -149,20 +221,63 @@ fn line_endings_only(path: &std::path::Path, size: u64, entry: &Owned, job: &Job
         && hex::encode(Sha256::digest(normalized.as_bytes())) == entry.hash)
 }
 
-fn status(root: &Root, entry: &Owned, job: &Job) -> Result<Status> {
+/// Client mods sometimes switch from name.json to .name.json on first
+/// run and store new preferences at the same time. This is evidence for
+/// Play only. A pack update or repair still reviews the original path.
+fn hidden_preferences(root: &Root, state: &Installed, entry: &Owned, job: &Job) -> Result<bool> {
+    let Some((dir, name)) = entry.path.rsplit_once('/') else {
+        return Ok(false);
+    };
+    if state.descriptor.is_none()
+        || !entry.path.to_ascii_lowercase().starts_with("config/")
+        || !name.to_ascii_lowercase().ends_with(".json")
+        || name.starts_with('.')
+    {
+        return Ok(false);
+    }
+    let relative = format!("{dir}/.{name}");
+    if state.entries.contains_key(&relative.to_lowercase()) {
+        return Ok(false);
+    }
+    let path = root.child(&relative)?;
+    let Some(meta) = optional_meta(&path)? else {
+        return Ok(false);
+    };
+    if !meta.is_file() || !(1..=4 << 20).contains(&meta.len()) {
+        return Ok(false);
+    }
+    let file = File::open(&path)?;
+    crate::storage::check_open_file(&file, &path)?;
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    if copy_bounded(file, &mut data, meta.len(), job)? != meta.len() {
+        return Ok(false);
+    }
+    // Validate the entire document, including nested values. A blank,
+    // truncated or binary file must never mask a real deletion.
+    let bytes = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
+    Ok(matches!(serde_json::from_slice::<serde_json::Value>(bytes),
+        Ok(serde_json::Value::Object(values)) if values.keys().any(|k| !k.trim().is_empty())
+    ))
+}
+
+fn status(root: &Root, state: &Installed, entry: &Owned, job: &Job) -> Result<Status> {
     job.check()?;
     if entry.preserve || entry.seed {
         return Ok(Status::Preserved);
     }
     let path = root.child(&entry.path)?;
     let Some(meta) = optional_meta(&path)? else {
-        // Only a byte-identical backup is evidence of a migration.
+        // A passive backup must still match byte for byte. An active
+        // settings file has a separate, client-only migration rule.
         if setting(&entry.path.to_ascii_lowercase()) {
             let backup = root.child(&format!("{}.migrated", entry.path))?;
             if let Some(meta) = optional_meta(&backup)?
                 && meta.is_file()
                 && matches_file(&backup, meta.len(), entry, job)?
             {
+                return Ok(Status::Migrated);
+            }
+            if hidden_preferences(root, state, entry, job)? {
                 return Ok(Status::Migrated);
             }
         }
@@ -177,7 +292,7 @@ fn status(root: &Root, entry: &Owned, job: &Job) -> Result<Status> {
     let changed_settings = if setting(&key) {
         editable_text(&path, meta.len(), job)?
     } else {
-        text && meta.len() > 0 && line_endings_only(&path, meta.len(), entry, job)?
+        text && meta.len() > 0 && line_endings_only(&path, meta.len(), entry, None, job)?
     };
     if changed_settings {
         return Ok(Status::LocalSetting);
@@ -218,7 +333,7 @@ pub(crate) fn verify_mods(root: &Root, state: &Installed, job: &Job) -> Result<(
 fn observe(root: &Root, state: &Installed, job: &Job) -> Result<Vec<Status>> {
     let entries = state.entries.values().collect::<Vec<_>>();
     job.map_files(entries.len(), "Verifying pack files", |i| {
-        status(root, entries[i], job)
+        status(root, state, entries[i], job)
     })
 }
 
@@ -270,8 +385,19 @@ fn inspect(root: &Root, state: &Installed, job: &Job) -> Result<(Verification, V
 
 // Both Play and Refresh already read the client descriptor and check the
 // runtime. Inspect the files from that same manifest exactly once.
-pub(crate) fn client_needs_repair(root: &Root, state: &Installed, job: &Job) -> Result<bool> {
-    Ok(inspect(root, state, job)?.0.requires_repair())
+pub(crate) fn client_problems(
+    root: &Root,
+    state: &Installed,
+    job: &Job,
+) -> Result<Vec<ClientProblem>> {
+    let (report, _) = inspect(root, state, job)?;
+    Ok(report
+        .problems()
+        .map(|(path, missing)| ClientProblem {
+            path: path.clone(),
+            missing,
+        })
+        .collect())
 }
 
 pub fn verify(root: &Root, kind: Kind, job: &Job) -> Result<Verification> {
@@ -311,6 +437,27 @@ mod tests {
     mod pack {
         use crate as minecraft_core;
         include!("../../../tests/fixtures/pack.rs");
+    }
+
+    #[test]
+    #[ignore = "Read-only check of an installed client after playing. Set MC_QA_PAIRED_FOLDER."]
+    fn existing_player_settings_do_not_request_a_download() -> Result<()> {
+        let dir = std::env::var_os("MC_QA_PAIRED_FOLDER").context("Set MC_QA_PAIRED_FOLDER")?;
+        let root = Root::open(std::path::Path::new(&dir))?;
+        let state = read(&root, Kind::Client)?.context("No client pack")?;
+        let (report, _) = inspect(&root, &state, &Job::default())?;
+        eprintln!(
+            "{} checked, {} changed, {} missing, {} recognized local settings",
+            report.checked,
+            report.modified.len(),
+            report.absent.len(),
+            report.settings.len()
+        );
+        for (path, _) in report.problems().take(10) {
+            eprintln!("Review {}", crate::diagnostics::scrub(path));
+        }
+        ensure!(!report.requires_repair(), "The client still needs a review");
+        Ok(())
     }
     #[test]
     fn text_options_do_not_exempt_other_managed_text_files() {
@@ -378,6 +525,7 @@ mod tests {
             &[
                 ("config/example.toml", "x=1\n"),
                 ("config/old.json", "{}"),
+                ("config/private.json", r#"{"key":1}"#),
                 ("defaultconfigs/second.toml", "flag=true\n"),
                 ("tacz/tacz-pre.toml", "flag=true\n"),
                 ("config/run.js", "run()"),
@@ -408,6 +556,10 @@ mod tests {
         fs::write(&moved, "[]")?;
         assert!(check()?.requires_repair());
         fs::write(&old, "{}")?;
+        let server_json = root.child("config/private.json")?;
+        fs::rename(&server_json, root.child("config/.private.json")?)?;
+        assert!(check()?.requires_repair());
+        fs::rename(root.child("config/.private.json")?, &server_json)?;
         for (file, original) in [
             ("config/run.js", "run()"),
             ("mods/a.jar", "mod"),

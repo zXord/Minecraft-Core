@@ -45,7 +45,7 @@ impl Group {
     }
     fn heading(&self, ui: &Ui, r: Rect) -> bool {
         let (icon, title, color) = match self.kind {
-            Effect::Keep => (Icon::CircleCheck, "Compatible mods", GOOD),
+            Effect::Keep => (Icon::Box, "Unchanged mods", LIGHT),
             Effect::Update => (Icon::RefreshCw, "Mod updates", LIGHT),
             Effect::Add => (Icon::Box, "Required dependencies", LIGHT),
             Effect::Disable => (Icon::TriangleAlert, "Will be disabled", WARN),

@@ -13,6 +13,16 @@ use std::{
 
 const WORKERS: usize = 8;
 
+// Large staged writes spend most of their time waiting for local flushes.
+// Keep CPU-bound scans, catalog work and downloads on their own limits.
+fn staging_workers(count: usize) -> usize {
+    if count >= 1024 {
+        thread::available_parallelism().map_or(WORKERS, |n| n.get().clamp(WORKERS, 32))
+    } else {
+        WORKERS
+    }
+}
+
 pub(crate) fn parallel(
     range: Range<usize>,
     job: &Job,
@@ -93,14 +103,7 @@ impl Job {
         let visible = AtomicBool::new(false);
         let result = thread::scope(|scope| -> Result<_> {
             let files = thread::Builder::new().spawn_scoped(scope, || {
-                // Thousands of tiny members spend most of their time waiting
-                // for durable writes. Allow more in flight on larger machines.
-                // Catalog, download and library scans retain their own limits.
-                let workers = if count >= 1024 {
-                    thread::available_parallelism().map_or(WORKERS, |n| n.get().clamp(WORKERS, 32))
-                } else {
-                    WORKERS
-                };
+                let workers = staging_workers(count);
                 let staged = parallel_with_limit(0..count, &task, workers, |i| {
                     if let Err(cause) = write(&task, i) {
                         // The pool joins its workers before returning. Stop
@@ -151,6 +154,25 @@ impl Job {
         label: &str,
         scan: impl Fn(usize) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
+        self.map_with_limit(count, label, WORKERS, scan)
+    }
+
+    pub(crate) fn stage_files<T: Send + Sync>(
+        &self,
+        count: usize,
+        label: &str,
+        write: impl Fn(usize) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        self.map_with_limit(count, label, staging_workers(count), write)
+    }
+
+    fn map_with_limit<T: Send + Sync>(
+        &self,
+        count: usize,
+        label: &str,
+        workers: usize,
+        scan: impl Fn(usize) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
         self.check()?;
         if count < 16 {
             return (0..count)
@@ -165,7 +187,7 @@ impl Job {
         let slots: Vec<_> = (0..count).map(|_| OnceLock::new()).collect();
         let completed = Mutex::new(0u64);
         self.report(label, 0, count as u64);
-        parallel(0..count, self, |i| {
+        parallel_with_limit(0..count, self, workers, |i| {
             let value = scan(i)?;
             slots[i]
                 .set(value)
@@ -185,6 +207,29 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn staged_writes_are_bounded_and_preserve_order_across_the_large_batch_threshold() -> Result<()>
+    {
+        let job = Job::observed();
+        assert_eq!(staging_workers(1023), WORKERS);
+        for count in [1023, 1024, 4096] {
+            assert!((WORKERS..=32).contains(&staging_workers(count)));
+            let rows = job.stage_files(count, "Staging", |i| Ok(count - i))?;
+            assert!(rows.into_iter().eq((1..=count).rev()));
+            assert_eq!(job.progress().completed, count as u64);
+        }
+        assert!(
+            job.stage_files(4096, "Staging", |i| {
+                if i == 200 {
+                    job.cancel();
+                }
+                Ok(i)
+            })
+            .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn preserves_order_and_returns_no_partial_results_on_error_or_cancellation() -> Result<()> {
         let job = Job::observed();

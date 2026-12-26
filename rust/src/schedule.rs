@@ -14,6 +14,11 @@ pub struct Schedule {
     pub scope: Scope,
     pub retention_count: usize,
     pub run_on_launch: bool,
+    pub only_after_play: bool,
+    /// Start of the first scheduled window or the last successful automatic
+    /// snapshot. A visit during ZIP creation still counts next time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub player_checkpoint: Option<DateTime<chrono::Utc>>,
     pub hour: u32,
     pub minute: u32,
     pub day: u32,
@@ -28,6 +33,8 @@ impl Default for Schedule {
             scope: Scope::World,
             retention_count: 100,
             run_on_launch: false,
+            only_after_play: true,
+            player_checkpoint: None,
             hour: 3,
             minute: 0,
             day: 0,
@@ -57,7 +64,12 @@ impl Schedule {
             .or_else(|| server.extra.get("backupSettings"))
             .filter(|v| !v.is_null())
         {
-            Ok(serde_json::from_value(data.clone())?)
+            let mut clock: Self = serde_json::from_value(data.clone())?;
+            // Upgrades must not silently reduce an existing backup policy.
+            if clock.enabled && data.get("onlyAfterPlay").is_none() {
+                clock.only_after_play = false;
+            }
+            Ok(clock)
         } else {
             Ok(Self::default())
         }
@@ -87,6 +99,18 @@ impl Schedule {
         data.as_object_mut()
             .unwrap()
             .extend(serde_json::to_value(self)?.as_object().unwrap().clone());
+        // Anchor the first interval once. Otherwise a poll that's ten
+        // seconds late could miss someone who left in the first ten seconds,
+        // and restarting the launcher would keep moving this boundary.
+        if self.enabled
+            && self.only_after_play
+            && self.last_run.is_none()
+            && data["playerCheckpoint"].is_null()
+            && let Some(due) = self.next(Local::now())?
+        {
+            let start = due.with_timezone(&chrono::Utc) - Duration::milliseconds(self.frequency);
+            data["playerCheckpoint"] = serde_json::to_value(start)?;
+        }
         Ok(())
     }
     pub fn next(&self, now: DateTime<Local>) -> Result<Option<DateTime<Local>>> {
@@ -143,6 +167,8 @@ pub(crate) fn complete(
     profile: &Root,
     root: &Root,
     job: &Job,
+    started: DateTime<chrono::Utc>,
+    saved: &backup::Backup,
     published: impl FnOnce(Option<String>, Server),
 ) -> Result<()> {
     let mut config = Server::load(root)?;
@@ -150,12 +176,21 @@ pub(crate) fn complete(
     let (mut current, limits) = Schedule::resolve(profile, root, &config)?;
     let now = Local::now();
     current.last_run = Some(now.to_rfc3339());
+    current.player_checkpoint = Some(started);
     current.write(&mut config)?;
     limits.store(&mut config);
     config.save(root)?;
     let prune = || {
-        let items = backup::list(root)?;
-        let expired = current.policy().preview(&items, now.timestamp_millis())?;
+        let items = backup::list_with_job(root, job)?;
+        ensure!(
+            items.contains(saved),
+            "Could not confirm the new backup. Automatic cleanup was skipped."
+        );
+        let mut expired = current.policy().preview(&items, now.timestamp_millis())?;
+        // The PC clock can move backwards, or two timestamps can tie. Never
+        // prune the copy we just reported as saved. Keep the other protected
+        // copies too, even if that temporarily exceeds the configured limit.
+        expired.retain(|name| name != &saved.name);
         if !expired.is_empty() {
             backup::prune(root, &items, &expired, job)?;
         }
@@ -190,5 +225,7 @@ impl Timer {
     }
 }
 
+#[cfg(feature = "desktop")]
+mod activity;
 mod legacy;
 pub(crate) mod limits;

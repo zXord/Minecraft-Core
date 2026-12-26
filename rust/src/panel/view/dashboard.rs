@@ -45,6 +45,15 @@ impl Page<'_> {
                 "<h4 class=stop-error><span class=off role=alert>Changes may not have saved</span><a href='{}'>View log</a></h4>",
                 self.link("logs")
             )?;
+        } else if let Some(failure) = &snapshot.server_failure {
+            write!(
+                html,
+                "<h4 class=stop-error><span class=off role=alert>{}</span><a href='{}'>View log</a></h4><p class=warning>{} {}</p>",
+                esc(failure.title()),
+                self.link("logs"),
+                esc(&failure.reason),
+                esc(failure.hint)
+            )?;
         } else {
             let version = self.cfg.version.as_deref().unwrap_or("Server");
             write!(
@@ -276,6 +285,8 @@ impl Page<'_> {
                 "<p class=warning>{}</p>",
                 esc(crate::process::STOP_ERROR)
             )?;
+        } else if let Some(failure) = &snap.server_failure {
+            write!(html, "<p class=warning>{}</p>", esc(&failure.summary()))?;
         }
         if snap.lines.is_empty() {
             html.push_str("<p>No console output yet.</p>");

@@ -117,13 +117,26 @@ impl Transition {
         let mut seen = std::collections::HashSet::new();
         let mc = &target.minecraft_version;
         let loader = &target.loader_family;
+        // The mod catalog targets a game version and loader family. A change
+        // to just the loader build must not silently upgrade either mod set.
+        // Keep the full snapshot so external edits still invalidate the review.
+        let installed = crate::profile::Server::load(root)?;
+        let loader_only = loader != "vanilla"
+            && installed.version.as_ref() == Some(mc)
+            && installed.loader_name() == loader
+            && installed
+                .loader_version
+                .as_ref()
+                .is_some_and(|old| !old.is_empty() && old != &target.loader_version);
         let total = items.len() as u64;
         for (index, item) in items.into_iter().enumerate() {
             job.check()?;
             job.report(format!("Checking {}", item.name), index as u64, total);
             let id = &item.project_id;
             let manual = !catalog_identity(&item);
-            let decision = if loader == "vanilla" {
+            let decision = if loader_only {
+                Decision::Keep
+            } else if loader == "vanilla" {
                 Decision::Disable
             } else if manual {
                 Decision::Manual
@@ -273,7 +286,7 @@ impl Transition {
             lines.push(format!("{} · Add {}", side.title(), release.file));
         }
         if kept != 0 {
-            lines.push(format!("{kept} compatible files unchanged"));
+            lines.push(format!("{kept} files unchanged"));
         }
         lines.join("\n")
     }
@@ -375,11 +388,12 @@ impl Transition {
         web.download_many(&stage, &downloads, job)?;
         self.validate(root, target, job)?;
         let store = Store::new(root, Kind::Server);
+        let writer = store.writer(job)?;
         let mut disabled = vec![];
         for Row { item, decision } in &self.rows {
             job.check()?;
             if matches!(decision, Decision::Disable) {
-                let old = store.verify(item)?;
+                let old = writer.verify(item)?;
                 let new = format!("{old}.disabled");
                 ensure!(
                     !root.child(&new)?.try_exists()?,
@@ -394,7 +408,7 @@ impl Transition {
         store.extend_disabled(batch, &disabled)?;
         for (side, version, item) in updates {
             job.check()?;
-            store.add(
+            writer.add(
                 batch,
                 side,
                 &stage.child(&version.file)?,

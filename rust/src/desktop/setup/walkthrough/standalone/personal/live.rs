@@ -190,12 +190,8 @@ fn personal_github_mrpack() -> Result<()> {
     github(false)
 }
 
-#[test]
-#[ignore = "Downloads a public Modrinth pack, Minecraft, Fabric and Fabric API into an isolated client"]
-fn personal_modrinth_profile_and_runtime() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let base = Root::open(tmp.path())?;
-    let mut w = start(&base)?;
+fn select_modrinth(base: &Root) -> Result<Window> {
+    let mut w = start(base)?;
     w.click("Modrinth");
     w.app.pack.picker.filter.search = "fabulously optimized".into();
     w.app.pack.picker.filter.mc = "1.21.1".into();
@@ -214,6 +210,81 @@ fn personal_modrinth_profile_and_runtime() -> Result<()> {
         .context("Missing pinned pack version")?;
     let label = release.number.clone();
     w.click(&label);
+    Ok(w)
+}
+
+#[test]
+#[ignore = "Installs a real Modrinth release, then imports a generated previous game folder"]
+fn personal_modrinth_folder_import() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let mut w = select_modrinth(&base)?;
+    w.wait_for_step("Install modpack")?;
+    w.click("Import data after setup");
+    w.click("Install modpack");
+    w.wait_for_step("Choose folder")?;
+    let root = w.app.root()?;
+    let before = fs::read(root.child(CLIENT_CONFIG)?)?;
+    let job = Job::default();
+    let store = Store::new(&root, Kind::Client);
+    let mods = store.list(Location::Mods, &job)?;
+    let api = mods
+        .iter()
+        .find(|m| m.project_id == "P7dR8mSH" && m.enabled)
+        .context("Missing bundled Fabric API")?;
+    let original = base.dir("Previous")?;
+    let game = original.dir(".minecraft")?;
+    fs::write(
+        original.child("instance.json")?,
+        br#"{"id":"1.21.1","launcher":{"version":"6.5.0","loaderVersion":{"type":"Fabric"}}}"#,
+    )?;
+    let duplicate = game.dir("mods")?.child("renamed.jar")?;
+    fs::copy(root.child(&format!("mods/{}", api.file))?, &duplicate)?;
+    let map = "XaeroWaypoints/Example/dim/waypoints.txt";
+    game.dir("XaeroWaypoints/Example/dim")?;
+    fs::write(game.child(map)?, b"waypoint:Spawn:S:1:64:8")?;
+    let clock = Instant::now();
+    w.app.review_data_folder(original.path().into())?;
+    w.wait_for_step("Maps & waypoints")?;
+    w.expect("Skipped files");
+    w.click("Import data");
+    w.wait_for_step("Import complete")?;
+    let elapsed = clock.elapsed();
+    assert_eq!(before, fs::read(root.child(CLIENT_CONFIG)?)?);
+    assert!(duplicate.is_file());
+    assert!(!root.child("mods/renamed.jar")?.exists());
+    drop(w);
+    let again = Window::open(&base.dir("launcher")?)?;
+    assert_eq!(again.app.root()?, root);
+    assert_eq!(fs::read(root.child(map)?)?, fs::read(game.child(map)?)?);
+    let after = store.list(Location::Mods, &job)?;
+    assert_eq!(mods.len(), after.len());
+    assert_eq!(
+        after
+            .iter()
+            .filter(|m| m.project_id == api.project_id)
+            .count(),
+        1
+    );
+    let config = crate::control::Client::load(&root)?;
+    let pack = config.personal_pack.context("Missing pack after restart")?;
+    assert_eq!(pack.provider, "Modrinth");
+    println!(
+        "IMPORT Modrinth N276l2ON mods={} time_ms={} restart=ok duplicate=skipped map=preserved",
+        mods.len(),
+        elapsed.as_millis()
+    );
+    drop(again);
+    tmp.close()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Downloads a public Modrinth pack, Minecraft, Fabric and Fabric API into an isolated client"]
+fn personal_modrinth_profile_and_runtime() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let w = select_modrinth(&base)?;
     let mut w = apply(w, "Modrinth")?;
     let root = w.app.root()?;
     let rt = w.app.friend.config.local_runtime(w.app.selected()?)?;

@@ -124,6 +124,18 @@ impl Queue {
         };
         if let Some(scope) = scope {
             self.job.check()?;
+            if schedule.only_after_play
+                && !schedule.has_player_activity(
+                    &root,
+                    self.hub.process(&item.id).as_ref(),
+                    chrono::Utc::now(),
+                    &self.job,
+                )?
+            {
+                // poll has already advanced the deadline. Do not publish,
+                // run retention or claim that a backup was completed.
+                return Ok(String::new());
+            }
             let trigger = if launch && schedule.run_on_launch {
                 "app-launch"
             } else {

@@ -245,6 +245,40 @@ fn rows<'a>(
     false
 }
 
+fn replaced_files(ui: &mut Ui, changes: &management::Changes) {
+    let id = ui.id().with("old-copies");
+    let many = changes.replaced.len() > LIMIT;
+    let mut expanded = !many
+        || ui
+            .ctx()
+            .data(|data| data.get_temp::<bool>(id).unwrap_or(false));
+    let line = row(ui, 39.);
+    let title = format!("Older copies ({})", changes.replaced.len());
+    left(ui, line.left_center(), &title, medium(14.5), INK);
+    if many
+        && ActionStyle::Quiet.button(
+            ui,
+            at(line.right() - 140., line.top(), 140., 36.),
+            None,
+            if expanded { "Show less" } else { "Show files" },
+            true,
+            14.,
+        )
+    {
+        expanded = !expanded;
+        ui.ctx().data_mut(|data| data.insert_temp(id, expanded));
+    }
+    if expanded {
+        for (name, pair) in &changes.replaced {
+            let line = row(ui, 31.);
+            let text = format!("{}  →  {}", name, pair.current);
+            truncate(ui, line, &text, regular(13.5), DULL, Align::Min);
+            ui.interact(line, id.with(name), egui::Sense::hover())
+                .on_hover_text(text);
+        }
+    }
+}
+
 impl Desktop {
     pub(super) fn missing_mods(&mut self, ui: &mut Ui) -> Result<()> {
         let c = &self.friend.changes;
@@ -310,10 +344,19 @@ impl Desktop {
             }
             origin.push_str("Client updates from Modrinth");
         }
-        let work = c.count() - c.keep.len() + local.len();
-        let total = work + c.keep.len();
+        let to_keep = c.keep.len() + c.previous.len();
+        let work = c.count() - to_keep + local.len();
+        let total = work + to_keep;
+        let repairs = c.repairs();
+        let only_repair = repairs > 0 && total == repairs && warnings == 0;
         let only_new = total > 0 && total == c.missing.len() && warnings == 0;
-        let title = if only_new {
+        if only_repair {
+            origin =
+                "The current files are installed. Move older copies out of the mods folder.".into();
+        }
+        let title = if only_repair {
+            "Duplicate server mods".to_owned()
+        } else if only_new {
             "Required mods".to_owned()
         } else if total == 0 {
             "Mod compatibility".to_owned()
@@ -335,14 +378,16 @@ impl Desktop {
                 ));
             }
             if work > 0 && !blocked {
-                let (icon, action) = if c.withdrawn.is_empty() {
+                let (icon, action) = if repairs > 0 && repairs == work {
+                    (Icon::CircleCheck, "Repair mods")
+                } else if c.withdrawn.is_empty() {
                     (
                         Icon::Download,
                         if work == c.restore.len() && local.is_empty() {
                             "Enable mods"
                         } else if server_only {
                             "Review download"
-                        } else if c.changed.is_empty() && local.is_empty() {
+                        } else if c.changed.is_empty() && local.is_empty() && repairs == 0 {
                             "Download mods"
                         } else {
                             "Update mods"
@@ -360,11 +405,15 @@ impl Desktop {
                     ActionStyle::Primary,
                 ));
             }
-            if !c.keep.is_empty() {
+            if to_keep > 0 {
                 buttons.push(Button::new(
                     Operation::Keep,
                     Icon::CircleCheck,
-                    format!("Keep dependencies ({})", c.keep.len()),
+                    if c.previous.is_empty() {
+                        format!("Keep dependencies ({to_keep})")
+                    } else {
+                        format!("Keep in My Mods ({to_keep})")
+                    },
                     ActionStyle::Secondary,
                 ));
             }
@@ -437,6 +486,21 @@ impl Desktop {
             ] {
                 open |= list(ui, icon, title, items, action, badge);
             }
+            if !c.previous.is_empty() {
+                open |= rows(
+                    ui,
+                    "📦",
+                    "From an earlier server setup",
+                    c.previous.iter().map(|v| (v.as_str(), "Imported")),
+                    (LIGHT, PANEL),
+                    Some(
+                        "No replacement was confirmed. Keep these as personal mods or review them in Content.",
+                    ),
+                );
+            }
+            if !c.replaced.is_empty() {
+                replaced_files(ui, c);
+            }
             if let Some(report) = report.filter(|_| warnings > 0) {
                 let warning = if warnings == 1 {
                     "1 incompatible mod".into()
@@ -468,10 +532,10 @@ impl Desktop {
             Some(Operation::Keep) => {
                 let offers = management::offered_mods(&self.friend.info)?.to_vec();
                 self.play_changes(
-                    "Keeping client dependencies",
+                    "Keeping client mods",
                     "mods",
                     Action::Keep,
-                    c.keep.clone(),
+                    c.keep.iter().chain(&c.previous).cloned().collect(),
                     offers,
                 )?;
             }

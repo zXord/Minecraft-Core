@@ -106,7 +106,23 @@ pub(in crate::desktop) fn request_source(
 
 impl Friend {
     pub(in crate::desktop) fn direct_allowed(&self) -> bool {
-        self.session.is_some() && !self.matching() && server_downloads_allowed(&self.info)
+        self.session.is_some()
+            && server_downloads_allowed(&self.info)
+            && (!self.matching() || management::pack_download_size(&self.info).is_some())
+    }
+    pub(in crate::desktop) fn publisher(&self) -> &'static str {
+        if self.info["clientModpack"]["source"]["provider"] == "github" {
+            "GitHub"
+        } else {
+            "Modrinth"
+        }
+    }
+    pub(in crate::desktop) fn switch_label(&self) -> &'static str {
+        if self.source() == Source::Server && self.publisher() == "GitHub" {
+            "Switch to GitHub"
+        } else {
+            switch_label(self.source())
+        }
     }
     pub(in crate::desktop) fn source(&self) -> Source {
         if self.direct_allowed() {
@@ -132,19 +148,43 @@ impl Desktop {
             self.friend.direct_allowed() && !self.busy(),
             "Check the server's download settings first."
         );
-        // Permission can change while the dropdown is open. The small status
-        // response does not rebuild the server inventory or hash any content.
+        // The archive is bound to one exact pairing. Ordinary file sharing
+        // can use the smaller live status response.
         let host = self.friend.host()?;
         let source = self.friend.source().other();
+        let pair = self
+            .friend
+            .matching()
+            .then(|| self.friend.info["clientModpack"].clone());
+        let packed = pair.is_some();
         self.run(
             "Checking download access",
-            move |_, job| host.status_with(&job),
-            move |app, status| {
+            move |_, job| {
+                if packed {
+                    host.info_with(&job)
+                } else {
+                    host.status_with(&job)
+                }
+            },
+            move |app, mut status| {
                 let direct = server_downloads_allowed(&status);
                 app.update_download_access(direct);
+                if let Some(expected) = pair {
+                    ensure!(
+                        expected == status["clientModpack"]
+                            && expected == app.friend.info["clientModpack"],
+                        "The host changed the pack. Refresh first."
+                    );
+                    if let Some(download) = status.get("clientPackDownload") {
+                        app.friend.info["clientPackDownload"] = download.clone();
+                    } else if let Some(map) = app.friend.info.as_object_mut() {
+                        map.remove("clientPackDownload");
+                    }
+                    status = status["minecraftServerStatus"].take();
+                }
                 app.friend.info["minecraftServerStatus"] = status;
                 app.friend.last_status = Some(Instant::now());
-                if !direct {
+                if !direct || !app.friend.direct_allowed() {
                     return Ok(());
                 }
                 let mut next = app.friend.config.clone();

@@ -36,7 +36,8 @@ fn restore(
         Scope::Full,
         job,
         backup::Review::Rollback(expected),
-        |mut batch, extracted, previous| {
+        |mut batch, staging, previous| {
+            let extracted = &Root::open(staging.path())?;
             let _settings = root.guard(".minecraft-core-settings.lock")?;
             let current = Server::load(root)?;
             let mut settings = Server::load(extracted)?;
@@ -80,7 +81,7 @@ fn restore(
                 runtime: prior.as_ref().map(|pack| &pack.runtime),
             }
             .append(&mut batch, root)?;
-            let mut result = if let Some(web) = web {
+            let runtime = if web.is_some() {
                 let runtime = install::verify_runtime(extracted, job)?;
                 if let Some(pack) = &prior {
                     ensure!(
@@ -88,25 +89,29 @@ fn restore(
                         "The restore point is missing the exact server runtime"
                     );
                 }
-                if let Some(rt) = runtime {
+                if runtime.is_some() {
                     ensure!(
                         install::eula_accepted(extracted)?,
                         "The saved server has no accepted Minecraft EULA"
                     );
-                    let java = install::ensure_java(root, rt.java_major, web, job)?;
-                    let result = batch.publish(job, true, |dir, lease| {
-                        health::validate(dir, &java, &rt, lease, running, job)
-                    })?;
-                    install::finish_java(root, &java, job);
-                    result
-                } else {
-                    // A restore point from before the first managed install may
-                    // contain only files. Never guess a runtime or launch a JAR.
-                    batch.commit(job)?;
-                    Installation::default()
                 }
+                runtime
             } else {
-                batch.commit(job)?;
+                None
+            };
+            backup::release_extraction(root, staging, job)?;
+            let mut result = if let (Some(web), Some(rt)) = (web, runtime) {
+                let java = install::ensure_java(root, rt.java_major, web, job)?;
+                let result = batch.publish(job, true, |dir, lease| {
+                    health::validate(dir, &java, &rt, lease, running, job)
+                })?;
+                install::finish_java(root, &java, job);
+                job.report(backup::FINISHING_RESTORE, 0, 0);
+                result
+            } else {
+                // A restore point from before the first managed install may
+                // contain only files. Never guess a runtime or launch a JAR.
+                batch.commit_final(job, backup::FINISHING_RESTORE)?;
                 Installation::default()
             };
             result.backup = previous;
@@ -132,7 +137,7 @@ impl RestorePoint {
         let (path, hash) = backup::point(root, name)?;
         job.check()?;
         ensure!(
-            storage::sha256(&path)? == hash,
+            backup::archive_digest(&mut fs::File::open(&path)?, job)? == hash,
             "Restore point checksum mismatch"
         );
         backup::verify_snapshot(root, name, &path, job)?;

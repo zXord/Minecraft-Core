@@ -212,11 +212,10 @@ impl Completion {
                     left(
                         ui,
                         line.left_center(),
-                        format!("Compatible mods ({})", self.kept),
+                        format!("Unchanged mods ({})", self.kept),
                         medium(16.),
                         GOOD,
                     );
-                    end(ui, line.right_center(), "Unchanged", regular(15.), DIM);
                 }
                 let line = row(ui, 52.);
                 pack_button(

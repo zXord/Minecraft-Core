@@ -40,12 +40,27 @@ impl Desktop {
             }
             self.server.versions.plan = Some(review);
         }
-        if matches!(name, "versions-checking" | "versions-updating") {
+        if matches!(
+            name,
+            "versions-checking" | "versions-updating" | "versions-writing" | "versions-verifying"
+        ) {
+            use crate::job::BackupStep;
             let job = Job::observed();
             let label = if name == "versions-checking" {
                 workflow::CHECK
             } else {
-                job.report("Creating restore point...", 1, 100);
+                match name {
+                    "versions-writing" => job.backup_step(
+                        BackupStep::Write {
+                            files: 96312,
+                            count: 130352,
+                        },
+                        9_019_431_322,
+                        20 << 30,
+                    ),
+                    "versions-verifying" => job.backup_step(BackupStep::Verify, 12 << 30, 15 << 30),
+                    _ => job.backup_step(BackupStep::Scan, 12480, 0),
+                }
                 workflow::UPDATE
             };
             self.task = Some(Task {

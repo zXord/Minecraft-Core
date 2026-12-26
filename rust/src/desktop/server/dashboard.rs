@@ -1,8 +1,101 @@
 use super::*;
-use crate::process::Snapshot;
+use crate::process::{ServerIssue, Snapshot};
 use egui::{Rect, Stroke, pos2};
 
+// Keep the server controls in reach at small window sizes. The full
+// explanation also stays in the console and the launcher's activity log.
+fn failure_line(ui: &Ui, r: Rect, text: &str, font: egui::FontId, color: egui::Color32) {
+    let mut job = egui::text::LayoutJob::simple(text.into(), font, color, r.width().max(1.));
+    job.sections[0].format.line_height = Some(r.height() / 2.);
+    job.wrap.max_rows = 2;
+    let galley = ui.painter().layout_job(job);
+    if galley.elided {
+        ui.interact(r, ui.id().with(text), egui::Sense::hover())
+            .on_hover_text(text);
+    }
+    ui.painter().galley(r.min, galley, color);
+}
+
 impl Desktop {
+    fn server_notice_card(
+        &mut self,
+        ui: &mut Ui,
+        panel: Rect,
+        notice: &available::Notice,
+        s: f32,
+        enabled: bool,
+        compact: bool,
+    ) -> Result<()> {
+        let x = panel.left() + 22. * s;
+        let right = panel.right() - 22. * s;
+        let y = panel.top() + 30. * s;
+        let heading = left(
+            ui,
+            pos2(x, y),
+            "Updates available",
+            bold(if compact { 19. * s } else { 22. * s }),
+            WHITE,
+        );
+        let close = at(
+            panel.right() - 52. * s,
+            panel.top() + 8. * s,
+            45. * s,
+            45. * s,
+        );
+        if scene::icon_control(ui, close, Icon::X, "Hide these updates", enabled).clicked()
+            && enabled
+        {
+            self.hide_versions(Some(notice.stamp.clone()))?;
+        }
+        for (index, (what, change)) in notice.rows.iter().enumerate() {
+            let y = panel.top()
+                + if compact {
+                    64. + 32. * index as f32
+                } else {
+                    80. + 40. * index as f32
+                } * s;
+            let label = medium(18. * s);
+            left(ui, pos2(x, y), what, label.clone(), DIM);
+            let start = x + width(ui, what, label) + 10. * s;
+            let bounds = at(start, y - 19. * s, (right - start).max(1.), 38. * s);
+            let font = medium(19. * s);
+            truncate(ui, bounds, change, font, WHITE, Align::Max);
+            ui.interact(
+                bounds,
+                ui.id().with(("version-pair", index)),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(change);
+        }
+        let review = if compact {
+            let w = (227. * s).min(close.left() - heading.right() - 22. * s);
+            at(close.left() - 8. * s - w, y - 21.5 * s, w, 43. * s)
+        } else {
+            at(x, panel.bottom() - 55. * s, right - x, 43. * s)
+        };
+        if ActionStyle::Secondary.button(
+            ui,
+            review,
+            (!compact).then_some(Icon::ArrowRight),
+            if self.server.managed {
+                "View modpack update"
+            } else {
+                "Review versions"
+            },
+            enabled,
+            if compact { 16. * s } else { 17. * s },
+        ) {
+            if self.server.managed {
+                self.go(Page::Modpack);
+                self.pack.open_notifications = true;
+            } else {
+                self.go(Page::Settings);
+                self.profile_tab = ProfileTab::Versions;
+            }
+        }
+        Ok(())
+    }
+
     fn show_host_tools(&mut self, tab: usize) {
         self.host_tools = true;
         self.server.tools_tab = tab;
@@ -29,15 +122,23 @@ impl Desktop {
             .get("max-players")
             .and_then(|n| n.parse::<u32>().ok())
             .unwrap_or(20);
+        let failure = snap
+            .server_failure
+            .as_deref()
+            .filter(|_| snap.state == State::Failed && !snap.shutdown_failed);
         let status = match snap.state {
             _ if snap.shutdown_failed => "Recent changes may not have saved".into(),
             State::Running => format!("{} / {max} players", snap.players.len()),
             State::Stopped => format!("Minecraft  ·  Port {}", self.server.config.port),
-            State::Failed => "Server stopped unexpectedly".into(),
+            State::Failed => failure
+                .map_or("Server stopped unexpectedly", |f| f.title())
+                .into(),
             _ => snap.state.label().into(),
         };
+        let notice = self.version_notice();
         let world = &self.selected()?.name;
         let extra = if needs_eula { 43. } else { 0. };
+        let details_height = if failure.is_some() { 118. * s } else { 0. };
         let config = &self.server.config;
         let version = self.server.pack_label.clone().unwrap_or_else(|| {
             let loader = loader_title(config.loader_name());
@@ -46,25 +147,65 @@ impl Desktop {
         });
         let (readout, ok) = match snap.state {
             State::Running => ("Online", true),
+            State::Failed if failure.is_some() => ("Failed", false),
             State::Failed => ("Check log", false),
             _ if active => (snap.state.label(), false),
             _ if needs_eula => ("EULA", false),
             _ => ("Offline", false),
         };
-        let pane = scene::world(
+        let u = s.max(0.78);
+        let side = ui.available_width() - scene::world_width(ui, &version) - 120. * s;
+        let inline = side < 360. * u + 18. * s;
+        let compact_notice = inline && ui.ctx().content_rect().height() < 660.;
+        let notice_height = notice.as_ref().map_or(0., |n| {
+            let (base, line) = if compact_notice {
+                (55., 32.)
+            } else {
+                (127., 40.)
+            };
+            (base + line * n.rows.len() as f32) * u
+        });
+        let inset = if inline { notice_height } else { 0. };
+        let mut pane = scene::world(
             ui,
             world,
             &status,
             Some(running),
-            extra + 64. * s,
+            extra + details_height + 64. * s + inset,
             scene::WorldInfo {
                 icon: Icon::Server,
+                title_help: None,
                 version: &version,
                 state: readout,
                 good: ok,
             },
         );
         let enabled = !self.busy();
+        if let Some(notice) = notice {
+            let panel = if inline {
+                pane.max.y -= inset;
+                let r = at(pane.left(), pane.bottom(), pane.width(), inset);
+                rule(
+                    ui,
+                    r.left() + 32. * s,
+                    r.top(),
+                    r.width() - 64. * s,
+                    Color32::from_white_alpha(56),
+                );
+                r
+            } else {
+                let width = (398. * u).min(side - 18. * s);
+                let r = at(
+                    ui.clip_rect().right() - 60. * s - width,
+                    pane.top(),
+                    width,
+                    notice_height,
+                );
+                scene::glass(ui, r, (25. * u) as u8);
+                r
+            };
+            self.server_notice_card(ui, panel, &notice, u, enabled, compact_notice)?;
+        }
         let mut zone = pane;
         if needs_eula {
             child(
@@ -80,6 +221,23 @@ impl Desktop {
             );
             zone.min.y += extra;
         }
+        if let Some(failure) = failure {
+            let rect = at(
+                zone.left() + 32. * s,
+                zone.top() + 108. * s,
+                zone.width() - 64. * s,
+                56. * s,
+            );
+            failure_line(ui, rect, &failure.reason, bold((22. * s).max(14.)), WHITE);
+            failure_line(
+                ui,
+                rect.translate(vec2(0., 60. * s)),
+                failure.hint,
+                medium((21. * s).max(13.)),
+                DIM,
+            );
+            zone.min.y += details_height;
+        }
         let power = if active {
             (
                 Icon::CircleStop,
@@ -93,7 +251,11 @@ impl Desktop {
         } else {
             (
                 Icon::Power,
-                "Start server",
+                if failure.is_some() {
+                    "Try again"
+                } else {
+                    "Start server"
+                },
                 enabled && (!needs_eula || self.server.accept),
             )
         };
@@ -109,6 +271,19 @@ impl Desktop {
             pane.width() - 52. * s,
             62. * s,
         );
+        let issue = failure.map(|f| f.issue);
+        let update = if issue == Some(ServerIssue::Mixin) {
+            self.newer_loader()
+        } else {
+            None
+        };
+        let shortcut = match issue {
+            Some(ServerIssue::Mixin) if update.is_some() => (Icon::History, "Review loader"),
+            Some(ServerIssue::Mixin | ServerIssue::Java) => (Icon::History, "Check versions"),
+            Some(ServerIssue::Mods) => (Icon::Blocks, "Review mods"),
+            _ if hosting => (Icon::Link, "Manage invites"),
+            _ => (Icon::Link, "Invite players"),
+        };
         for (i, (mark, caption)) in [
             (
                 Icon::Terminal,
@@ -118,14 +293,7 @@ impl Desktop {
                     "Console"
                 },
             ),
-            (
-                Icon::Link,
-                if hosting {
-                    "Manage invites"
-                } else {
-                    "Invite players"
-                },
-            ),
+            shortcut,
         ]
         .into_iter()
         .enumerate()
@@ -144,7 +312,24 @@ impl Desktop {
             left(ui, p + vec2(25. * s, 0.), caption, font, color);
             focus(ui, &r);
             if enabled && r.clicked() {
-                self.show_host_tools(if i == 0 { 2 } else { 1 });
+                match (i, issue) {
+                    (0, _) => self.show_host_tools(2),
+                    (_, Some(ServerIssue::Mixin | ServerIssue::Java)) => {
+                        self.go(Page::Settings);
+                        self.profile_tab = ProfileTab::Versions;
+                        if let Some(ref build) = update
+                            && self.newer_loader().as_ref() == Some(build)
+                            && self.server.config.version.as_deref() == Some(&self.setup.mc)
+                            && self.setup.loader == self.server.config.loader_name()
+                        {
+                            self.setup.version = build.clone();
+                        }
+                    }
+                    (_, Some(ServerIssue::Mods)) => {
+                        self.open_installed(crate::mods::Location::Mods)
+                    }
+                    _ => self.show_host_tools(1),
+                }
             }
         }
         if details {
@@ -244,6 +429,9 @@ impl Desktop {
             row(ui, if compact_console { 8. } else { 20. });
             if snap.shutdown_failed {
                 ui.colored_label(WARN, crate::process::STOP_ERROR);
+                row(ui, 8.);
+            } else if let Some(failure) = &snap.server_failure {
+                ui.colored_label(WARN, failure.summary());
                 row(ui, 8.);
             }
             match self.server.tools_tab {
@@ -533,58 +721,6 @@ impl Desktop {
                     }
                 });
         });
-    }
-
-    fn check_versions(&mut self) {
-        let Some(mc) = self.server.config.version.clone() else {
-            self.notify("Installed runtime unavailable");
-            return;
-        };
-        let loader = self.server.config.loader_name().to_string();
-        let installed = self
-            .server
-            .config
-            .loader_version
-            .clone()
-            .unwrap_or_default();
-        self.server.version_notice = None;
-        self.run(
-            "Checking for updates",
-            move |hub, job| {
-                let releases = install::versions(&hub.web, false)?;
-                let latest = releases.first().context("No Minecraft releases found")?;
-                let mut updates = Vec::new();
-                if releases
-                    .iter()
-                    .position(|s| s == &mc)
-                    .is_some_and(|i| i > 0)
-                {
-                    updates.push(format!("MC {mc} → {latest}"));
-                }
-                if loader != "vanilla" {
-                    job.check()?;
-                    let versions = install::loaders(&hub.web, &loader, &mc)?;
-                    if let Some(new) = versions.first()
-                        && !installed.is_empty()
-                        && versions
-                            .iter()
-                            .position(|s| s == &installed)
-                            .is_some_and(|i| i > 0)
-                    {
-                        updates.push(format!("{} {installed} → {new}", loader_title(&loader)));
-                    }
-                }
-                Ok(if updates.is_empty() {
-                    "All versions are up to date".into()
-                } else {
-                    updates.join(" • ")
-                })
-            },
-            |app, text| {
-                app.server.version_notice = Some(text);
-                Ok(())
-            },
-        );
     }
 
     fn check_components(&mut self) {

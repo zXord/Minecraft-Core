@@ -110,14 +110,14 @@ fn review(
     } = review;
     let different = mods.different.len();
     let rt = descriptor.runtime.as_ref()?;
-    let h = row(
-        ui,
-        if ui.ctx().content_rect().height() < 660. {
-            35.
-        } else {
-            46.
-        },
+    let small = ui.ctx().content_rect().height() < 660.;
+    let game = format!(
+        "Minecraft {}  ·  {} {}",
+        rt.minecraft_version,
+        loader_title(&rt.loader_family),
+        rt.loader_version
     );
+    let h = row(ui, if small { 31. } else { 46. });
     glyph(
         ui,
         h.left_center() + vec2(12., 0.),
@@ -144,6 +144,10 @@ fn review(
         )
         .left()
             - 18.
+    } else if small && different > 0 {
+        let rt = at(h.center().x, h.top(), h.width() / 2., h.height());
+        truncate(ui, rt, game.trim(), regular(14.), DIM, Align::Max);
+        rt.left() - 10.
     } else {
         h.right()
     };
@@ -155,13 +159,9 @@ fn review(
         WHITE,
         Align::Min,
     );
-    let game = format!(
-        "Minecraft {}  ·  {} {}",
-        rt.minecraft_version,
-        loader_title(&rt.loader_family),
-        rt.loader_version
-    );
-    copy(ui, game.trim());
+    if !small || different == 0 {
+        copy(ui, game.trim());
+    }
     if different > 0 {
         let subject = if different == 1 {
             "1 shared mod differs".to_owned()
@@ -170,17 +170,19 @@ fn review(
         };
         matching::issue(
             ui,
-            &format!("{subject} from this server. Players may be unable to join."),
+            &format!("{subject}. Players get the client pack’s files. Joining may fail."),
         );
-        let details = mods
-            .different
-            .iter()
-            .take(12)
-            .map(|path| crate::diagnostics::scrub(path))
-            .collect::<Vec<_>>()
-            .join("\n");
-        ui.interact(h, ui.id().with("shared-differences"), egui::Sense::hover())
-            .on_hover_text(details);
+        super::super::file_list::path_rows(
+            ui,
+            "shared-differences",
+            different,
+            if small { 2 } else { 4 },
+            |i| {
+                let path = &mods.different[i];
+                path.strip_prefix("mods/").unwrap_or(path)
+            },
+        );
+        row(ui, 6.);
     }
     if *amount > 0 && different == 0 {
         copy(
@@ -297,7 +299,12 @@ impl Pairing {
         let ready = snapshot.is_some_and(|d| d.status == "ready");
         let enabled = enabled && self.loading.is_none();
         lifecycle::panel(ui, |ui| {
-            let r = row(ui, 45.);
+            let concise = ui.ctx().content_rect().height() < 660.
+                && self
+                    .inspected
+                    .as_ref()
+                    .is_some_and(|v| !v.mods.different.is_empty());
+            let r = row(ui, if concise { 35. } else { 45. });
             let changing = ready && self.candidates.is_some();
             let status = if changing {
                 "Choose a new client pack"
@@ -375,15 +382,9 @@ impl Pairing {
             let from = lifecycle::provider(source);
             let compact = ui.ctx().content_rect().height() < 710.;
             if ready && !changing {
-                copy(
-                    ui,
-                    &format!("Players download the matching pack from {from}."),
-                );
+                copy(ui, &format!("Original client pack available on {from}."));
             } else if reviewing && !compact && !mismatch {
-                copy(
-                    ui,
-                    &format!("Pair this pack so players can download it from {from}."),
-                );
+                copy(ui, &format!("Pair this {from} pack for invited players."));
             } else if !compact
                 && !reviewing
                 && inspection.is_none()
@@ -394,7 +395,7 @@ impl Pairing {
                     .is_some_and(|result| result.as_ref().is_ok_and(|items| !items.is_empty()))
             {
                 copy(ui, "Choose the download for players joining this server.");
-            } else {
+            } else if !concise {
                 row(ui, 6.);
             }
             if let Some(message) = &self.error {
@@ -412,6 +413,20 @@ impl Pairing {
                     return None;
                 }
                 if let Some(task) = inspection {
+                    if let Some(asset) = items.iter().find(|a| Some(&a.id) == self.choice.as_ref())
+                    {
+                        let line = row(ui, 26.);
+                        let size = human_bytes(asset.size);
+                        truncate(
+                            ui,
+                            at(line.left(), line.top(), line.width() - 130., line.height()),
+                            &asset.file,
+                            medium(15.),
+                            DIM,
+                            Align::Min,
+                        );
+                        end(ui, line.right_center(), size, regular(14.), DIM);
+                    }
                     progress(ui, task);
                 } else if let Some(result) = &self.inspected {
                     return review(ui, result, enabled, items.len() > 1);
