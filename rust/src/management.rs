@@ -910,13 +910,14 @@ pub struct Changes {
     /// Old server filenames replaced by a verified release of the same mod.
     pub replaced: BTreeMap<String, Replacement>,
     pub keep: Vec<String>,
-    /// An import with no proven replacement can be kept as a personal mod.
+    /// The host still advertises this project or ID but we could not
+    /// establish one valid successor. Never treat that as a withdrawal.
     pub previous: Vec<String>,
     pub optional: usize,
 }
 impl Changes {
-    pub fn to_disable(&self) -> impl Iterator<Item = &String> {
-        self.withdrawn.iter().chain(&self.previous)
+    pub fn to_disable(&self) -> std::slice::Iter<'_, String> {
+        self.withdrawn.iter()
     }
     pub fn repairs(&self) -> usize {
         self.replaced.values().filter(|r| r.installed).count()
@@ -1051,26 +1052,14 @@ pub(crate) fn inspect_changes(
             && !diff.replaced.contains_key(name)
             && root.child(&format!("{kind}/{name}"))?.try_exists()?
         {
-            if imported.contains_key(name) {
-                // Never adopt an unselected optional file or discard an
-                // import. A reviewed sync can disable the verified copy.
-                if !unselected.contains(&name.to_lowercase()) {
-                    diff.previous.push(name.clone());
-                }
-            } else {
+            // Never adopt an unselected optional import.
+            if !imported.contains_key(name) || !unselected.contains(&name.to_lowercase()) {
                 diff.withdrawn.push(name.clone());
             }
         }
     }
-    if kind == "mods" && (!diff.withdrawn.is_empty() || !diff.previous.is_empty()) {
-        let leaving: Vec<_> = diff.to_disable().cloned().collect();
-        let needed = shared::needed_libraries(root, &leaving, job)?;
-        diff.withdrawn.retain(|file| !needed.contains(file));
-        diff.previous.retain(|file| !needed.contains(file));
-        diff.keep = leaving
-            .into_iter()
-            .filter(|name| needed.contains(name))
-            .collect();
+    if kind == "mods" && !diff.withdrawn.is_empty() {
+        shared::classify_withdrawals(root, offered, &names, &mut diff, job)?;
     }
     Ok(diff)
 }

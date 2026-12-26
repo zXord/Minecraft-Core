@@ -101,8 +101,11 @@ fn reviewed_withdrawals_disable_verified_imports_and_redundant_providers_togethe
     jar(&player, "standalone.jar", "graphics", "2.0")?;
     let diff = changes(&player, "mods", rows, &[], &job)?;
     assert!(diff.keep.is_empty(), "{diff:?}");
-    assert_eq!(diff.withdrawn, ["bundle.jar"]);
-    assert_eq!(diff.previous, ["another.jar", "original.jar"]);
+    assert_eq!(
+        diff.withdrawn,
+        ["another.jar", "bundle.jar", "original.jar"]
+    );
+    assert!(diff.previous.is_empty());
     assert_eq!(session.sync_reviewed(&player, rows, &diff, None, &job)?, 0);
     for name in ["original.jar", "another.jar", "bundle.jar"] {
         assert!(!mods.child(name)?.exists());
@@ -258,6 +261,8 @@ fn individual_download_reconciles_only_the_reviewed_project_and_checks_the_jar_i
     let info = session.info()?;
     let rows = offered_mods(&info)?;
     let review = changes(&player, "mods", rows, &[], &job)?;
+    assert!(review.withdrawn.is_empty());
+    assert_eq!(review.previous, ["second.jar"]);
     let _ = session.sync_reviewed(&player, rows, &review, None, &job);
     assert!(player.child("mods/second.jar")?.exists());
     Ok(())
@@ -413,6 +418,7 @@ fn ambiguous_project_is_not_silently_retired_or_called_a_dependency() -> Result<
     let diff = changes(&player, "mods", rows, &[], &job)?;
     assert!(diff.keep.is_empty() && diff.replaced.is_empty());
     assert_eq!(diff.previous, ["Old.jar"]);
+    assert!(diff.withdrawn.is_empty());
     assert!(minecraft_core::management::repair_copies(&player, &diff, &job).is_err());
     assert!(player.child("mods/Old.jar")?.is_file());
     Ok(())

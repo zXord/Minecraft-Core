@@ -294,29 +294,48 @@ impl Session {
 
 // Walk from enabled mods that will remain installed. Starting with the files
 // being withdrawn would incorrectly preserve an unused dependency cycle.
-pub(super) fn needed_libraries(
+pub(super) fn classify_withdrawals(
     root: &Root,
-    withdrawing: &[String],
+    offered: &[Value],
+    selected: &HashSet<String>,
+    changes: &mut Changes,
     job: &Job,
-) -> Result<HashSet<String>> {
+) -> Result<()> {
     use crate::{
         mods::{Location, Store},
         profile::Kind,
     };
     let items = Store::new(root, Kind::Client).list(Location::Mods, job)?;
+    // Reconciliation has already handled verified renames. If the project
+    // or primary ID is still being offered, an unresolved identity conflict
+    // must stay in the review instead of turning off the original copy.
+    let mut projects = HashSet::new();
+    let mut ids = HashSet::new();
+    for row in offered {
+        if selected.contains(&text(row, "fileName")?.to_lowercase()) {
+            projects.extend(row["projectId"].as_str().filter(|s| !s.is_empty()));
+            ids.extend(row["primaryModId"].as_str().filter(|s| !s.is_empty()));
+        }
+    }
+    let withdrawing = std::mem::take(&mut changes.withdrawn);
     let leaving = withdrawing.iter().collect::<HashSet<_>>();
+    let mut uncertain = HashSet::new();
     let mut pending = Vec::new();
     let mut libraries: BTreeMap<&String, Vec<_>> = BTreeMap::new();
     let mut supplied = HashSet::new();
     for item in items.iter().filter(|v| v.enabled) {
         if leaving.contains(&item.file) {
-            for id in item.info.ids() {
-                libraries.entry(id).or_default().push(item);
+            if projects.contains(item.project_id.as_str()) || ids.contains(item.info.id.as_str()) {
+                uncertain.insert(&item.file);
+            } else {
+                for id in item.info.ids() {
+                    libraries.entry(id).or_default().push(item);
+                }
+                continue;
             }
-        } else {
-            supplied.extend(item.info.ids());
-            pending.extend(&item.info.required);
         }
+        supplied.extend(item.info.ids());
+        pending.extend(&item.info.required);
     }
     let mut needed = HashSet::new();
     while let Some(id) = pending.pop() {
@@ -336,7 +355,16 @@ pub(super) fn needed_libraries(
             }
         }
     }
-    Ok(needed)
+    for name in withdrawing {
+        if uncertain.contains(&name) {
+            changes.previous.push(name);
+        } else if needed.contains(&name) {
+            changes.keep.push(name);
+        } else {
+            changes.withdrawn.push(name);
+        }
+    }
+    Ok(())
 }
 
 impl Session {

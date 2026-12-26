@@ -534,7 +534,7 @@ impl EntryRow {
                     State::Disabled => ("Disabled", STEEL),
                     State::Withdrawn => ("Withdrawn", WARN),
                     State::Needed => ("Dependency", LIGHT),
-                    State::Previous => ("Imported", LIGHT),
+                    State::Previous => ("Review", WARN),
                     State::Installed => ("Installed", GOOD),
                 };
                 tag(ui, c.status, label, tint);

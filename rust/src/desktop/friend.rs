@@ -787,9 +787,9 @@ impl Desktop {
         let files = Files::changes(&offered, &changes);
         self.friend.require_allowed(source, files)?;
         let from_server = files.needs_consent(source);
-        let retiring = changes.to_disable().count();
+        let retiring = changes.withdrawn.len();
         let only_disable = retiring > 0
-            && changes.count() == retiring + changes.keep.len()
+            && changes.count() == retiring + changes.keep.len() + changes.previous.len()
             && !self.has_client_updates();
         if (retiring == 0 || only_disable) && !from_server {
             return self.apply_reviewed_mods(source, false);
@@ -813,15 +813,7 @@ impl Desktop {
                 String::new()
             };
             note.push_str("These mods will be disabled. Their files stay on this PC.\n\n");
-            note.push_str(
-                &self
-                    .friend
-                    .changes
-                    .to_disable()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
+            note.push_str(&self.friend.changes.withdrawn.join("\n"));
             self.confirm(
                 crate::desktop::Confirmation::Destructive,
                 "Review mod changes",

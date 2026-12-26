@@ -341,9 +341,8 @@ impl Desktop {
             }
             origin.push_str("Client updates from Modrinth");
         }
-        let to_keep = c.keep.len();
-        let retired = c.to_disable().collect::<Vec<_>>();
-        let retire = retired.len();
+        let to_keep = c.keep.len() + c.previous.len();
+        let retire = c.withdrawn.len();
         let work = c.count() - to_keep + local.len();
         let total = work + to_keep;
         let repairs = c.repairs();
@@ -408,7 +407,11 @@ impl Desktop {
                 buttons.push(Button::new(
                     Operation::Keep,
                     Icon::CircleCheck,
-                    format!("Keep dependencies ({to_keep})"),
+                    if c.previous.is_empty() {
+                        format!("Keep dependencies ({to_keep})")
+                    } else {
+                        format!("Keep in My Mods ({to_keep})")
+                    },
                     ActionStyle::Secondary,
                 ));
             }
@@ -485,9 +488,21 @@ impl Desktop {
                     ui,
                     "📦",
                     "No longer shared by the server",
-                    retired.into_iter().map(|v| (v.as_str(), "Disable")),
+                    c.withdrawn.iter().map(|v| (v.as_str(), "Disable")),
                     (LIGHT, PANEL),
                     Some("Core will turn these mods off and keep the files on this PC."),
+                );
+            }
+            if !c.previous.is_empty() {
+                open |= rows(
+                    ui,
+                    "📦",
+                    "Check the replacement",
+                    c.previous.iter().map(|v| (v.as_str(), "Review")),
+                    (WARN, PANEL),
+                    Some(
+                        "The server offers a related mod, but Core could not confirm a match. Review it in Content or keep your copy.",
+                    ),
                 );
             }
             if !c.replaced.is_empty() {
@@ -527,7 +542,7 @@ impl Desktop {
                     "Keeping client mods",
                     "mods",
                     Action::Keep,
-                    c.keep.clone(),
+                    c.keep.iter().chain(&c.previous).cloned().collect(),
                     offers,
                 )?;
             }
