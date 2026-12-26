@@ -65,15 +65,23 @@ impl Window {
         // History is intentionally independent of the foreground task. The
         // schedule stays editable while Saved backups and Cleanup wait for
         // the worker. Wait only when the active view is still reading.
-        while start.elapsed().as_secs() < 5
-            && (self.app.busy()
-                || self.output.iter().any(|(text, _)| text == "Reading backups…"))
-        {
-            std::thread::sleep(std::time::Duration::from_millis(12));
+        // Concurrent backup and mod tests can keep the disk busy. Wait for
+        // two idle frames in a row so a follow-up refresh also gets a turn.
+        // Long, opt-in downloads have their own progress and timeout checks.
+        let mut idle = 0;
+        while start.elapsed() < std::time::Duration::from_secs(30) {
             self.tick(vec![]);
-        }
-        for _ in 0..2 {
-            self.tick(vec![]);
+            if self.app.busy()
+                || self.output.iter().any(|(text, _)| text == "Reading backups…")
+            {
+                idle = 0;
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            } else {
+                idle += 1;
+                if idle == 2 {
+                    break;
+                }
+            }
         }
     }
     fn dock(&mut self,label:&str){

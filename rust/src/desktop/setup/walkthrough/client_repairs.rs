@@ -94,15 +94,8 @@ fn imported_duplicate_repair_works_from_play_and_content_at_minimum_size() -> Re
             w.expect("Duplicate server mods");
             w.click("Repair mods (25)");
         }
-        // The general click helper also returns while work is in progress.
-        // Wait for the 25-file transaction and its refresh on busy runners.
-        let started = std::time::Instant::now();
-        while w.app.busy() && started.elapsed().as_secs() < 25 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            w.tick(vec![]);
-        }
-        assert!(!w.app.busy(), "{name} repair did not finish");
         w.settle();
+        assert!(!w.app.busy(), "{name} repair did not finish");
         if content {
             w.expect("Shared files are up to date");
         }
