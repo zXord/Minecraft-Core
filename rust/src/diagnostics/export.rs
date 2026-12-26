@@ -1,10 +1,10 @@
 use super::{Filter, Format, Log};
+use crate::storage;
 use anyhow::{Context, Result, ensure};
 use std::{
     io::{BufWriter, Write},
     path::Path,
 };
-use tempfile::NamedTempFile;
 
 fn csv(value: &str) -> String {
     let prefix = if value.trim_start().starts_with(['=', '+', '-', '@'])
@@ -38,7 +38,7 @@ impl Log {
             "" => self.settings.export_format,
             _ => anyhow::bail!("Choose JSON, CSV or plain text"),
         };
-        let mut file = NamedTempFile::new_in(path.parent().context("Choose an export directory")?)?;
+        let mut file = storage::temp_file_in(path.parent().context("Choose an export directory")?)?;
         let mut out = BufWriter::new(file.as_file_mut());
         let rows = self
             .entries
@@ -91,7 +91,7 @@ impl Log {
         out.flush()?;
         drop(out);
         file.as_file().sync_all()?;
-        file.persist_noclobber(path).map_err(|e| e.error)?;
+        storage::publish_new(file, path)?;
         Ok(rows.len())
     }
 }

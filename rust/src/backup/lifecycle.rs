@@ -310,7 +310,7 @@ pub(super) fn publish(root: &Root, job: &Job, items: &archive::Sources) -> Resul
         !archive_path.try_exists()? && !metadata_path.try_exists()?,
         "Restore point already exists"
     );
-    let mut temp = tempfile::NamedTempFile::new_in(dir.path())?;
+    let mut temp = storage::temp_file_in(dir.path())?;
     items.write(temp.as_file_mut(), 1, job, true)?;
     temp.as_file().sync_all()?;
     let size = temp.as_file().metadata()?.len();

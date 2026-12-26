@@ -2072,14 +2072,16 @@ fn updating_the_disabled_client_copy_does_not_replace_the_server_copy() -> Resul
             .rect;
         w.output
             .iter()
-            .any(|(name, rect)| name == "1" && slot.contains(rect.center()))
+            // These copies have different bytes and enablement states. Each
+            // is a separate update, even though the filename is identical.
+            .any(|(name, rect)| name == "2" && slot.contains(rect.center()))
     };
     let start = std::time::Instant::now();
     while !badge(&w) && start.elapsed().as_secs() < 20 {
         std::thread::sleep(std::time::Duration::from_millis(25));
         w.tick(vec![]);
     }
-    assert!(badge(&w), "No Packs notification for the pending filename");
+    assert!(badge(&w), "Expected two independent Content updates");
     w.dock("Server");
     assert!(badge(&w), "Changing tabs lost the Mods notification");
     w.dock("Content");

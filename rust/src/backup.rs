@@ -394,7 +394,7 @@ fn compress(
     } else {
         5
     };
-    let mut temp = tempfile::NamedTempFile::new_in(root.dir("backups")?.path())?;
+    let mut temp = crate::storage::temp_file_in(root.dir("backups")?.path())?;
     items.write(temp.as_file_mut(), level, job, false)?;
     Ok(PendingArchive { temp, level })
 }
@@ -443,13 +443,12 @@ fn publish_pair(
     job: &Job,
 ) -> Result<()> {
     use std::io::Write;
-    let mut record =
-        tempfile::NamedTempFile::new_in(meta.parent().context("No backup directory")?)?;
+    let mut record = crate::storage::temp_file_in(meta.parent().context("No backup directory")?)?;
     record.write_all(data)?;
     record.as_file().sync_all()?;
     job.check()?;
-    let metadata = record.persist_noclobber(meta)?;
-    if let Err(e) = temp.persist_noclobber(zip) {
+    let metadata = crate::storage::publish_new(record, meta)?;
+    if let Err(e) = crate::storage::publish_new(temp, zip) {
         drop(metadata);
         if crate::storage::bytes(meta, data.len() as u64).is_ok_and(|bytes| bytes == data) {
             let _ = fs::remove_file(meta);
@@ -650,7 +649,7 @@ pub(crate) fn export_reviewed(
         !crate::storage::overlaps(root.path(), &path),
         "Export the backup outside the server folder"
     );
-    let mut copy = tempfile::NamedTempFile::new_in(dir.path())?;
+    let mut copy = crate::storage::temp_file_in(dir.path())?;
     let mut progress = archive::BackupBytes::new(job, crate::job::BackupStep::Export, item.size);
     ensure!(
         archive::copy_progress(
@@ -670,7 +669,7 @@ pub(crate) fn export_reviewed(
         );
     }
     job.check()?;
-    copy.persist_noclobber(path).map_err(|e| e.error)?;
+    crate::storage::publish_new(copy, &path)?;
     Ok(())
 }
 
@@ -1520,7 +1519,7 @@ mod retention_tests {
     #[test]
     fn publication_preserves_preexisting_files_and_discards_cancelled_pairs() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let temp = || tempfile::NamedTempFile::new_in(dir.path());
+        let temp = || crate::storage::temp_file_in(dir.path());
         let zip = dir.path().join("test.zip");
         let meta = dir.path().join("test.json");
         let job = Job::default();

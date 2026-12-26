@@ -113,7 +113,7 @@ pub fn linked(meta: &Metadata) -> bool {
 /// Rebuild an already checked absolute path without resolving a new target.
 /// Even a short root may have descendants past MAX_PATH in the staging tree.
 #[cfg(windows)]
-pub(crate) fn win32_file_path(path: &Path) -> Result<Vec<u16>> {
+fn extended_path(path: &Path) -> Result<PathBuf> {
     use std::{
         ffi::OsString,
         os::windows::ffi::OsStrExt,
@@ -147,10 +147,43 @@ pub(crate) fn win32_file_path(path: &Path) -> Result<Vec<u16>> {
         out.push(r"\");
         out.push(name);
     }
-    let mut wide: Vec<_> = out.encode_wide().collect();
-    ensure!(!wide.contains(&0), "Invalid Windows file path");
-    wide.push(0);
-    Ok(wide)
+    ensure!(
+        !out.encode_wide().any(|c| c == 0),
+        "Invalid Windows file path"
+    );
+    Ok(PathBuf::from(out))
+}
+
+#[cfg(windows)]
+pub(crate) fn win32_file_path(path: &Path) -> Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    Ok(extended_path(path)?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect())
+}
+
+// tempfile calls SetFileAttributesW on its own name, then MoveFileExW on
+// both names. Extend the directory before creating the temporary file too.
+// Leave short paths alone, allowing room for the generated .tmp name.
+fn temp_path(path: &Path) -> io::Result<std::borrow::Cow<'_, Path>> {
+    #[cfg(windows)]
+    if path.is_absolute() && path.as_os_str().len() >= 240 {
+        return extended_path(path)
+            .map(std::borrow::Cow::Owned)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
+    }
+    Ok(std::borrow::Cow::Borrowed(path))
+}
+
+pub(crate) fn temp_file_in(dir: &Path) -> io::Result<NamedTempFile> {
+    NamedTempFile::new_in(temp_path(dir)?)
+}
+
+pub(crate) fn publish_new(temp: NamedTempFile, path: &Path) -> io::Result<File> {
+    temp.persist_noclobber(temp_path(path)?)
+        .map_err(|e| e.error)
 }
 
 #[cfg(all(test, windows))]
@@ -411,13 +444,13 @@ pub(crate) fn atomic_if(
         );
     }
     let dir = path.parent().context("No parent directory")?;
-    let mut temp = NamedTempFile::new_in(dir)?;
+    let mut temp = temp_file_in(dir)?;
     if !write(temp.as_file_mut())? {
         return Ok(false);
     }
     temp.as_file_mut().flush()?;
     temp.as_file().sync_all()?;
-    temp.persist(path)
+    temp.persist(temp_path(path)?)
         .map_err(|e| e.error)
         .with_context(|| format!("Cannot save {}", path.display()))?;
     #[cfg(unix)]
@@ -528,18 +561,56 @@ pub(crate) fn preserve_unreadable(root: &Root, name: &str, expected: Option<&str
     }
     let path = root.child(&format!("{name}.unreadable-{}", &hash[..12]))?;
     if !path.try_exists()? {
-        let mut temp = NamedTempFile::new_in(path.parent().context("Missing parent")?)?;
+        let mut temp = temp_file_in(path.parent().context("Missing parent")?)?;
         temp.write_all(&raw)?;
         temp.as_file().sync_all()?;
-        if let Err(e) = temp.persist_noclobber(&path)
-            && e.error.kind() != io::ErrorKind::AlreadyExists
+        if let Err(e) = publish_new(temp, &path)
+            && e.kind() != io::ErrorKind::AlreadyExists
         {
-            return Err(e.error.into());
+            return Err(e.into());
         }
     }
     ensure!(
         bytes(&path, JSON_LIMIT)? == raw,
         "Cannot preserve the original {name}. The recovery filename is in use."
     );
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn long_temp_paths_support_atomic_replace_cancel_and_no_clobber() -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let tmp = tempfile::tempdir()?;
+    let root = Root::open(tmp.path())?;
+    let deep = root.dir(&["profiles".repeat(18), "servers".repeat(19)].join("/"))?;
+    for (folder, name) in [
+        (&deep, "journal.json".to_owned()),
+        (&root, "configuration".repeat(19) + ".toml"),
+    ] {
+        let file = folder.child(&name)?;
+        assert!(file.as_os_str().encode_wide().count() >= 260);
+        write_bytes(&file, b"old")?;
+        assert!(!atomic_if(&file, |w| {
+            w.write_all(b"incomplete")?;
+            Ok(false)
+        })?);
+        assert_eq!(fs::read(&file)?, b"old");
+        write_bytes(&file, b"new")?;
+        let stage = temp_file_in(folder.path())?;
+        assert!(temp_path(&file)?.to_string_lossy().starts_with(r"\\?\"));
+        if folder == &deep {
+            assert!(stage.path().to_string_lossy().starts_with(r"\\?\"));
+        }
+        let err = publish_new(stage, &file).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&file)?, b"new");
+    }
+    let extra = deep.child("new.zip")?;
+    let mut stage = temp_file_in(deep.path())?;
+    stage.write_all(b"complete")?;
+    drop(publish_new(stage, &extra)?);
+    assert_eq!(fs::read(extra)?, b"complete");
+    assert_eq!(fs::read_dir(deep.path())?.count(), 2);
     Ok(())
 }

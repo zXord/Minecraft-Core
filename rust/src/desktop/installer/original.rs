@@ -148,10 +148,10 @@ impl Plan {
                 // one. An unrelated link already using the new name wins.
                 let target = desktop.child("Core Launcher.lnk")?;
                 if !target.try_exists()? {
-                    let mut copy = tempfile::NamedTempFile::new_in(desktop.path())?;
+                    let mut copy = storage::temp_file_in(desktop.path())?;
                     std::io::copy(&mut fs::File::open(&shortcut)?, &mut copy)?;
                     let hash = storage::sha256(copy.path())?;
-                    drop(copy.persist_noclobber(&target)?);
+                    drop(storage::publish_new(copy, &target)?);
                     created.retain(&target, &hash)?;
                 }
             }

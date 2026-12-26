@@ -121,10 +121,10 @@ impl Override {
             change.replace(old, &change.applied)?;
         } else {
             let parent = root.dir(path.rsplit_once('/').unwrap().0)?;
-            let mut new = tempfile::NamedTempFile::new_in(parent.path())?;
+            let mut new = storage::temp_file_in(parent.path())?;
             new.write_all(&change.applied)?;
             new.as_file().sync_all()?;
-            new.persist_noclobber(root.child(path)?)?;
+            storage::publish_new(new, &root.child(path)?)?;
         }
         Ok(Some(change))
     }
