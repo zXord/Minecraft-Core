@@ -6,6 +6,8 @@ use serde_json::Value;
 use std::path::Path;
 use url::Url;
 
+mod fabric;
+pub(crate) use fabric::library_matches;
 #[cfg(test)]
 mod history_tests;
 mod requirements;
@@ -99,6 +101,10 @@ pub struct Release {
     pub file: String,
     pub artifact: Artifact,
     pub mc: Vec<String>,
+    /// In-memory evidence from this file's own Fabric manifest. Never trust
+    /// a cached or remote JSON record to certify an unlisted game version.
+    #[serde(skip)]
+    pub patch: Option<Box<fabric::Patch>>,
     pub loaders: Vec<String>,
     pub dependencies: Vec<Dependency>,
     pub changelog: String,
@@ -152,7 +158,11 @@ impl Filter {
             }
         }
         if !self.mc.is_empty() {
-            facets.push(vec![format!("versions:{}", segment(&self.mc)?)]);
+            let mut games = vec![format!("versions:{}", segment(&self.mc)?)];
+            if let Some(base) = fabric::base(&self.kind, &self.mc, &self.loader) {
+                games.push(format!("versions:{base}"));
+            }
+            facets.push(games);
         }
         if !self.loader.is_empty()
             && (self.loader != "vanilla" || self.kind == "modpack")
@@ -228,6 +238,7 @@ impl Release {
             file: field(file, "filename")?.into(),
             artifact,
             mc: serde_json::from_value(row["game_versions"].clone())?,
+            patch: None,
             loaders: serde_json::from_value(row["loaders"].clone())?,
             dependencies: if row["dependencies"].is_null() {
                 vec![]
@@ -267,7 +278,12 @@ impl Release {
         Ok(())
     }
     pub fn supports(&self, mc: &str, loader: &str) -> bool {
-        (mc.is_empty() || self.mc.iter().any(|s| s == mc))
+        (mc.is_empty()
+            || self.mc.iter().any(|s| s == mc)
+            || self
+                .patch
+                .as_ref()
+                .is_some_and(|p| p.covers(self, mc, loader)))
             && (loader.is_empty()
                 || loader == "vanilla"
                 || !matches!(self.kind.as_str(), "mod" | "modpack")
@@ -327,6 +343,11 @@ pub fn release_groups<'a>(versions: &'a [Release], mc: &str) -> Vec<(&'a str, Ve
         for name in &release.mc {
             map.entry(name).or_default().push(release);
         }
+        if let Some(patch) = &release.patch
+            && release.supports(&patch.mc, "fabric")
+        {
+            map.entry(&patch.mc).or_default().push(release);
+        }
     }
     let mut groups = map.into_iter().collect::<Vec<_>>();
     groups.sort_by_key(|(name, releases)| (*name != mc, std::cmp::Reverse(&releases[0].published)));
@@ -345,17 +366,40 @@ pub(crate) struct History {
 }
 
 pub(crate) fn history(web: &Web, id: &str, kind: &str, mc: &str, loader: &str) -> Result<History> {
+    let url = history_url(id, kind, mc, loader)?;
+    let data = web.json(url.as_str())?;
+    target_history(web, &data, kind, mc, loader)
+}
+
+fn history_url(id: &str, kind: &str, mc: &str, loader: &str) -> Result<Url> {
     let mut url = Url::parse(&format!("{API}/project/{}/version", segment(id)?))?;
     if !mc.is_empty() {
+        let mut versions = vec![segment(mc)?];
+        if let Some(base) = fabric::base(kind, mc, loader) {
+            versions.push(base);
+        }
         url.query_pairs_mut()
-            .append_pair("game_versions", &json!([segment(mc)?]).to_string());
+            .append_pair("game_versions", &json!(versions).to_string());
     }
     if !loader.is_empty() && loader != "vanilla" && matches!(kind, "mod" | "modpack") {
         url.query_pairs_mut()
             .append_pair("loaders", &json!([segment(loader)?]).to_string());
     }
-    let data = web.json(url.as_str())?;
-    parse_versions(&data, kind, mc, loader)
+    Ok(url)
+}
+
+fn target_history(web: &Web, data: &Value, kind: &str, mc: &str, loader: &str) -> Result<History> {
+    if fabric::base(kind, mc, loader).is_none() {
+        return parse_versions(data, kind, mc, loader);
+    }
+    let mut history = parse_versions(data, kind, "", loader)?;
+    history.check_patches(web, kind, mc, loader)?;
+    history.releases.retain(|r| r.supports(mc, loader));
+    ensure!(
+        history.rejected == 0 || !history.releases.is_empty(),
+        "Modrinth provided no verifiable files for this selection. Try a different version."
+    );
+    Ok(history)
 }
 
 fn parse_versions(data: &Value, kind: &str, mc: &str, loader: &str) -> Result<History> {
@@ -416,6 +460,18 @@ pub(crate) fn version_details(web: &Web, id: &str) -> Result<Value> {
 
 pub fn by_id(web: &Web, id: &str, kind: &str) -> Result<Release> {
     Release::parse(&version_details(web, id)?, kind)
+}
+
+pub(crate) fn by_id_for(
+    web: &Web,
+    id: &str,
+    kind: &str,
+    mc: &str,
+    loader: &str,
+) -> Result<Release> {
+    let mut release = by_id(web, id, kind)?;
+    release.check_patch(web, mc, loader)?;
+    Ok(release)
 }
 
 pub fn identify(web: &Web, file: &Path, kind: &str) -> Result<Release> {
@@ -636,7 +692,7 @@ pub(crate) fn dependencies_for(
         {
             vec![known.clone()]
         } else if let Some(id) = exact {
-            vec![by_id(web, id, "mod")?]
+            vec![by_id_for(web, id, "mod", mc, loader)?]
         } else {
             versions(web, project, "mod", mc, loader)?
         };

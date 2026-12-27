@@ -2,6 +2,7 @@
 //! dependencies within each installation location, even if the UI combines
 //! the two copies into one row. Never install by guessing a project from a
 //! local JAR's name. Only catalog dependencies have download actions.
+use super::bundles::Provided;
 use super::*;
 use crate::{control, profile::Server, runtime::Runtime};
 use std::collections::{HashMap, HashSet};
@@ -53,7 +54,11 @@ pub(crate) struct Report {
 /// Only warn about newly missing, hard dependencies declared by other
 /// enabled JARs. A second provider (including a nested one) can satisfy them.
 #[cfg(feature = "desktop")]
-pub(crate) fn dependents<'a>(items: &'a [Item], removed: &Item) -> Vec<&'a str> {
+pub(crate) fn dependents<'a>(
+    items: &'a [Item],
+    removed: &Item,
+    libraries: &LoaderLibraries,
+) -> Vec<&'a str> {
     let mut ids = removed.info.ids().collect::<HashSet<_>>();
     let remaining = items
         .iter()
@@ -67,7 +72,11 @@ pub(crate) fn dependents<'a>(items: &'a [Item], removed: &Item) -> Vec<&'a str> 
         }
     }
     remaining
-        .filter(|m| m.info.required.iter().any(|id| ids.contains(id)))
+        .filter(|m| {
+            m.info.required.iter().any(|id| {
+                ids.contains(id) && !matches!(libraries.provides(m, id), Provided::Satisfied)
+            })
+        })
         .map(|m| m.name.as_str())
         .collect()
 }
@@ -94,13 +103,19 @@ impl Report {
     pub fn inspect(root: &Root, web: &Web, job: &Job) -> Result<Self> {
         let rt = target(root)?;
         let mut cache = HashMap::new();
-        Self::analyze(listing(root, job)?, &rt, job, |project, version| {
+        Self::analyze(root, listing(root, job)?, &rt, job, |project, version| {
             let key = (project.to_owned(), version.to_owned());
             if let Some(v) = cache.get(&key) {
                 return Ok(Release::clone(v));
             }
             let result = if !version.is_empty() {
-                catalog::by_id(web, version, "mod")?
+                catalog::by_id_for(
+                    web,
+                    version,
+                    "mod",
+                    &rt.minecraft_version,
+                    &rt.loader_family,
+                )?
             } else {
                 ensure!(!project.is_empty(), "Missing Modrinth project");
                 catalog::versions(
@@ -123,11 +138,13 @@ impl Report {
         })
     }
     fn analyze(
+        root: &Root,
         items: Vec<Item>,
         rt: &Runtime,
         job: &Job,
         mut resolve: impl FnMut(&str, &str) -> Result<Release>,
     ) -> Result<Self> {
+        let libraries = LoaderLibraries::read(root, Kind::Server, rt);
         let mut groups: Vec<Issue> = vec![];
         let mut seen = HashSet::new();
         let mut affected = HashSet::new();
@@ -236,7 +253,7 @@ impl Report {
                     Ok(release)
                         if release.project == item.project_id && release.id == item.version_id =>
                     {
-                        if !release.supports(&rt.minecraft_version, &rt.loader_family) {
+                        if !release.supports_runtime(rt) {
                             add(
                                 Problem::Mismatch,
                                 &item.name,
@@ -312,7 +329,7 @@ impl Report {
                                     && let Ok(latest) = resolve(project, "")
                                     && latest.id != other.version_id
                                     && latest.number != other.version
-                                    && latest.supports(&rt.minecraft_version, &rt.loader_family)
+                                    && latest.supports_runtime(rt)
                                 {
                                     let versions = format!("{} → {}", other.version, latest.number);
                                     add(
@@ -329,10 +346,7 @@ impl Report {
                                         if next.kind == "mod"
                                             && (project.is_empty() || next.project == project)
                                             && (version.is_empty() || next.id == version)
-                                            && next.supports(
-                                                &rt.minecraft_version,
-                                                &rt.loader_family,
-                                            )
+                                            && next.supports_runtime(rt)
                                             && next.validate().is_ok() =>
                                     {
                                         let name = next.name.clone();
@@ -374,22 +388,40 @@ impl Report {
             // files or inferred mod names to a remote provider.
             if !catalog_required {
                 for required in &item.info.required {
-                    match local.get(&(item.location, required.as_str())) {
-                        Some(dep) if !dep.enabled => add(
-                            Problem::Disabled,
-                            &dep.name,
-                            format!("{} is installed but disabled", dep.name),
-                            String::new(),
-                            None,
-                        ),
-                        None => add(
-                            Problem::Missing,
+                    let dependency = local.get(&(item.location, required.as_str()));
+                    if dependency.is_some_and(|dep| dep.enabled) {
+                        continue;
+                    }
+                    match libraries.provides(item, required) {
+                        Provided::Satisfied => continue,
+                        Provided::Mismatch(message) => {
+                            add(Problem::Mismatch, required, message, String::new(), None)
+                        }
+                        Provided::Unknown => add(
+                            Problem::Unknown,
                             required,
-                            format!("{required} is required but not installed"),
+                            format!(
+                                "Could not verify the version of {required} included in Fabric Loader."
+                            ),
                             String::new(),
                             None,
                         ),
-                        _ => {}
+                        Provided::Absent => match dependency {
+                            Some(dep) => add(
+                                Problem::Disabled,
+                                &dep.name,
+                                format!("{} is installed but disabled", dep.name),
+                                String::new(),
+                                None,
+                            ),
+                            None => add(
+                                Problem::Missing,
+                                required,
+                                format!("{required} is required but not installed"),
+                                String::new(),
+                                None,
+                            ),
+                        },
                     }
                 }
             }
@@ -579,6 +611,111 @@ mod tests {
     use super::*;
     use crate::mods::fixtures::{cached, seed};
     use crate::storage::write_json;
+
+    #[test]
+    fn loader_bundles_satisfy_only_compatible_requirements_on_the_selected_runtime() -> Result<()> {
+        use std::io::{Cursor, Write};
+        fn jar(meta: Value, nested: Option<&[u8]>) -> Result<Vec<u8>> {
+            let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default();
+            out.start_file("fabric.mod.json", options)?;
+            out.write_all(&serde_json::to_vec(&meta)?)?;
+            if let Some(bytes) = nested {
+                out.start_file("META-INF/jars/library.jar", options)?;
+                out.write_all(bytes)?;
+            }
+            Ok(out.finish()?.into_inner())
+        }
+        let temp = tempfile::tempdir()?;
+        let base = Root::open(temp.path())?;
+        let root = base.dir("server")?;
+        let web = Web::new(&base)?;
+        let job = Job::default();
+        let set_loader = |version: &str| {
+            let mut server = Server::load(&root)?;
+            server.version = Some("1.21.1".into());
+            server.loader = Some("fabric".into());
+            server.loader_version = Some(version.into());
+            server.save(&root)
+        };
+        let loader = |version: &str, included: &str, side: &str| -> Result<()> {
+            let part = jar(
+                json!({"schemaVersion":1,"id":"toolkit","version":included,
+                "environment":side,"provides":["utility"]}),
+                None,
+            )?;
+            let archive = jar(
+                json!({"schemaVersion":1,"id":"fabricloader","version":version,
+                "jars":[{"file":"META-INF/jars/library.jar"}]}),
+                Some(&part),
+            )?;
+            let path = root
+                .dir(&format!("libraries/net/fabricmc/fabric-loader/{version}"))?
+                .child(&format!("fabric-loader-{version}.jar"))?;
+            fs::write(path, archive)?;
+            Ok(())
+        };
+        let example = jar(
+            json!({"schemaVersion":1,"id":"example","version":"1.0",
+            "depends":{"toolkit":">=2.0.1","utility":"*","unrelated":"*"}}),
+            None,
+        )?;
+        for dir in ["mods", "client/mods"] {
+            fs::write(root.dir(dir)?.child("example.jar")?, &example)?;
+        }
+        set_loader("0.16.14")?;
+        loader("0.16.14", "2.0.1", "*")?;
+        let inspect = || Report::inspect(&root, &web, &job);
+        let result = inspect()?;
+        assert_eq!(
+            result
+                .groups
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>(),
+            ["unrelated"]
+        );
+        assert_eq!(result.groups[0].locations.len(), 2);
+        assert!(result.groups[0].download.is_none());
+        let warnings = |kind| -> Result<_> {
+            let rt = target(&root)?;
+            let libraries = LoaderLibraries::read(&root, kind, &rt);
+            let items = Store::new(&root, kind).list(Location::Mods, &job)?;
+            Ok(issues_with_libraries(&items, "fabric", &libraries))
+        };
+        assert_eq!(warnings(Kind::Server)?.len(), 1);
+        assert_eq!(warnings(Kind::Client)?.len(), 1);
+
+        loader("0.16.13", "2.0.0", "*")?;
+        set_loader("0.16.13")?;
+        let result = inspect()?;
+        assert!(
+            result
+                .groups
+                .iter()
+                .any(|i| i.name == "toolkit" && i.problem == Problem::Mismatch)
+        );
+        assert!(!result.groups.iter().any(|i| i.name == "utility"));
+        assert_eq!(warnings(Kind::Server)?.len(), 2);
+
+        loader("0.16.13", "2.1.0", "client")?;
+        let result = inspect()?;
+        let missing = result.groups.iter().find(|i| i.name == "toolkit").unwrap();
+        assert_eq!(missing.locations, [Location::Mods]);
+        assert_eq!(warnings(Kind::Server)?.len(), 3);
+        assert_eq!(warnings(Kind::Client)?.len(), 1);
+        set_loader("0.16.12")?;
+        let result = inspect()?;
+        assert_eq!(result.groups.len(), 3);
+        assert!(
+            result
+                .groups
+                .iter()
+                .all(|i| i.problem == Problem::Missing && i.locations.len() == 2)
+        );
+        Ok(())
+    }
+
     #[cfg(feature = "desktop")]
     #[test]
     fn removal_only_warns_for_newly_missing_dependencies_in_this_folder() -> Result<()> {
@@ -592,16 +729,17 @@ mod tests {
         items[0].info.provides.push("alias".into());
         items[1].info.required.push("alias".into());
         items[2].info.optional.push("base".into());
-        assert_eq!(dependents(&items, &items[0]), ["b.jar"]);
+        let libraries = LoaderLibraries::default();
+        assert_eq!(dependents(&items, &items[0], &libraries), ["b.jar"]);
         items[2].info.id = "alias".into();
-        assert!(dependents(&items, &items[0]).is_empty());
+        assert!(dependents(&items, &items[0], &libraries).is_empty());
         items[2].enabled = false;
-        assert_eq!(dependents(&items, &items[0]), ["b.jar"]);
+        assert_eq!(dependents(&items, &items[0], &libraries), ["b.jar"]);
         items[1].location = Location::Shared;
-        assert!(dependents(&items, &items[0]).is_empty());
+        assert!(dependents(&items, &items[0], &libraries).is_empty());
         items[1].location = Location::Mods;
         items[1].enabled = false;
-        assert!(dependents(&items, &items[0]).is_empty());
+        assert!(dependents(&items, &items[0], &libraries).is_empty());
         Ok(())
     }
 
@@ -647,7 +785,7 @@ mod tests {
             }
             Ok(release)
         };
-        let report = Report::analyze(listing(&root, &job)?, &rt, &job, catalog)?;
+        let report = Report::analyze(&root, listing(&root, &job)?, &rt, &job, catalog)?;
         assert_eq!(report.groups.len(), 2);
         let needed = report
             .groups
@@ -660,7 +798,7 @@ mod tests {
         let review = report.review()?;
         assert_eq!(
             review,
-            Report::analyze(listing(&root, &job)?, &rt, &job, catalog)?.review()?
+            Report::analyze(&root, listing(&root, &job)?, &rt, &job, catalog)?.review()?
         );
         let mut copy = report.clone();
         copy.installed[0].enabled = !copy.installed[0].enabled;
@@ -712,7 +850,7 @@ mod tests {
             }
             Ok(release)
         };
-        let result = Report::analyze(rows, &rt, &job, catalog)?;
+        let result = Report::analyze(&root, rows, &rt, &job, catalog)?;
         assert_eq!(result.checked, 2);
         assert!(result.groups.is_empty());
         Ok(())
@@ -733,7 +871,7 @@ mod tests {
                 v.info.id = "other".into();
             }
         }
-        let report = Report::analyze(files, &rt, &job, |_, _| {
+        let report = Report::analyze(&base, files, &rt, &job, |_, _| {
             panic!("a manual mod was submitted to the catalog")
         })?;
         assert_eq!((report.checked, report.count, report.affected), (1, 2, 1));

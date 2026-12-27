@@ -91,6 +91,7 @@ fn catalog_identity(item: &Item) -> bool {
 }
 impl Transition {
     pub fn review(root: &Root, target: &Runtime, web: &Web, job: &Job) -> Result<Self> {
+        let web = &web.for_job(job);
         Self::build(root, target, web, job, |id| {
             catalog::versions(
                 web,
@@ -162,8 +163,8 @@ impl Transition {
                     }
                     let selected = choices
                         .iter()
-                        .find(|v| v.channel == "release")
-                        .or_else(|| choices.first())
+                        .filter(|v| v.supports_runtime(target))
+                        .min_by_key(|v| v.channel != "release")
                         .cloned();
                     catalog.insert(id.clone(), selected);
                 }
@@ -235,6 +236,11 @@ impl Transition {
                 deps.conflicts.join(", ")
             );
             for dependency in deps.required {
+                ensure!(
+                    dependency.supports_runtime(&self.target),
+                    "{} requires a different version of Fabric Loader or Java",
+                    dependency.name
+                );
                 ensure!(
                     !self.rows.iter().any(|r| r.item.location == side
                         && r.item.project_id == dependency.project

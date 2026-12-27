@@ -17,14 +17,63 @@ fn names(rows: &[Value]) -> Result<Names> {
 }
 
 impl Store<'_> {
+    // A folder sync can recreate the old active name beside a disabled JAR.
+    // The old disabled list spans both sides, so it cannot decide whether
+    // the client copy is enabled. Only an identical sibling is conclusive.
+    pub(crate) fn restored_shared_mod(&self, name: &str) -> Result<bool> {
+        Location::Shared.validate(name)?;
+        let dir = self.dir(Location::Shared)?;
+        let off = self.root.child(&format!("{dir}/{name}.disabled"))?;
+        if !off.try_exists()? {
+            return Ok(false);
+        }
+        let on = self.root.child(&format!("{dir}/{name}"))?;
+        Ok(on.try_exists()?
+            && on.metadata()?.len() == off.metadata()?.len()
+            && sha256(&on)? == sha256(&off)?)
+    }
+
+    /// Only check hashes for names which have a disabled counterpart.
+    /// Listing a folder must never clean it up or change its timestamps.
+    pub(crate) fn visible_entries(&self, dir: &str) -> Result<Vec<fs::DirEntry>> {
+        let entries = fs::read_dir(self.root.child(dir)?)?.collect::<std::io::Result<Vec<_>>>()?;
+        if self.kind != Kind::Server || dir != "client/mods" {
+            return Ok(entries);
+        }
+        let mut restored = std::collections::HashSet::new();
+        for entry in &entries {
+            let file = entry.file_name();
+            if let Some(name) = file.to_str().and_then(|n| n.strip_suffix(".disabled"))
+                && Location::Shared.validate(name).is_ok()
+                && self.restored_shared_mod(name)?
+            {
+                restored.insert(name.to_lowercase());
+            }
+        }
+        if restored.is_empty() {
+            return Ok(entries);
+        }
+        Ok(entries
+            .into_iter()
+            .filter(|entry| !restored.contains(&entry.file_name().to_string_lossy().to_lowercase()))
+            .collect())
+    }
+
     pub(crate) fn jar_paths(&self, dir: &str) -> Result<Vec<(String, bool)>> {
+        self.jar_entries(dir, true)
+    }
+    fn jar_entries(&self, dir: &str, visible: bool) -> Result<Vec<(String, bool)>> {
         let mut result = Vec::new();
         let directory = self.root.child(dir)?;
         if !directory.try_exists()? {
             return Ok(result);
         }
-        for row in fs::read_dir(directory)? {
-            let entry = row?;
+        let entries = if visible {
+            self.visible_entries(dir)?
+        } else {
+            fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?
+        };
+        for entry in entries {
             let file = entry
                 .file_name()
                 .into_string()
@@ -43,7 +92,7 @@ impl Store<'_> {
         let (rows, _) = crate::storage::legacy_settings::<Vec<Value>>(&self.root.child(DISABLED)?)?;
         let mut set = names(&rows)?;
         for dir in ["mods", "client/mods", "mods_disabled"] {
-            for (name, disabled) in self.jar_paths(dir)? {
+            for (name, disabled) in self.jar_entries(dir, false)? {
                 if disabled || dir == "mods_disabled" {
                     set.insert(name.to_lowercase(), name);
                 }
@@ -193,7 +242,7 @@ impl Store<'_> {
             set.insert(file.to_lowercase(), file);
         }
         for dir in ["mods", "client/mods"] {
-            for (name, disabled) in self.jar_paths(dir)? {
+            for (name, disabled) in self.jar_entries(dir, false)? {
                 job.check()?;
                 if disabled == set.contains_key(&name.to_lowercase()) {
                     continue;
@@ -201,6 +250,17 @@ impl Store<'_> {
                 let plain = format!("{dir}/{name}");
                 let off = format!("{plain}.disabled");
                 let (source, dest) = if disabled { (off, plain) } else { (plain, off) };
+                if dir == "client/mods" && self.restored_shared_mod(&name)? {
+                    let digest = sha256(&self.root.child(&source)?)?;
+                    batch.copy_checked(
+                        &dest,
+                        &self.root.child(&source)?,
+                        Some(&digest),
+                        &digest,
+                    )?;
+                    batch.remove_checked(&source, &digest)?;
+                    continue;
+                }
                 ensure!(
                     !self.root.child(&dest)?.try_exists()?,
                     "Multiple copies of {name} need attention"

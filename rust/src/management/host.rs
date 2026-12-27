@@ -107,8 +107,8 @@ impl Service {
             }
         }
         let mut names = vec![];
-        for item in fs::read_dir(&dir)? {
-            let name = item?.file_name().to_string_lossy().to_string();
+        for item in store.visible_entries(&format!("client/{kind}"))? {
+            let name = item.file_name().to_string_lossy().to_string();
             if check_content(kind, &name).is_ok() {
                 names.push(name);
                 ensure!(names.len() <= 10_000, "Too many shared files");
@@ -396,15 +396,27 @@ async fn assets(State(service): State<Shared>, Path(kind): Path<String>) -> Resp
 async fn download(service: Shared, kind: &str, name: &str) -> Response {
     // Never authorize a file from the state at registration or from a URL
     // in an older listing. A player may have saved either for later.
-    let policy = service.clone();
-    if !tokio::task::spawn_blocking(move || Server::downloads_enabled(&policy.root))
-        .await
-        .unwrap_or(false)
-    {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     if check_content(kind, name).is_err() {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    let policy = service.clone();
+    let shared_mod = (kind == "mods").then(|| name.to_owned());
+    let permission = tokio::task::spawn_blocking(move || {
+        if !Server::downloads_enabled(&policy.root) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if let Some(name) = shared_mod {
+            let store = crate::mods::Store::new(&policy.root, crate::profile::Kind::Server);
+            if store.restored_shared_mod(&name).unwrap_or(true) {
+                return Err(StatusCode::NOT_FOUND);
+            }
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or(Err(StatusCode::FORBIDDEN));
+    if let Err(status) = permission {
+        return status.into_response();
     }
     let Ok(file) = service.root.child(&format!("client/{kind}/{name}")) else {
         return StatusCode::NOT_FOUND.into_response();

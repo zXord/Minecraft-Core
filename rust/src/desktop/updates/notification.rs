@@ -108,7 +108,7 @@ impl Desktop {
                         ui,
                         at(a.left(), y - 15., a.width(), 30.),
                         &mut self.updates.auto_install,
-                        "Install when the download finishes",
+                        "Install and restart Core after download",
                         true,
                         15.,
                     );

@@ -36,7 +36,14 @@ fn installed_update() -> Result<()> {
         "Run this test with --release --all-features"
     );
     let Some(case) = env::var_os(CHILD) else {
-        for case in ["sharing", "save", "save-failure", "tampered"] {
+        for case in [
+            "sharing",
+            "checked",
+            "download-only",
+            "save",
+            "save-failure",
+            "tampered",
+        ] {
             let home = tempfile::tempdir()?;
             let base = Root::open(home.path())?;
             let dir = base.dir("local/Programs/Core Launcher")?;
@@ -87,7 +94,8 @@ fn installed_update() -> Result<()> {
     }
     let host = app.hub.server(&ids[0])?;
     let stopped = host.child("qa-stop-received")?;
-    if case != "sharing" {
+    let game_running = matches!(case, "save" | "save-failure" | "tampered");
+    if game_running {
         fs::write(host.child("qa-console")?, case)?;
         let console = app.hub.fixture_server(
             &ids[0],
@@ -121,10 +129,11 @@ fn installed_update() -> Result<()> {
     if case == "tampered" {
         fs::write(&path, b"tampered")?;
     }
-    app.finish_update(release, &Job::default(), true)?;
-    if case == "sharing" {
-        ensure!(app.confirm.is_none() && app.busy());
-    } else {
+    app.updates.auto_install = case == "checked";
+    let explicit = !matches!(case, "checked" | "download-only");
+    app.finish_update(release, &Job::default(), explicit)?;
+    ensure!(!app.updates.auto_install);
+    if game_running {
         let dialog = app
             .confirm
             .take()
@@ -134,6 +143,8 @@ fn installed_update() -> Result<()> {
             anyhow::bail!("Unexpected prompt");
         };
         action(&mut app)?;
+    } else {
+        ensure!(app.confirm.is_none() && app.busy() == (case != "download-only"));
     }
     let limit = Instant::now() + Duration::from_secs(20);
     while app.busy() {
@@ -142,7 +153,7 @@ fn installed_update() -> Result<()> {
         thread::sleep(Duration::from_millis(15));
     }
     ensure!(
-        app.quit == matches!(case, "sharing" | "save"),
+        app.quit == matches!(case, "sharing" | "checked" | "save"),
         "Unexpected handoff for {case} ({:?})",
         app.logs.entries().back().map(|row| &row.text)
     );

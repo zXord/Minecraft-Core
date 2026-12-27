@@ -3,7 +3,7 @@ use super::*;
 pub(super) const INTERVAL: Duration = Duration::from_secs(30 * 60);
 const AUTO: &str = "autoUpdateChecksEnabled";
 
-pub(super) struct Scan<T = Vec<(Item, Release)>> {
+pub(super) struct Scan<T = mods::UpdateCheck> {
     pub(super) job: Job,
     pub(super) result: Receiver<Result<T>>,
 }
@@ -158,7 +158,8 @@ impl Desktop {
         if let Some(scan) = &self.content.update_scan {
             match scan.result.try_recv() {
                 Ok(Ok(list)) => {
-                    self.content.updates = Some(list);
+                    self.content.updates = Some(list.offers);
+                    self.content.unavailable = list.unavailable;
                     self.remember_updates()?;
                 }
                 Ok(Err(error)) => self.record(&error.to_string(), crate::diagnostics::Level::Debug),
@@ -180,6 +181,7 @@ impl Desktop {
         let list = self.content.data.items.clone();
         let root = self.root()?;
         let (mc, loader) = self.content.current_target();
+        let runtime = self.content.data.rt.clone();
         let job = Job::default();
         let hub = self.hub.for_job(&job);
         let (tx, rx) = mpsc::channel();
@@ -190,7 +192,8 @@ impl Desktop {
         self.content.checked_at = Some(Instant::now());
         let repaint = self.repaint.clone();
         std::thread::spawn(move || {
-            let result = mods::updates(&root, &hub.web, &list, &mc, &loader, &job);
+            let result =
+                mods::updates_for(&root, &hub.web, &list, &mc, &loader, runtime.as_ref(), &job);
             if tx.send(result).is_ok() {
                 repaint.request_repaint();
             }

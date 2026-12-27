@@ -1,10 +1,15 @@
 ; The regular build integrates only with the current Windows account.
 !define PROGRAM_DIR "$LOCALAPPDATA\Programs\Core Launcher"
 !define FORMER_DIR "$LOCALAPPDATA\Programs\Minecraft Core Rust"
+!define UPDATE_DIR "$APPDATA\Minecraft Core Rust\updates"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MinecraftCoreRust"
 
 !macro SetupUnavailable
     MessageBox MB_OK|MB_ICONSTOP "Core Launcher couldn't open setup. Run a fresh copy of the installer to repair it. Your data and games were kept."
+!macroend
+
+!macro RestartUnavailable
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Core Launcher was installed. Open it from the Start menu to continue."
 !macroend
 
 ; This only selects the screen. The staged native process independently

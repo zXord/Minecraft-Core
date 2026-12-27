@@ -185,6 +185,9 @@ fn a_server_dependency_can_also_go_to_the_client_without_moving_the_parent() -> 
         wait(&mut w);
         w.expect("Needed by Ledger");
         w.expect("Fabric API");
+        // egui measures the new dialog in a disabled pass. Wait for the
+        // positioned controls before reading the previous frame's responses.
+        w.settle();
         Ok(w)
     };
     let both = egui::Id::new(("dependency-side", "P7dR8mSH", true));
@@ -193,6 +196,7 @@ fn a_server_dependency_can_also_go_to_the_client_without_moving_the_parent() -> 
         .ctx
         .read_response(both)
         .expect("Allow an extra client copy");
+    assert!(button.enabled() && button.interact_rect.contains(button.rect.center()));
     w.click_at(button.rect.center());
     w.expect("Server Only");
     w.click("Install 3 mods");

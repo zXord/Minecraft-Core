@@ -30,6 +30,8 @@ pub struct Metadata {
     pub id: String,
     pub required: Vec<String>,
     pub optional: Vec<String>,
+    /// Retain Fabric's version constraints for dependencies supplied by the loader.
+    pub fabric_rules: Option<Box<Value>>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Installation {
@@ -218,6 +220,7 @@ fn dependency(info: &mut Metadata, id: &str, optional: bool) {
 }
 
 mod bundles;
+pub use bundles::LoaderLibraries;
 #[cfg(feature = "desktop")]
 mod icons;
 mod paired;
@@ -334,7 +337,7 @@ fn jar_metadata(file: &Path, include_bundles: bool) -> Result<Metadata> {
                 .into();
             info.version = row["version"].as_str().unwrap_or_default().into();
             if include_bundles && loader != "forge" {
-                providers.json(&mut jar, &doc, 0);
+                providers.json(&mut jar, &doc);
             }
             for field in ["depends", "recommends", "suggests"] {
                 if let Some(deps) = row[field].as_object() {
@@ -353,6 +356,9 @@ fn jar_metadata(file: &Path, include_bundles: bool) -> Result<Metadata> {
                         }
                     }
                 }
+            }
+            if include_bundles && loader == "fabric" && !info.required.is_empty() {
+                info.fabric_rules = Some(Box::new(row["depends"].clone()));
             }
         }
         #[cfg(feature = "desktop")]
@@ -563,8 +569,8 @@ impl Store<'_> {
         for folder in std::iter::once(dir.as_str()).chain(legacy.then_some("mods_disabled")) {
             let path = self.root.child(folder)?;
             if path.try_exists()? {
-                for entry in fs::read_dir(path)? {
-                    names.push((folder, entry?));
+                for entry in self.visible_entries(folder)? {
+                    names.push((folder, entry));
                 }
             }
         }
@@ -632,6 +638,30 @@ impl Store<'_> {
     }
 }
 impl paired::Writer<'_> {
+    // A restored copy should disappear with the disabled file on an explicit
+    // delete or replacement. Never touch a different file or a stale selection.
+    fn restored_sibling(&self, item: &Item) -> Result<Option<String>> {
+        if self.kind != Kind::Server || item.location != Location::Shared {
+            return Ok(None);
+        }
+        let sibling = format!(
+            "{}/{}{}",
+            self.dir(item.location)?,
+            item.file,
+            if item.enabled { ".disabled" } else { "" }
+        );
+        let path = self.root.child(&sibling)?;
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        ensure!(
+            !item.enabled && sha256(&path)? == item.sha256,
+            "Multiple copies of {} need attention. Refresh the mod list.",
+            item.file
+        );
+        Ok(Some(sibling))
+    }
+
     fn verify(&self, item: &Item) -> Result<String> {
         self.check_writable(item.location, &item.file)?;
         let old = self.verify_bytes(item)?;
@@ -702,6 +732,7 @@ impl Store<'_> {
         for item in items {
             job.check()?;
             let old = writer.verify(item)?;
+            let restored = writer.restored_sibling(item)?;
             if action == Edit::Toggle {
                 if !item.enabled && item.location == Location::Mods && writer.pack.is_some() {
                     writer.check_identity(&primary(&self.root.child(&old)?)?)?;
@@ -709,15 +740,15 @@ impl Store<'_> {
                 let mut toggled = item.clone();
                 toggled.enabled = !toggled.enabled;
                 let new = self.rel(&toggled)?;
-                ensure!(
-                    !self.root.child(&new)?.try_exists()?,
-                    "The destination already exists"
-                );
-                batch.copy(&new, &self.root.child(&old)?)?;
+                let before = restored.as_ref().map(|_| item.sha256.as_str());
+                batch.copy_checked(&new, &self.root.child(&old)?, before, &item.sha256)?;
             } else {
+                if let Some(restored) = restored {
+                    batch.remove_checked(&restored, &item.sha256)?;
+                }
                 batch.remove(&self.manifest(item.location, &item.file)?)?;
             }
-            batch.remove(&old)?;
+            batch.remove_checked(&old, &item.sha256)?;
         }
         if self.kind == Kind::Server {
             self.stage_disabled(&mut batch, items, action)?;
@@ -757,6 +788,10 @@ impl paired::Writer<'_> {
             format!("{dest}.disabled")
         };
         let old = replace.map(|item| self.verify(item)).transpose()?;
+        let restored = replace
+            .map(|item| self.restored_sibling(item))
+            .transpose()?
+            .flatten();
         let mut candidates = vec![dest.clone(), format!("{dest}.disabled")];
         if location == Location::Mods && self.kind == Kind::Server {
             candidates.push(format!("mods_disabled/{name}"));
@@ -764,14 +799,24 @@ impl paired::Writer<'_> {
         }
         for file in &candidates {
             ensure!(
-                old.as_ref() == Some(file) || !self.root.child(file)?.try_exists()?,
+                old.as_ref() == Some(file)
+                    || restored.as_ref() == Some(file)
+                    || !self.root.child(file)?.try_exists()?,
                 "{name} is already installed"
             );
         }
+        let before = replace
+            .filter(|_| old.as_ref() == Some(&target) || restored.as_ref() == Some(&target))
+            .map(|item| item.sha256.as_str());
         if let (Some(old), Some(item)) = (old, replace) {
             ensure!(item.location == location, "Mismatched location");
+            if let Some(copy) = &restored
+                && *copy != target
+            {
+                batch.remove_checked(copy, &item.sha256)?;
+            }
             if old != target {
-                batch.remove(&old)?;
+                batch.remove_checked(&old, &item.sha256)?;
             }
             if item.file != name {
                 batch.remove(&self.manifest(location, &item.file)?)?;
@@ -817,7 +862,7 @@ impl paired::Writer<'_> {
                 "An existing manifest needs attention"
             );
         }
-        batch.copy(&target, path)?;
+        batch.copy_checked(&target, path, before, &digest)?;
         batch.json(&manifest, &meta)?;
         let mut item = Item::from_manifest(location, name, digest, info, bytes, &meta);
         item.enabled = enabled;
@@ -1115,8 +1160,53 @@ pub fn updates(
     loader: &str,
     job: &Job,
 ) -> Result<Vec<(Item, Release)>> {
-    updates_with(root, items, job, |project, kind| {
-        pins::versions(web, items, project, kind, mc, loader)
+    Ok(updates_for(root, web, items, mc, loader, None, job)?.offers)
+}
+
+#[derive(Default)]
+pub(crate) struct UpdateCheck {
+    pub offers: Vec<(Item, Release)>,
+    /// A successful lookup with no compatible files is different from a
+    /// successful lookup that returned the installed version.
+    pub unavailable: std::collections::BTreeSet<String>,
+}
+
+pub(crate) fn updates_for(
+    root: &Root,
+    web: &Web,
+    items: &[Item],
+    mc: &str,
+    loader: &str,
+    runtime: Option<&crate::runtime::Runtime>,
+    job: &Job,
+) -> Result<UpdateCheck> {
+    let web = &web.for_job(job);
+    check_catalog(root, items, job, |project, kind| {
+        let mut files = pins::versions(web, items, project, kind, mc, loader)?;
+        if let Some(rt) = runtime {
+            files.retain(|release| release.patch.is_none() || release.supports_runtime(rt));
+        }
+        Ok(files)
+    })
+}
+
+fn check_catalog(
+    root: &Root,
+    items: &[Item],
+    job: &Job,
+    mut lookup: impl FnMut(&str, &str) -> Result<Vec<Release>>,
+) -> Result<UpdateCheck> {
+    let mut unavailable = std::collections::BTreeSet::new();
+    let offers = updates_with(root, items, job, |project, kind| {
+        let files = lookup(project, kind)?;
+        if files.is_empty() {
+            unavailable.insert(project.to_owned());
+        }
+        Ok(files)
+    })?;
+    Ok(UpdateCheck {
+        offers,
+        unavailable,
     })
 }
 
@@ -1193,6 +1283,15 @@ fn updates_with(
 }
 
 pub fn issues(items: &[Item], loader: &str) -> Vec<String> {
+    issues_with_libraries(items, loader, &LoaderLibraries::default())
+}
+
+pub fn issues_with_libraries(
+    items: &[Item],
+    loader: &str,
+    libraries: &LoaderLibraries,
+) -> Vec<String> {
+    use bundles::Provided;
     let mut result = Vec::new();
     let mut ids = std::collections::HashSet::new();
     let mut direct = std::collections::HashSet::new();
@@ -1221,8 +1320,20 @@ pub fn issues(items: &[Item], loader: &str) -> Vec<String> {
             ));
         }
         for required in &item.info.required {
-            if !ids.contains(&(item.location, required)) {
-                result.push(format!("{} needs {required}", item.name));
+            if ids.contains(&(item.location, required)) {
+                continue;
+            }
+            match libraries.provides(item, required) {
+                Provided::Satisfied => {}
+                Provided::Absent => result.push(format!("{} needs {required}", item.name)),
+                Provided::Mismatch(message) => result.push(format!(
+                    "{} needs a different version of {required}. {message}",
+                    item.name
+                )),
+                Provided::Unknown => result.push(format!(
+                    "{} needs {required}. Could not verify the version included in Fabric Loader.",
+                    item.name
+                )),
             }
         }
     }

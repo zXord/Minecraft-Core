@@ -28,7 +28,10 @@ $program = Join-Path $root "App folder"
 $binary = Join-Path $program "minecraft-core.exe"
 $uninstaller = Join-Path $program "Uninstall.exe"
 $setup = Join-Path $root "Core-Launcher-Test.exe"
+$cache = Join-Path $root "Minecraft Core Rust\updates"
+$cachedSetup = Join-Path $cache "Core-Launcher-Setup-$version.exe"
 $payload = Join-Path $root "Test payload"
+$restarts = Join-Path $root "restarts"
 function Assert-ProgramFiles([bool] $Present) {
     foreach ($file in @($binary,$uninstaller,"$program\Third-party notices.txt",$metadata)) {
         if ((Test-Path -LiteralPath $file -PathType Leaf) -ne $Present) { throw "Unexpected file state at $file" }
@@ -37,20 +40,14 @@ function Assert-ProgramFiles([bool] $Present) {
         throw "Setup copied different bytes."
     }
 }
-function Invoke-SetupCheck([string] $Mode, [string] $Reply, [string] $Expected, [string[]] $Options=@()) {
-    $entry = if ($Mode -eq 'remove') { $uninstaller } else { $setup }
+function Invoke-SetupCheck([string] $Mode, [string] $Reply, [string] $Expected, [string[]] $Options=@(), [switch] $Cached) {
+    $entry = if ($Mode -eq 'remove') { $uninstaller } elseif ($Cached) { $cachedSetup } else { $setup }
     [IO.File]::WriteAllText("$root\reply", $Reply)
     [IO.File]::WriteAllText("$root\result", '')
     [IO.File]::WriteAllText("$root\mode", '')
     $arguments = @{}
     if ($Options.Count) { $arguments.ArgumentList = $Options }
     $process = Start-Process -FilePath $entry -PassThru -WindowStyle Hidden @arguments
-    if ($Options -like '/WAITPID=*') {
-        if ($process.WaitForExit(1000) -or [IO.File]::ReadAllText("$root\mode")) {
-            throw 'Setup ran before the previous application exited.'
-        }
-        [IO.File]::WriteAllText("$root\exit-launcher",'')
-    }
     if (!$process.WaitForExit(30000)) { throw "Timed out waiting for $Mode" }
     # The ordinary NSIS uninstaller starts a temp copy. Wait for the child.
     $limit = [datetime]::UtcNow.AddSeconds(10)
@@ -78,7 +75,58 @@ function Invoke-SetupCheck([string] $Mode, [string] $Reply, [string] $Expected, 
     if ($Mode -ne 'remove' -and (($Reply -eq 'allow' -and $Expected -ne 'failed') -ne ($process.ExitCode -eq 0))) {
         throw "Unexpected setup exit code $($process.ExitCode)"
     }
+    if (Test-Path -LiteralPath $restarts) { throw 'An ordinary installer run unexpectedly opened the launcher.' }
     "Passed $Mode $Reply $Expected $Options"
+}
+function Invoke-AppUpdateCheck([string] $Installed, [switch] $AlreadyClosed, [switch] $FailRegistration) {
+    # Match the command already sent by published native launchers. A wizard
+    # would get "cancel" so success cannot depend on clicking Update again.
+    $exitSignal = Join-Path $root 'exit-launcher'
+    foreach ($path in @($exitSignal,$restarts)) {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
+    }
+    [IO.File]::WriteAllText("$root\reply",'cancel')
+    [IO.File]::WriteAllText("$root\mode",'')
+    [IO.File]::WriteAllText("$root\result",'')
+    [IO.File]::WriteAllText($metadata,'previous')
+    if ($FailRegistration) { [IO.File]::WriteAllText("$root\fail-register",'') }
+    $previous = Start-Process -FilePath $Installed -PassThru -WindowStyle Hidden -ArgumentList '--hold'
+    try {
+        if ($AlreadyClosed) {
+            [IO.File]::WriteAllText($exitSignal,'')
+            if (!$previous.WaitForExit(15000) -or $previous.ExitCode) { throw 'Test launcher did not exit.' }
+        }
+        $process = Start-Process -FilePath $cachedSetup -PassThru -WindowStyle Hidden -ArgumentList "/WAITPID=$($previous.Id)"
+        if (!$AlreadyClosed) {
+            if ($process.WaitForExit(1000) -or [IO.File]::ReadAllText("$root\mode") -or
+                [IO.File]::ReadAllText($metadata) -ne 'previous' -or (Test-Path -LiteralPath $restarts)) {
+                throw 'Setup ran before the previous application exited.'
+            }
+            [IO.File]::WriteAllText($exitSignal,'')
+        }
+        if (!$process.WaitForExit(30000)) { throw 'Timed out waiting for a launcher update.' }
+        if ([IO.File]::ReadAllText("$root\mode") -ne 'update-auto') { throw 'An approved update opened the wizard again.' }
+        $result = [IO.File]::ReadAllText("$root\result")
+        if ($FailRegistration) {
+            if ($process.ExitCode -ne 2 -or $result -ne 'failed' -or (Test-Path -LiteralPath $restarts)) {
+                throw 'Failed update must report the error without reopening.'
+            }
+        } else {
+            if ($process.ExitCode -or $result -ne 'done') { throw 'Approved update failed.' }
+            $limit = [datetime]::UtcNow.AddSeconds(10)
+            while (!(Test-Path -LiteralPath $restarts) -and [datetime]::UtcNow -lt $limit) { Start-Sleep -Milliseconds 40 }
+            if (!(Test-Path -LiteralPath $restarts)) { throw 'The updated launcher never reopened.' }
+            Start-Sleep -Milliseconds 200
+            $paths = [IO.File]::ReadAllLines($restarts)
+            if ($paths.Length -ne 1 -or $paths[0] -ine $Installed) { throw 'Expected one restart in the original folder.' }
+            Remove-Item -LiteralPath $restarts
+        }
+        "Passed in-app update, already closed=$AlreadyClosed, registration failure=$FailRegistration."
+    } finally {
+        [IO.File]::WriteAllText($exitSignal,'')
+        if (!$previous.WaitForExit(15000) -or $previous.ExitCode) { throw 'The test launcher did not exit normally.' }
+        if ($FailRegistration) { Remove-Item -LiteralPath "$root\fail-register" }
+    }
 }
 try {
     $env:CORE_SETUP_TEST = $root
@@ -89,8 +137,12 @@ try {
     $integration = @'
 !define PROGRAM_DIR "__TEST_DIR__\App folder"
 !define FORMER_DIR "__TEST_DIR__\Former"
+!define UPDATE_DIR "__TEST_DIR__\Minecraft Core Rust\updates"
 !macro SetupUnavailable
     CreateDirectory "__TEST_DIR__\window-error"
+!macroend
+!macro RestartUnavailable
+    CreateDirectory "__TEST_DIR__\restart-error"
 !macroend
 !macro DetectOriginal
     IfFileExists "__TEST_DIR__\original" 0 +2
@@ -117,8 +169,13 @@ try {
     [IO.File]::WriteAllText("$payload\Third-party notices.txt",'fixture')
     & $compiler '/V2' "/DVERSION=$version" "/DINPUT=$payload" "/DOUTPUT=$setup" "$root\rust\windows\installer.nsi"
     if ($LASTEXITCODE) { throw 'Could not compile the isolated installer.' }
+    [void][IO.Directory]::CreateDirectory($cache)
+    Copy-Item -LiteralPath $setup -Destination $cachedSetup
 
     Invoke-SetupCheck install cancel ''
+    # No such PID can be a Windows process. This models an already exited app.
+    $exited = '/WAITPID=2147483647'
+    Invoke-SetupCheck install cancel '' @($exited) -Cached
     Assert-ProgramFiles $false
     Invoke-SetupCheck install crash ''
     if (!(Test-Path -LiteralPath "$root\window-error" -PathType Container)) { throw 'No window error was reported.' }
@@ -126,6 +183,7 @@ try {
     # Electron's quitAndInstall flags should use the replacement screen.
     $old = Join-Path $root 'original'
     [IO.File]::WriteAllText($old, 'old app')
+    Invoke-SetupCheck replace cancel '' @($exited) -Cached
     Invoke-SetupCheck replace cancel '' @('--updated','--force-run')
     Assert-ProgramFiles $false
     if (!(Test-Path -LiteralPath $old)) { throw 'Cancellation retired the original app.' }
@@ -143,14 +201,17 @@ try {
     Assert-ProgramFiles $true
     Invoke-SetupCheck update allow done
     Assert-ProgramFiles $true
-    $previousApp = Start-Process -FilePath $binary -PassThru -WindowStyle Hidden -ArgumentList '--hold'
-    try {
-        Invoke-SetupCheck update allow done @("/WAITPID=$($previousApp.Id)")
-        Assert-ProgramFiles $true
-    } finally {
-        [IO.File]::WriteAllText("$root\exit-launcher",'')
-        if (!$previousApp.WaitForExit(15000) -or $previousApp.ExitCode) { throw 'The test launcher did not exit normally.' }
-    }
+    Invoke-AppUpdateCheck $binary
+    Invoke-AppUpdateCheck $binary -AlreadyClosed
+    Invoke-AppUpdateCheck $binary -FailRegistration
+    Assert-ProgramFiles $true
+    Invoke-SetupCheck update cancel '' -Cached
+    Invoke-SetupCheck update cancel '' @($exited)
+    Invoke-SetupCheck update cancel '' @('/WAITPID=invalid') -Cached
+    Invoke-SetupCheck update cancel '' @('/WAITPID=0') -Cached
+    Invoke-SetupCheck update cancel '' @($exited,'/other') -Cached
+    Invoke-SetupCheck update allow '' @('/S',$exited) -Cached
+    Invoke-SetupCheck update allow '' @('/S')
     Invoke-SetupCheck remove cancel ''
     Assert-ProgramFiles $true
     foreach ($file in @("$program\Third-party notices.txt",$binary,$uninstaller)) {
@@ -185,6 +246,7 @@ try {
     if ((Test-Path -LiteralPath $binary) -or !(Test-Path -LiteralPath "$root\Former\Third-party notices.txt")) {
         throw 'The previous install location was lost.'
     }
+    Invoke-AppUpdateCheck "$root\Former\minecraft-core.exe"
     if ([IO.File]::ReadAllText("$program\personal.txt") -ne 'preserved') {throw 'An unrelated file was touched.'}
     'Rehearsal passed. No system registration or real profile was used.'
 } finally {

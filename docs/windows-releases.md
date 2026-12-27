@@ -1,12 +1,12 @@
 # Core Launcher for Windows · Releases and updates
 
-Core Launcher **26.12.4** replaces the original per-user installation of Minecraft Core on Windows x64. Setup keeps existing game folders in place.
+Core Launcher **26.12.5** replaces the original per-user installation of Minecraft Core on Windows x64. Setup keeps existing game folders in place.
 
 ## What players and hosts do
 
 - In Core Launcher 26.12.1 through 26.12.3, go to **App settings → Updates → Check for updates**. If Core asks you to stop Minecraft when all games and servers are already stopped, quit Core from the system tray. Run the new installer and choose **Update**.
 - Starting with 26.12.4, **Install & restart** handles idle sharing automatically. If a game or server is running, **Stop & install** waits for a clean shutdown. A failed save stops the update. Hosts and players should update together.
-- If you use Minecraft Core 26.6.1, select **App Settings → Check for Updates**. Otherwise close Minecraft Core and download [Core-Launcher-Setup-26.12.4.exe](https://github.com/zXord/Minecraft-Core/releases/download/v26.12.4/Core-Launcher-Setup-26.12.4.exe). Choose **Replace** and open **Core Launcher** from Start.
+- If you use Minecraft Core 26.6.1, select **App Settings → Check for Updates**. Otherwise close Minecraft Core and download [Core-Launcher-Setup-26.12.5.exe](https://github.com/zXord/Minecraft-Core/releases/download/v26.12.5/Core-Launcher-Setup-26.12.5.exe). Choose **Replace** and open **Core Launcher** from Start.
 - Back up worlds and close Minecraft and the old launcher first. Choose **Review profiles** when prompted or use **App settings → General → Import from Minecraft Core** later. To open a folder manually, choose **Set up a server → Open existing server** or **Join a server → Open existing**. Ask the host for a new invite if the old one no longer works.
 - For the Java Edition main menu, choose **Play Minecraft**. Create a regular profile or choose **Install a modpack** for an [editable personal pack](rust-preview.md#personal-modpacks). Check the suggested [profile folder](rust-preview.md#profile-folders) or choose **Change** before creating the profile.
 - Core Launcher keeps its own accounts, launcher preferences and instance list. It does not copy credentials or change existing world folders during setup. Selecting a folder later gives the app access to its contents. Keep one launcher in charge of each live folder.
@@ -47,9 +47,9 @@ $alpha = Join-Path $env:LOCALAPPDATA ("MinecraftCoreQA\alpha-" + [guid]::NewGuid
 
 The ZIP contains the application, notices and [tester instructions](alpha-testing.txt). The alpha uses a separate profile and has no application updater. Each new build needs a fresh alpha number and empty output folder.
 
-For a GitHub test release, tag the exact tested commit as `v26.12.4-alpha.1` for alpha 1 of 26.12.4. Choose [This is a pre-release](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository). Paste `RELEASE-NOTES.md` into the description and attach only the ZIP and its `.sha256` file. Keep the stable installer, `latest.yml` and blockmap out of the alpha. The stable workflow only accepts plain version numbers and runs by manual dispatch.
+For a GitHub test release, tag the exact tested commit as `v26.12.5-alpha.1` for alpha 1 of 26.12.5. Choose [This is a pre-release](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository). Paste `RELEASE-NOTES.md` into the description and attach only the ZIP and its `.sha256` file. Keep the stable installer, `latest.yml` and blockmap out of the alpha. The stable workflow only accepts plain version numbers and runs by manual dispatch.
 
-Rehearse the stable installer separately. The alpha leaves `v26.12.4` available for the stable release.
+Rehearse the stable installer separately. The alpha leaves `v26.12.5` available for the stable release.
 
 ## Why three release files
 
@@ -59,7 +59,9 @@ Rehearse the stable installer separately. The alpha leaves `v26.12.4` available 
 | `latest.yml` | Electron reads the installer name, version, size and SHA-512 checksum. |
 | `Core-Launcher-Setup-<version>.exe.blockmap` | Electron can try a differential download and fall back to a full download. Core Launcher has no dependency on an old installer or blockmap. |
 
-The Core Launcher updater looks for a newer stable version on the project’s GitHub releases API. It verifies the exact filename, canonical download URL, byte count and GitHub-provided SHA-256 digest. It rechecks the file before starting setup. The installer waits for the app to exit. An integrity check does not provide Windows code signing.
+The Core Launcher updater looks for a newer stable version on the project’s GitHub releases API. It verifies the exact filename, canonical download URL, byte count and GitHub-provided SHA-256 digest. It rechecks the file before starting setup. An integrity check does not provide Windows code signing.
+
+Choose **Install and restart Core after download** or **Install & restart** in the launcher to approve an update. Core still asks before stopping a running game or server. Setup waits for Core to exit, shows progress and reopens Core after a successful update. A failed update shows the error. Opening the installer yourself keeps the normal wizard, and silent deployments stay closed.
 
 Keep the old public release available until the new feed has been checked. Once a stable Core Launcher release is the latest, the legacy updater can use the new files even if the previous blockmap disappears. Removing an old release is a separate maintainer decision. This workflow never removes a published release.
 
@@ -94,9 +96,9 @@ For a read-only check of the actual public release list, run `cargo test --relea
 
 ## GitHub Actions
 
-On a clean GitHub-hosted Windows machine the workflow silently installs, reinstalls and removes the verified installer. It checks the Start shortcut, Windows registration, application and license file. The workflow also upgrades real 26.12.2 and 26.12.3 installations, checks both profile lists and sample saves, and verifies replacement of the original 26.6.1 files and shortcuts. The original Electron application never runs. This check refuses to run on a developer PC.
+On a clean GitHub-hosted Windows machine the workflow silently installs, reinstalls and removes the verified installer. It checks the Start shortcut, Windows registration, application and license file. The workflow also upgrades real 26.12.2, 26.12.3 and 26.12.4 installations, checks both profile lists and sample saves, and verifies replacement of the original 26.6.1 files and shortcuts. The original Electron application never runs. This check refuses to run on a developer PC.
 
-1. Set the same stable version in [rust/Cargo.toml](../rust/Cargo.toml) and [package.json](../package.json) and update both lockfiles. Choose a version newer than the public tags and 26.6.1. Write a versioned file in [docs/releases](releases/26.12.4.md) with a link to the installer. The workflow uses this file for the public release notes.
+1. Set the same stable version in [rust/Cargo.toml](../rust/Cargo.toml) and [package.json](../package.json) and update both lockfiles. Choose a version newer than the public tags and 26.6.1. Write a versioned file in [docs/releases](releases/26.12.5.md) with a link to the installer. The workflow uses this file for the public release notes.
 2. In **Actions → Build and release Core Launcher for Windows**, pick the branch and keep **dry_run** checked. The [workflow](../.github/workflows/release.yml) runs only on manual dispatch. Pushing a commit or tag does not publish it.
 3. Inspect the build, Windows installer, staging checks and downloadable artifact. Before shipping, verify a clean Windows install, an upgrade, startup and uninstall on a disposable account. Test sign-in and an online-mode join with the packaged build. Builds use the built-in public ID unless the build environment supplies a different `MINECRAFT_CORE_MS_CLIENT_ID` for a separately registered project. Keep secrets and tokens out of this value. The current packaging job produces an unsigned installer.
 4. To publish an approved build, manually dispatch on `main` in `zXord/Minecraft-Core` with **dry_run** unchecked. The Windows job rebuilds the candidate. The publication job checks the three files on an unpublished draft, publishes it as latest, then checks the anonymous public feeds. Only that job has repository write permission.

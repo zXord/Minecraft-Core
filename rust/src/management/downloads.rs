@@ -360,6 +360,86 @@ mod tests {
     }
 
     #[test]
+    fn restored_disabled_client_files_stay_out_of_the_listing_and_old_download_links() -> Result<()>
+    {
+        use crate::mods::{Edit, Location, Store};
+        use crate::profile::Kind;
+        let tmp = tempfile::tempdir()?;
+        let base = Root::open(tmp.path())?;
+        let host = base.dir("host")?;
+        Server {
+            version: Some("1.21.1".into()),
+            ..Default::default()
+        }
+        .save(&host)?;
+        let folder = host.dir("client/mods")?;
+        let active = folder.child("shared.jar")?;
+        let off = folder.child("shared.jar.disabled")?;
+        std::fs::write(&active, b"first")?;
+        // A file disabled on the server side only is still a valid client mod.
+        std::fs::write(host.dir("mods")?.child("shared.jar.disabled")?, b"first")?;
+        let profile = base.dir("profile")?;
+        let manager = Management::start(&profile, &host, "qa", "127.0.0.1:0".parse()?)?;
+        let peer = Session::register(&manager.invite("127.0.0.1")?, "user", "Player")?;
+        let player = base.dir("client")?;
+        let job = Job::default();
+        let route = "/api/mods/download/shared.jar?location=client";
+        let count = || -> Result<_> {
+            let info = peer.info()?;
+            Ok((
+                info["requiredMods"].as_array().unwrap().len(),
+                info["allClientMods"].as_array().unwrap().len(),
+            ))
+        };
+        assert_eq!(count()?, (1, 1));
+        assert_eq!(peer.get(route, &job)?.status().as_u16(), 200);
+        let existing = base.dir("previously-synced")?;
+        assert_eq!(peer.sync(&existing, &[], &job)?, 1);
+        let store = Store::new(&host, Kind::Server);
+        let shared = || store.list(Location::Shared, &job);
+        store.edit(&shared()?[0], Edit::Toggle, &job)?;
+        assert_eq!(count()?, (0, 0));
+        // A folder sync restores the old active name, leaving both on disk.
+        std::fs::copy(&off, &active)?;
+        assert_eq!(count()?, (0, 0));
+        assert_eq!(peer.get(route, &job)?.status().as_u16(), 404);
+        let diff = crate::management::changes(&existing, "mods", &[], &[], &job)?;
+        assert_eq!(diff.withdrawn, ["shared.jar"]);
+        peer.sync_reviewed(&existing, &[], &diff, None, &job)?;
+        assert!(!existing.child("mods/shared.jar")?.exists());
+        assert_eq!(
+            std::fs::read(existing.child("mods/shared.jar.disabled")?)?,
+            b"first"
+        );
+        assert_eq!(
+            crate::management::changes(&existing, "mods", &[], &[], &job)?.count(),
+            0
+        );
+        crate::mods::set_required(&profile, "shared.jar", false)?;
+        assert_eq!(count()?, (0, 0));
+        assert_eq!(peer.sync(&player, &[], &job)?, 0);
+        assert!(!player.child("mods/shared.jar")?.exists());
+        let hidden = shared()?;
+        assert_eq!(hidden.len(), 1);
+        assert!(!hidden[0].enabled && off.exists() && active.exists());
+        // Different bytes in a same-named file must never be silently merged.
+        std::fs::write(&active, b"other")?;
+        assert_eq!(count()?, (0, 1));
+        assert_eq!(peer.get(route, &job)?.status().as_u16(), 200);
+        assert_eq!(shared()?.len(), 2);
+        assert!(store.edit(&hidden[0], Edit::Toggle, &job).is_err());
+        assert_eq!(std::fs::read(&active)?, b"other");
+        std::fs::copy(&off, &active)?;
+        store.edit(&hidden[0], Edit::Toggle, &job)?;
+        assert!(!off.exists());
+        assert_eq!(std::fs::read(&active)?, b"first");
+        assert_eq!(count()?, (0, 1));
+        assert!(host.child("mods/shared.jar.disabled")?.exists());
+        manager.stop();
+        Ok(())
+    }
+
+    #[test]
     fn only_files_that_need_transferring_appear_in_the_queue() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let base = Root::open(tmp.path())?;

@@ -15,6 +15,7 @@ pub(super) enum Mode {
     Install,
     Replace,
     Update,
+    AutoUpdate,
     Remove,
 }
 
@@ -62,6 +63,28 @@ impl Wizard {
             choices: Choices::default(),
             step: Step::Start,
             problem: String::new(),
+        }
+    }
+
+    // The native driver advances once on startup and once on completion,
+    // independent of redraws. Only an approved update skips both prompts.
+    pub fn advance(&mut self, completed: Option<Result<()>>) -> Action {
+        match (self.step, completed) {
+            (Step::Start, None) if self.mode == Mode::AutoUpdate => self.begin(),
+            (Step::Working, Some(Ok(()))) => {
+                self.step = Step::Done;
+                if self.mode == Mode::AutoUpdate {
+                    Action::Launch
+                } else {
+                    Action::Wait
+                }
+            }
+            (Step::Working, Some(Err(error))) => {
+                self.problem = format!("{error:#}");
+                self.step = Step::Failed;
+                Action::Wait
+            }
+            _ => Action::Wait,
         }
     }
 
@@ -155,7 +178,7 @@ impl Wizard {
                 "Install",
                 Icon::Download,
             ),
-            Mode::Update => (
+            Mode::Update | Mode::AutoUpdate => (
                 "Ready to update",
                 "Your settings and game folders will stay in place.",
                 "Update",
@@ -416,7 +439,7 @@ impl Wizard {
         let label = match self.mode {
             Mode::Install => "Installing…",
             Mode::Replace => "Replacing Minecraft Core…",
-            Mode::Update => "Updating…",
+            Mode::Update | Mode::AutoUpdate => "Updating…",
             Mode::Remove => "Uninstalling…",
         };
         heading(
@@ -430,6 +453,15 @@ impl Wizard {
         ui.painter().rect_filled(track, 3, BORDER);
         let bar = at(X + (1. + (t * 3.5).sin()) * 124., 270., 92., 6.);
         ui.painter().rect_filled(bar, 3, CORAL);
+        if self.mode == Mode::AutoUpdate {
+            left(
+                ui,
+                pos2(X, 306.),
+                "Core Launcher will reopen automatically.",
+                regular(17.),
+                DIM,
+            );
+        }
         ui.ctx().request_repaint_after(Duration::from_millis(30));
         Action::Wait
     }
@@ -452,7 +484,7 @@ impl Wizard {
             (Mode::Replace, _, _) => {
                 "Minecraft Core was replaced. Sign in again and reopen your game folders."
             }
-            (Mode::Update, _, _) => "Core Launcher is up to date.",
+            (Mode::Update | Mode::AutoUpdate, _, _) => "Core Launcher is up to date.",
             (Mode::Remove, true, true) => {
                 "Core Launcher, its data and the selected folders were removed."
             }

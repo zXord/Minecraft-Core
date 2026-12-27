@@ -111,7 +111,7 @@ pub(super) fn install_release(
             }
         });
     let release = if let Some(version) = version {
-        catalog::by_id(web, version, loc.kind())?
+        catalog::by_id_for(web, version, loc.kind(), mc, loader)?
     } else {
         let releases = catalog::versions(
             web,

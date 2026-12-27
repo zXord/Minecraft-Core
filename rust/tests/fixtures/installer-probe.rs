@@ -4,12 +4,33 @@
 #![windows_subsystem = "windows"]
 use std::{
     env, fs,
+    io::Write,
     time::{Duration, Instant},
 };
 
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let test = std::path::PathBuf::from(env::var_os("CORE_SETUP_TEST").unwrap());
+    if args.is_empty() {
+        // Only an installed app opened after a completed update may report success.
+        let exe = env::current_exe().unwrap();
+        let folder = exe.parent().unwrap();
+        assert!(folder == test.join("App folder") || folder == test.join("Former"));
+        assert_eq!(env::current_dir().unwrap(), folder);
+        assert!(folder.join("Uninstall.exe").is_file());
+        assert_eq!(fs::read(test.join("registration")).unwrap(), b"test");
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(test.join("restarts"))
+                .unwrap(),
+            "{}",
+            exe.display()
+        )
+        .unwrap();
+        return;
+    }
     if args[0] == "--hold" {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) {
@@ -34,7 +55,7 @@ fn main() {
     let mode = args[1].to_str().unwrap();
     let reply = fs::read_to_string(test.join("reply")).unwrap();
     fs::write(test.join("mode"), mode).unwrap();
-    if reply.trim() == "cancel" {
+    if mode != "update-auto" && reply.trim() == "cancel" {
         std::process::exit(1);
     }
     if reply.trim() == "crash" {
@@ -46,6 +67,10 @@ fn main() {
         for status in ["failed", "done"] {
             if stage.join(status).is_file() {
                 fs::write(test.join("result"), status).unwrap();
+                if mode == "update-auto" && status == "done" {
+                    assert!(test.join("registration").is_file());
+                    std::process::exit(42);
+                }
                 if mode.starts_with("replace") && status == "done" {
                     assert!(test.join("registration").is_file());
                     assert!(test.join(expected).join("Uninstall.exe").is_file());

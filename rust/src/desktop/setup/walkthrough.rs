@@ -1606,7 +1606,7 @@ fn native_update_reminders_respect_the_profile_and_the_exact_version() -> Result
     assert!(!w.output.iter().any(|(s, _)| s == "Download update"));
     w.click("View details");
     w.expect("Download update");
-    w.click("Install when the download finishes");
+    w.click("Install and restart Core after download");
     w.click("Remind me later");
     assert!(
         !w.output

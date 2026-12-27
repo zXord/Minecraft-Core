@@ -32,6 +32,79 @@ pub(crate) fn cached(web_profile: &Root) -> Result<Release> {
 }
 
 #[test]
+fn empty_catalog_results_are_distinct_from_confirmed_current_releases() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = Root::open(tmp.path())?;
+    let job = Job::default();
+    let profile = root.dir("profile")?;
+    let host = root.dir("host")?;
+    seed(&host, "current.jar", "update")?;
+    seed(&host, "missing.jar.disabled", "missing")?;
+    seed(&host.dir("client")?, "other.jar.disabled", "missing")?;
+    let store = Store::new(&host, Kind::Server);
+    let mut items = store.list(Location::Mods, &job)?;
+    items.extend(store.list(Location::Shared, &job)?);
+    let mut seen = Vec::new();
+    let check = check_catalog(&host, &items, &job, |id, _| {
+        seen.push(id.to_string());
+        if id == "missing" {
+            return Ok(Vec::new());
+        }
+        let mut release = cached(&profile)?;
+        release.id = "previous".into();
+        Ok(vec![release])
+    })?;
+    assert_eq!(seen, ["missing", "update"]);
+    assert!(check.offers.is_empty());
+    assert_eq!(
+        check.unavailable.into_iter().collect::<Vec<_>>(),
+        ["missing"]
+    );
+    assert!(check_catalog(&host, &items, &job, |_, _| anyhow::bail!("No network")).is_err());
+    Ok(())
+}
+
+#[test]
+fn restored_disabled_mod_remains_disabled_across_updates_and_explicit_edits() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = Root::open(tmp.path())?;
+    let job = Job::default();
+    let web = Web::new(&root)?;
+    let store = Store::new(&root, Kind::Server);
+    let client = root.dir("client")?;
+    seed(&client, "old.jar.disabled", "update")?;
+    let active = client.child("mods/old.jar")?;
+    let disabled = client.child("mods/old.jar.disabled")?;
+    fs::copy(&disabled, &active)?;
+    let rows = store.list(Location::Shared, &job)?;
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].enabled);
+    store.install(
+        &[Location::Shared],
+        &web,
+        &cached(&root)?,
+        Some(&rows[0]),
+        &job,
+    )?;
+    assert!(!active.exists() && !disabled.exists());
+    let active = client.child("mods/new.jar")?;
+    let disabled = client.child("mods/new.jar.disabled")?;
+    assert!(!active.exists() && disabled.is_file());
+    fs::copy(&disabled, &active)?;
+    store.save_disabled(&[json!("new.jar")], &job)?;
+    assert!(!active.exists() && disabled.is_file());
+    fs::copy(&disabled, &active)?;
+    let disabled_row = store.list(Location::Shared, &job)?.remove(0);
+    fs::write(&active, b"another file")?;
+    assert!(store.edit(&disabled_row, Edit::Delete, &job).is_err());
+    assert!(disabled.is_file() && fs::read(&active)? == b"another file");
+    fs::copy(&disabled, &active)?;
+    store.edit(&disabled_row, Edit::Delete, &job)?;
+    assert!(!active.exists() && !disabled.exists());
+    Ok(())
+}
+
+#[test]
 fn release_labels_do_not_replace_the_mod_name_in_receipts_or_on_disk() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = Root::open(tmp.path())?;

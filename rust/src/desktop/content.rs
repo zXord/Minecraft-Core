@@ -59,6 +59,7 @@ struct Listing {
     // A newly read inventory replaces the whole listing, including the index.
     index: std::sync::OnceLock<installed::Index>,
     issues: Vec<String>,
+    libraries: mods::LoaderLibraries,
     required: BTreeMap<String, bool>,
     coverage: super::packs::coverage::Coverage,
     managed: bool,
@@ -69,6 +70,34 @@ struct Listing {
     remote: client::Table,
     unavailable: Option<String>,
 }
+
+impl Listing {
+    // Called in the inventory worker. Reuse the small runtime snapshot when
+    // a single update changes the list instead of reading a JAR on the UI thread.
+    fn check_dependencies(&mut self, root: &Root, kind: Kind, location: Location) {
+        if location == Location::Mods {
+            let previous = (kind == Kind::Client && self.rt.is_none())
+                .then(|| crate::client::last_runtime(root))
+                .flatten();
+            self.libraries = self
+                .rt
+                .as_ref()
+                .or(previous.as_ref())
+                .map(|rt| mods::LoaderLibraries::read(root, kind, rt))
+                .unwrap_or_default();
+        }
+        self.recheck_dependencies();
+    }
+
+    fn recheck_dependencies(&mut self) {
+        self.issues = mods::issues_with_libraries(
+            &self.items,
+            self.rt.as_ref().map_or("", |r| r.loader_family.as_str()),
+            &self.libraries,
+        );
+    }
+}
+
 struct InstallReview {
     request: Request,
     plan: Proposal,
@@ -124,6 +153,7 @@ pub(super) struct Content {
     proposal: Option<InstallReview>,
     extra_open: bool,
     updates: Option<Vec<(Item, Release)>>,
+    unavailable: BTreeSet<String>,
     local_versions: BTreeMap<String, Vec<Release>>,
     fallback: Option<client::Transfer>,
     manual: Option<matching::Manual>,
@@ -156,6 +186,11 @@ impl Content {
     pub(super) fn set_client_updates(&mut self, review: &mods::compatibility::Review) {
         if self.location == Location::Mods && self.data.rt.as_ref() == Some(&review.target) {
             self.updates = Some(review.updates.clone());
+            self.unavailable = review
+                .incompatible
+                .iter()
+                .map(|item| item.project_id.clone())
+                .collect();
             self.checked_at = Some(Instant::now());
         }
     }
@@ -341,10 +376,7 @@ impl Desktop {
                                     .unwrap_or_default();
                         }
                     }
-                    data.issues = mods::issues(
-                        &data.items,
-                        data.rt.as_ref().map_or("", |r| r.loader_family.as_str()),
-                    );
+                    data.check_dependencies(&root, item.kind, location);
                     data.index();
                     Loaded::Local(data)
                 } else {
@@ -457,7 +489,11 @@ impl Desktop {
         {
             return false;
         }
-        let dependents = mods::dependencies::dependents(&self.content.data.items, item);
+        let dependents = mods::dependencies::dependents(
+            &self.content.data.items,
+            item,
+            &self.content.data.libraries,
+        );
         let detail = match dependents.as_slice() {
             [] => return false,
             [one] => format!("{one} needs this mod and may fail to load without it."),
@@ -685,12 +721,16 @@ impl Desktop {
         self.server.pending.cancel(self.content.location);
         let list = self.content.data.items.clone();
         let (mc, loader) = self.content.current_target();
+        let runtime = self.content.data.rt.clone();
         self.run(
             "Checking for updates",
-            move |hub, job| mods::updates(&root, &hub.web, &list, &mc, &loader, &job),
+            move |hub, job| {
+                mods::updates_for(&root, &hub.web, &list, &mc, &loader, runtime.as_ref(), &job)
+            },
             |app, updates| {
                 app.content.checked_at = Some(Instant::now());
-                app.content.updates = Some(updates);
+                app.content.updates = Some(updates.offers);
+                app.content.unavailable = updates.unavailable;
                 app.remember_updates()
             },
         );

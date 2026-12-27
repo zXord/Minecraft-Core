@@ -3,7 +3,7 @@
 use super::*;
 
 impl Capture {
-    fn shown(&self, label: &str) -> Rect {
+    pub(super) fn shown(&self, label: &str) -> Rect {
         let matching = self
             .labels
             .iter()
@@ -27,7 +27,7 @@ impl Capture {
     fn count(&self, label: &str) -> usize {
         self.labels.iter().filter(|(name, _)| name == label).count()
     }
-    fn absent(&self, text: &str) {
+    pub(super) fn absent(&self, text: &str) {
         assert!(
             !self.labels.iter().any(|(s, _)| s.contains(text)),
             "Unexpected text: {text}"
@@ -578,7 +578,7 @@ fn connected_client_can_review_an_update_without_losing_host_version_context() -
         }
         let dialog = frame("client-update-dialog", w, h)?;
         dialog.shown(&warning);
-        dialog.absent("Install when the download finishes");
+        dialog.absent("Install and restart Core after download");
         dialog.horizontal(&["Skip version", "Remind me later", "Download update"]);
         let settings = frame("client-update-settings", w, h)?;
         settings.shown(&warning);
@@ -1824,7 +1824,7 @@ fn active_update_only_offers_available_actions_and_the_pack_size_is_consistent()
         for text in [
             "Cancel",
             "Release notes",
-            "Install when the download finishes",
+            "Install and restart Core after download",
         ] {
             update.shown(text);
         }

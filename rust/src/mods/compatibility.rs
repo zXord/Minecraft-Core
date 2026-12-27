@@ -30,6 +30,7 @@ impl Review {
         web: &Web,
         job: &Job,
     ) -> Result<Self> {
+        let web = &web.for_job(job);
         Self::build(root, target, items, offered, job, |id| {
             pins::versions(
                 web,
@@ -93,7 +94,7 @@ impl Review {
             let done = checked.len() as u64;
             let choices = checked.entry(id).or_insert_with(|| {
                 job.catalog_step(format!("Checking {}", item.name), done, count);
-                lookup(id).and_then(|files| {
+                lookup(id).and_then(|mut files| {
                     for release in &files {
                         release.validate()?;
                         ensure!(
@@ -104,6 +105,7 @@ impl Review {
                             "Catalog returned a different mod or target"
                         );
                     }
+                    files.retain(|file| file.supports_runtime(target));
                     Ok(files)
                 })
             });

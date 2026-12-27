@@ -173,7 +173,7 @@ impl InstallReview {
                 .iter()
                 .chain(self.copies.group.iter())
                 .flat_map(|g| &g.files)
-                .all(|file| file.supports(&rt.minecraft_version, &rt.loader_family))
+                .all(|file| file.supports_runtime(rt))
         })
     }
 

@@ -1134,15 +1134,16 @@ pub(super) fn mod_action(
                 .filter(|item| !item.enabled)
                 .collect::<Vec<_>>();
             let rt = runtime()?;
-            let updates = mods::updates(
+            let updates = mods::updates_for(
                 root,
                 web,
                 &disabled,
                 &rt.minecraft_version,
                 &rt.loader_family,
+                Some(&rt),
                 job,
             )?;
-            return Ok(provider::updates(&disabled, &updates));
+            return Ok(provider::updates(&disabled, &updates.offers));
         }
         "mods/check-compatibility" => {
             let current = runtime()?;

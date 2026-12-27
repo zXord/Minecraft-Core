@@ -174,6 +174,38 @@ fn uninstall_defaults_keep_data_and_escape_can_never_confirm() {
 }
 
 #[test]
+fn approved_update_shows_progress_once_and_only_reopens_on_success() {
+    let mut s = Scene::new(Mode::AutoUpdate, 1.);
+    assert_eq!(s.model.advance(None), Action::Apply(Choices::default()));
+    assert_eq!(s.model.step, Step::Working);
+    assert_eq!(s.model.exit(), Action::Wait);
+    for _ in 0..2 {
+        assert_eq!(s.model.advance(None), Action::Wait);
+        let (action, frame) = s.frame(vec![], false);
+        assert_eq!(action, Action::Wait);
+        frame.shown("Updating…");
+        frame.shown("Core Launcher will reopen automatically.");
+        frame.absent("Ready to update");
+        frame.absent("Open Core Launcher");
+    }
+    assert_eq!(s.model.advance(Some(Ok(()))), Action::Launch);
+    assert_eq!(s.model.advance(Some(Ok(()))), Action::Wait);
+    assert_eq!(s.model.advance(None), Action::Wait);
+
+    let mut s = Scene::new(Mode::AutoUpdate, 1.);
+    assert_eq!(s.model.advance(None), Action::Apply(Choices::default()));
+    let failed = Err(anyhow::anyhow!("Could not update the program."));
+    assert_eq!(s.model.advance(Some(failed)), Action::Wait);
+    assert_eq!(s.model.step, Step::Failed);
+    assert_eq!(s.model.advance(Some(Ok(()))), Action::Wait);
+    assert_eq!(s.model.advance(None), Action::Wait);
+    let (_, frame) = s.frame(vec![], false);
+    frame.shown("Could not update the program.");
+    frame.absent("Open Core Launcher");
+    assert_eq!(s.model.exit(), Action::Close);
+}
+
+#[test]
 fn setup_install_and_update_never_offer_data_removal() {
     for (mode, label) in [
         (Mode::Install, "Install"),
@@ -181,6 +213,7 @@ fn setup_install_and_update_never_offer_data_removal() {
         (Mode::Replace, "Replace"),
     ] {
         let mut s = Scene::new(mode, 1.);
+        assert_eq!(s.model.advance(None), Action::Wait);
         if mode == Mode::Replace {
             let (_, start) = s.frame(vec![], false);
             assert!(
@@ -193,7 +226,7 @@ fn setup_install_and_update_never_offer_data_removal() {
             assert_eq!(s.click("Cancel"), Action::Cancel);
         }
         assert_eq!(s.click(label), Action::Apply(Choices::default()));
-        s.model.step = Step::Done;
+        assert_eq!(s.model.advance(Some(Ok(()))), Action::Wait);
         assert_eq!(s.click("Open Core Launcher"), Action::Launch);
     }
 }
@@ -277,6 +310,7 @@ fn setup_screens_use_the_native_renderer() {
         ("installed", Mode::Install, Step::Done, false, false),
         ("update", Mode::Update, Step::Start, false, false),
         ("updating", Mode::Update, Step::Working, false, false),
+        ("auto-update", Mode::AutoUpdate, Step::Working, false, false),
         ("updated", Mode::Update, Step::Done, false, false),
         ("replace", Mode::Replace, Step::Start, false, false),
         ("replacing", Mode::Replace, Step::Working, false, false),

@@ -408,6 +408,25 @@ impl Web {
     pub fn fetch(&self, artifact: &Artifact, path: &Path, job: &Job) -> Result<()> {
         self.fetch_from(artifact, path, job, None)
     }
+    /// Read metadata from the same verified object an install will use.
+    /// Keep the cache slot until the member is read, without extracting the JAR.
+    pub(crate) fn verified_member(
+        &self,
+        artifact: &Artifact,
+        name: &str,
+        limit: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        self.job.check()?;
+        artifact.validate()?;
+        let hash = artifact.sha512.as_ref().context("Missing SHA-512")?;
+        let cache = self.cache.child(&hash.to_lowercase())?;
+        let _slot = cache::Slot::acquire(&cache, &self.job)?;
+        if !artifact.matches_with_job(&cache, &self.job)? {
+            self.remote(artifact, &cache, &self.job)?;
+        }
+        self.job.check()?;
+        crate::archive::member(&cache, name, limit)
+    }
     fn fetch_from(
         &self,
         artifact: &Artifact,

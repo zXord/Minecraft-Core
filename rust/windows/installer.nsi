@@ -25,6 +25,7 @@ Var interactive
 Var handle
 Var windowHandle
 Var mode
+Var launcherUpdate
 
 !macro StartWizard
     IfSilent +2
@@ -48,6 +49,13 @@ Function .onInit
     IfErrors done
     IntOp $1 $1 + 0
     IntCmp $1 0 done done
+    ; Native launchers already send this single argument after consent and
+    ; verification. The process may have exited before setup reaches .onInit.
+    StrCmp $0 "/WAITPID=$1" 0 wait_previous
+    StrCmp $EXEDIR "${UPDATE_DIR}" 0 wait_previous
+    StrCmp $EXEFILE "Core-Launcher-Setup-${VERSION}.exe" 0 wait_previous
+    StrCpy $launcherUpdate 1
+    wait_previous:
     System::Call 'kernel32::OpenProcess(i 0x100000, i 0, i r1) p .r2'
     StrCmp $2 0 done
     System::Call 'kernel32::WaitForSingleObject(p r2, i 90000) i .r3'
@@ -157,6 +165,17 @@ Section "Core Launcher"
     StrCpy $mode "replace-silent"
     StrCpy $interactive 1
     start:
+    ; Only continue a native in-place update. Keep manual installs, silent
+    ; deployment and retirement of an Electron installation separate.
+    StrCmp $launcherUpdate 1 0 show_window
+    StrCmp $interactive 1 0 show_window
+    StrCmp $mode "update" 0 show_window
+    StrCmp $INSTDIR "${PROGRAM_DIR}" installed
+    StrCmp $INSTDIR "${FORMER_DIR}" 0 show_window
+    installed:
+    IfFileExists "$INSTDIR\Uninstall.exe" 0 show_window
+    StrCpy $mode "update-auto"
+    show_window:
     !insertmacro AwaitDecision
     SetOutPath "$INSTDIR"
     IfErrors failed
@@ -177,7 +196,11 @@ Section "Core Launcher"
     !insertmacro FinishWizard done
     StrCmp $9 0 success
     StrCmp $9 42 0 incomplete
+    ClearErrors
     Exec '"$INSTDIR\minecraft-core.exe"'
+    IfErrors 0 success
+    !insertmacro RestartUnavailable
+    Goto incomplete
     success:
     SetErrorLevel 0
     Goto exit

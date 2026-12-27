@@ -19,6 +19,7 @@ struct Input {
 struct Report {
     input: Input,
     offers: Vec<(Item, Release)>,
+    unavailable: BTreeSet<String>,
 }
 
 type CatalogScan = (Vec<Location>, Scan<(Location, Result<Report>)>);
@@ -147,7 +148,7 @@ impl Listing {
 
     fn scan(&self, location: Location, root: &Root, hub: &Hub, job: &Job) -> Result<Report> {
         let input = self.input()?;
-        let mut offers = Vec::new();
+        let mut check = mods::UpdateCheck::default();
         if let Some(rt) = &self.rt
             && !(self.managed && location == Location::Mods)
         {
@@ -157,17 +158,22 @@ impl Listing {
                 ""
             };
             if !self.items.is_empty() {
-                offers = mods::updates(
+                check = mods::updates_for(
                     root,
                     &hub.web,
                     &self.items,
                     &rt.minecraft_version,
                     loader,
+                    Some(rt),
                     job,
                 )?;
             }
         }
-        Ok(Report { input, offers })
+        Ok(Report {
+            input,
+            offers: check.offers,
+            unavailable: check.unavailable,
+        })
     }
 }
 
@@ -279,14 +285,16 @@ impl Desktop {
         for i in remove.into_iter().rev() {
             data.items.swap_remove(i);
         }
+        for change in &changes {
+            self.content
+                .unavailable
+                .remove(&change.installed.project_id);
+        }
         data.items
             .extend(changes.into_iter().map(|change| change.installed));
         data.items.sort_by_cached_key(|v| v.name.to_lowercase());
         data.index.take();
-        data.issues = mods::issues(
-            &data.items,
-            data.rt.as_ref().map_or("", |r| r.loader_family.as_str()),
-        );
+        data.recheck_dependencies();
         if !self.server.config.allow_server_downloads && !data.managed {
             data.unmatched = mods::unmatched_shared_file_indices(&data.items).collect();
             data.show_unmatched &= !data.unmatched.is_empty();
@@ -322,6 +330,7 @@ impl Desktop {
                 Report {
                     input,
                     offers: offers.clone(),
+                    unavailable: self.content.unavailable.clone(),
                 },
             );
         }
@@ -354,9 +363,11 @@ impl Desktop {
         if let Some(report) = cache.reports.get(&loc) {
             if report.input == self.content.data.input()? {
                 self.content.updates = Some(report.offers.clone());
+                self.content.unavailable.clone_from(&report.unavailable);
                 self.content.checked_at = cache.checked.get(&loc).copied();
             } else {
                 self.content.updates = None;
+                self.content.unavailable.clear();
                 self.content.checked_at = None;
                 self.content.update_scan = None;
                 cache.forget(loc);
@@ -519,6 +530,7 @@ impl Desktop {
                 Report {
                     input: Listing::default().input()?,
                     offers: vec![(example.clone(), Release::default()); count],
+                    unavailable: BTreeSet::new(),
                 },
             );
         }
@@ -774,6 +786,7 @@ mod tests {
                 Report {
                     input,
                     offers: Vec::new(),
+                    unavailable: BTreeSet::new(),
                 },
             );
             app.server.pending.checked.insert(loc, now);
@@ -918,15 +931,19 @@ mod tests {
         app.content.data = read()?;
         let item = app.content.data.items[0].clone();
         app.content.updates = Some(vec![(item, Release::default())]);
+        app.content.unavailable.insert("unavailable".into());
         app.remember_updates()?;
         assert_eq!(app.server.pending.count(), 1);
         app.content.updates = None;
+        app.content.unavailable.clear();
         app.adopt_updates()?;
+        assert!(app.content.unavailable.contains("unavailable"));
         assert_eq!(app.content.updates.as_ref().unwrap().len(), 1);
         fs::copy(&server, &client)?;
         app.content.data = read()?;
         app.adopt_updates()?;
         assert_eq!(app.server.pending.count(), 0);
+        assert!(app.content.unavailable.is_empty());
         assert!(app.content.updates.is_none());
         app.content.updates = Some(vec![(
             app.content.data.items[0].clone(),

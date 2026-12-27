@@ -179,10 +179,7 @@ impl Snapshot {
                 data.read_client_files(root, location, job)?;
             }
         }
-        data.issues = mods::issues(
-            &data.items,
-            data.rt.as_ref().map_or("", |r| r.loader_family.as_str()),
-        );
+        data.check_dependencies(root, Kind::Client, location);
         job.check()?;
         Ok(snap)
     }

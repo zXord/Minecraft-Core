@@ -177,7 +177,10 @@ impl Desktop {
                     if personal { &f.mc } else { "" },
                     if pack && !personal { "" } else { &f.loader },
                 )
-                .and_then(|history| checked_history(&job, &hit.project_id, history));
+                .and_then(|mut history| {
+                    history.check_patches(&hub.web, &f.kind, &f.mc, &f.loader)?;
+                    checked_history(&job, &hit.project_id, history)
+                });
                 if let Err(e) = &versions {
                     job.note_failure(e);
                 }

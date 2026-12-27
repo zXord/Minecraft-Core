@@ -40,6 +40,8 @@ For your own modpack, choose **Play Minecraft → Install a modpack**. See [Pers
 
 For an existing server without a managed pack, open **Profile settings → Versions**. Choose the release and loader build, then **Check compatibility**. Stop the server before choosing **Update server**. Keep the default restore point for upgrades. When moving to an older listed Minecraft release, Core warns about newer worlds and creates a full restore point before applying the change. The world stays in place. Restore a matching backup before starting an older version if the world has already been upgraded.
 
+In **Content → Mods**, **No match** means the catalog check found no verified compatible release. Leave incompatible mods disabled until an update becomes available. For Fabric, Core also checks the libraries inside the selected loader. If a mod needs a newer bundled library, check for a compatible loader or mod update before installing a separate copy.
+
 **Set up a server** offers three choices.
 
 - **Create a server** installs a new server. Vanilla is the default. Choose the version and review the Minecraft EULA. Core can install Java from Azul and try BellSoft if the download source is unavailable. It verifies new downloads before use. If an older version reported an Adoptium metadata error, update Core and retry.

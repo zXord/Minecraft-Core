@@ -183,11 +183,19 @@ pub fn check_watches(root: &Root, web: &Web, hours: u8, job: &Job) -> Result<Vec
             i as u64,
             rows.len() as u64,
         );
-        let (id, mc, loader, _) = w.key();
+        let (id, mc, loader, version) = w.key();
+        let target = crate::runtime::Runtime::new(mc, loader, version).ok();
         match catalog::versions(web, id, "mod", mc, loader) {
             Ok(releases) => checked.push((
                 row,
-                releases.into_iter().next().map(|release| release.number),
+                releases
+                    .into_iter()
+                    .find(|release| {
+                        target
+                            .as_ref()
+                            .is_none_or(|rt| release.supports_runtime(rt))
+                    })
+                    .map(|release| release.number),
             )),
             Err(error) => failure = Some(error),
         }

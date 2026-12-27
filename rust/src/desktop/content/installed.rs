@@ -4,6 +4,25 @@ use super::*;
 
 const GREEN: Color32 = GOOD;
 
+fn update_status(ui: &mut Ui, status: Rect, checked: bool, unavailable: bool, item: &Item) {
+    let area = Rect::from_center_size(status.center(), vec2(67., 18.));
+    let (label, color, background) = if !checked || item.managed || item.project_id.is_empty() {
+        ("—", STEEL, PANEL)
+    } else if unavailable {
+        ui.interact(
+            area,
+            ui.id().with(("no-match", item.location, &item.file)),
+            egui::Sense::hover(),
+        )
+        .on_hover_text("Modrinth has no matching release for this setup. Check the file’s requirements before enabling it.");
+        ("No match", WARN, PANEL)
+    } else {
+        ("Up to date", GREEN, rgb(0x124038))
+    };
+    surface(ui, area, 3, background, Stroke::NONE);
+    mid(ui, area.center(), label, regular(12.), color);
+}
+
 /// A divider occupies space before the first disabled row. Scrolling through it
 /// must keep that row in the viewport even when the list starts disabled.
 fn first_visible(offset: f32, h: f32, split: usize, divider: f32) -> usize {
@@ -977,22 +996,9 @@ impl Desktop {
                                 update = Some(pair.clone());
                             }
                         } else {
-                            let known =
-                                self.content.updates.is_some() && !item.project_id.is_empty();
-                            let b = Rect::from_center_size(status.center(), vec2(67., 18.));
-                            surface(
-                                ui,
-                                b,
-                                3,
-                                if known { rgb(0x124038) } else { PANEL },
-                                Stroke::NONE,
-                            );
-                            mid(
-                                ui,
-                                b.center(),
-                                if known { "Up to date" } else { "—" },
-                                regular(12.),
-                                if known { GREEN } else { STEEL },
+                            update_status(
+                                ui, status, self.content.updates.is_some(),
+                                self.content.unavailable.contains(&item.project_id), item,
                             );
                         }
                         let actions = cell(r, 6).shrink2(vec2(4., 0.));

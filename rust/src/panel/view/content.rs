@@ -584,14 +584,16 @@ impl Page<'_> {
             return Ok(vec![]);
         }
         let rt = control::runtime(&self.root, &self.cfg)?;
-        mods::updates(
+        mods::updates_for(
             &self.root,
             &self.service.hub.web,
             items,
             &rt.minecraft_version,
             &rt.loader_family,
+            Some(&rt),
             &self.service.job,
         )
+        .map(|check| check.offers)
     }
 
     fn propose_all(&self, data: &Value) -> Result<(mods::Request, mods::Proposal)> {

@@ -34,7 +34,7 @@ impl Setup {
             .with_title(match self.wizard.mode {
                 Mode::Install => "Install Core Launcher",
                 Mode::Replace => "Replace Minecraft Core",
-                Mode::Update => "Update Core Launcher",
+                Mode::Update | Mode::AutoUpdate => "Update Core Launcher",
                 Mode::Remove => "Uninstall Core Launcher",
             })
             .with_icon(icon()?)
@@ -54,9 +54,11 @@ impl Setup {
             ));
         }
         self.window = Some(view);
+        let start = self.wizard.advance(None);
         // On Windows, a hidden window may never receive WM_PAINT. Present
         // the first frame now, just as the main launcher does.
-        self.paint(event_loop)
+        self.paint(event_loop)?;
+        self.perform(start, event_loop)
     }
 
     fn perform(&mut self, action: Action, event_loop: &ActiveEventLoop) -> Result<()> {
@@ -96,25 +98,6 @@ impl Setup {
     }
 
     fn paint(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
-        if let Some(worker) = &self.worker {
-            let result = match worker.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Some(Err(anyhow::anyhow!("Setup was interrupted.")))
-                }
-                Err(mpsc::TryRecvError::Empty) => None,
-            };
-            if let Some(result) = result {
-                self.worker = None;
-                self.wizard.step = match result {
-                    Ok(()) => Step::Done,
-                    Err(e) => {
-                        self.wizard.problem = format!("{e:#}");
-                        Step::Failed
-                    }
-                };
-            }
-        }
         let Some(view) = self.window.as_mut() else {
             return Ok(());
         };
@@ -204,6 +187,26 @@ impl ApplicationHandler<Event> for Setup {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // A minimized window may not repaint. The worker wakes the event
+        // loop so an approved restart never has to wait for another frame.
+        if let Some(worker) = &self.worker {
+            let completed = match worker.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(anyhow::anyhow!("Setup was interrupted.")))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
+                self.worker = None;
+                let action = self.wizard.advance(Some(result));
+                if action == Action::Launch {
+                    let _ = self.perform(action, event_loop);
+                    return;
+                }
+                self.next = Some(Instant::now());
+            }
+        }
         let mut control = ControlFlow::Wait;
         if let Some(when) = self.next {
             if when <= Instant::now() {
@@ -225,6 +228,7 @@ pub(in crate::desktop::native) fn run(mode: &std::ffi::OsStr, location: PathBuf)
         Some("install") => Mode::Install,
         Some("replace" | "replace-silent") => Mode::Replace,
         Some("update") => Mode::Update,
+        Some("update-auto") => Mode::AutoUpdate,
         Some("remove") => Mode::Remove,
         _ => anyhow::bail!("Unknown setup mode"),
     };
