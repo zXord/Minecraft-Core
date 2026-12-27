@@ -1018,13 +1018,18 @@ impl Review {
                 batch.commit_checked(job, |dir| health::check_files(dir, rt, job).map(drop))?;
                 Installation::default()
             } else {
-                batch.publish(job, options.test_before_update, |dir, lease| {
-                    if lease.is_some() && !options.running {
-                        health::check_files(dir, rt, job)
-                    } else {
-                        health::validate(dir, java, rt, lease, options.running, job)
-                    }
-                })?
+                batch.publish_prepared(
+                    job,
+                    options.test_before_update,
+                    |dir| health::prepare_world(dir, java, rt, job),
+                    |dir, lease| {
+                        if lease.is_some() && !options.running {
+                            health::check_files(dir, rt, job)
+                        } else {
+                            health::validate(dir, java, rt, lease, options.running, job)
+                        }
+                    },
+                )?
             }
         } else {
             if self.kind == Kind::Server {

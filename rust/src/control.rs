@@ -472,6 +472,19 @@ impl Hub {
             .processes
             .insert(id, Process::fixture(kind, lines));
     }
+    #[cfg(all(windows, test, feature = "distribution"))]
+    pub(crate) fn fixture_server(&self, id: &str, args: Vec<String>) -> Result<Process> {
+        self.launch(
+            id,
+            Launch {
+                kind: Kind::Server,
+                root: self.server(id)?,
+                java: std::env::current_exe()?,
+                args,
+                restart: Default::default(),
+            },
+        )
+    }
     /// A background server can fail while a different client is selected.
     /// Poll without waiting on a launch, and leave chat in the process console.
     #[cfg(feature = "desktop")]
@@ -508,6 +521,47 @@ impl Hub {
             .filter(|i| data.running(&i.id))
             .cloned()
             .collect()
+    }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn active_games(&self) -> Vec<(String, Process)> {
+        let services = self.lock();
+        services
+            .instances
+            .iter()
+            .filter_map(|item| {
+                let process = services.processes.get(&item.id).filter(|p| p.active())?;
+                Some((item.name.clone(), process.clone()))
+            })
+            .collect()
+    }
+
+    /// Serialize the last check with game launches. The installer waits for
+    /// our PID, so the normal exit path can drain the listeners after handoff.
+    /// A failed handoff leaves the application and sharing available.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn handoff_update(
+        &self,
+        checked: &[Instance],
+        start: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let mut services = self.lock();
+        ensure!(!services.closing, "Core Launcher is already closing.");
+        ensure!(
+            services.instances.len() == checked.len()
+                && services
+                    .instances
+                    .iter()
+                    .zip(checked)
+                    .all(|(a, b)| a.id == b.id && a.path == b.path && a.kind == b.kind),
+            "The profile list changed. Review the update again."
+        );
+        ensure!(
+            !services.processes.values().any(Process::active),
+            "Minecraft started while preparing the update. Select Install again."
+        );
+        start()?;
+        services.closing = true;
+        Ok(())
     }
     pub fn save(
         &self,
@@ -713,6 +767,8 @@ impl Hub {
         };
         let args = runtime::server_args(&root, &config)?;
         let java = install::ensure_java(&root, major, &self.web, job)?;
+        #[cfg(windows)]
+        crate::world_upgrade::before_start(&root, &config, &java, job)?;
         job.check()?;
         ensure!(
             Server::load(&root)?.stamp == config.stamp,

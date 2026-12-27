@@ -42,6 +42,7 @@ pub(crate) enum BackupStep {
 
 #[derive(Clone, Default, Debug)]
 pub struct Progress {
+    pub(crate) world_upgrade: bool,
     pub(crate) pack_step: Option<PackStep>,
     #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) backup: Option<BackupStep>,
@@ -134,6 +135,13 @@ impl Job {
             ..Default::default()
         };
     }
+    #[cfg(windows)]
+    pub(crate) fn world_upgrade(&self, active: bool) {
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .world_upgrade = active;
+    }
     pub fn report(&self, label: impl Into<String>, completed: u64, total: u64) {
         self.set_progress(label.into(), completed, total, false, None);
     }
@@ -188,6 +196,7 @@ impl Job {
             state.labels.push_back(label.clone());
         }
         *p = Progress {
+            world_upgrade: p.world_upgrade,
             pack_step: p.pack_step,
             backup,
             catalog,

@@ -26,6 +26,8 @@ pub mod schedule;
 pub mod storage;
 pub mod transaction;
 pub mod update;
+#[cfg(windows)]
+mod world_upgrade;
 
 /// For isolated I/O regression tests run with a single test thread.
 #[cfg(all(test, windows))]

@@ -1,6 +1,6 @@
 [package]
 name = "minecraft-core"
-version = "26.12.3"
+version = "26.12.4"
 edition = "2024"
 rust-version = "1.93"
 publish = false
@@ -107,6 +107,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_CloudFilters",
+    "Win32_System_LibraryLoader",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Registry",
 ] }

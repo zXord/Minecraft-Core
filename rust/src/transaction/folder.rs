@@ -79,7 +79,7 @@ impl Grouping {
         }
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(any(feature = "desktop", windows))]
     pub(super) fn import(root: &Root, files: &[(&str, Addition<'_>)]) -> Result<Self> {
         let existing = |parent: &str| -> Result<bool> {
             Ok(cfg!(windows)

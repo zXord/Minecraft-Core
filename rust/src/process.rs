@@ -861,6 +861,46 @@ impl Process {
     pub fn stop(&self) -> Result<()> {
         self.send(Control::Stop)
     }
+    /// Updating Core must never escalate a slow client save to a forced kill.
+    /// Only ask the tracked Minecraft window to close, then wait for Java.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn stop_for_update(&self, job: &crate::job::Job) -> Result<()> {
+        job.check()?;
+        if self.active() {
+            if self.kind == Kind::Server {
+                return self.stop_and_wait(job);
+            }
+            let start = Instant::now();
+            let mut requested = false;
+            while self.active() {
+                job.check()?;
+                if !requested && self.state() == State::Running {
+                    requested = self.shared.lock().unwrap().pid.is_some_and(close_game);
+                }
+                ensure!(
+                    start.elapsed() < Duration::from_secs(120),
+                    "Minecraft is still open. Save and quit the game, then select Install again."
+                );
+                job.report(
+                    if requested {
+                        "Waiting for Minecraft to close"
+                    } else {
+                        "Save and quit Minecraft to continue"
+                    },
+                    0,
+                    0,
+                );
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
+        let state = self.shared.lock().unwrap();
+        ensure!(!state.shutdown_failed, "{STOP_ERROR}");
+        ensure!(
+            state.state == State::Stopped && state.exit == Some(0),
+            "Minecraft didn't close cleanly. Check the log before installing."
+        );
+        Ok(())
+    }
     /// Only a clean stop can release a pending restart, restore or pack
     /// change. A failed save aborts that work while we keep supervising Java.
     pub fn stop_and_wait(&self, job: &crate::job::Job) -> Result<()> {
@@ -932,6 +972,10 @@ impl Process {
     }
     pub fn active(&self) -> bool {
         self.state().active()
+    }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn is_server(&self) -> bool {
+        self.kind == Kind::Server
     }
     #[cfg(feature = "desktop")]
     pub(crate) fn played_since(&self, since: chrono::DateTime<chrono::Utc>) -> bool {
@@ -1015,13 +1059,22 @@ fn tool_output(stream: impl Read + Send + 'static) -> Receiver<VecDeque<String>>
 }
 
 pub(crate) fn run_installer(command: &mut Command, job: &crate::job::Job) -> Result<()> {
+    run_tool(command, job, "Loader installer", Duration::from_secs(900))
+}
+
+pub(crate) fn run_tool(
+    command: &mut Command,
+    job: &crate::job::Job,
+    label: &'static str,
+    timeout: Duration,
+) -> Result<()> {
     job.check()?;
     let child = hidden(command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("Cannot run the official loader installer")?;
+        .with_context(|| format!("Could not run {label}"))?;
     let mut child = ManagedChild::own(child, None, true)?;
     let out = tool_output(child.stdout.take().unwrap());
     let err = tool_output(child.stderr.take().unwrap());
@@ -1039,12 +1092,9 @@ pub(crate) fn run_installer(command: &mut Command, job: &crate::job::Job) -> Res
                     lines.extend(tail);
                 }
             }
-            bail!("Loader installer failed ({status})\n{}", lines.join("\n"));
+            bail!("{label} failed ({status})\n{}", lines.join("\n"));
         }
-        ensure!(
-            start.elapsed() < Duration::from_secs(900),
-            "Loader installer timed out"
-        );
+        ensure!(start.elapsed() < timeout, "{label} timed out");
         thread::sleep(Duration::from_millis(160));
     }
 }

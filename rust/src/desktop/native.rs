@@ -336,7 +336,7 @@ impl Shell {
                 None
             }
         };
-        desktop.updates.enabled = crate::update::installed(desktop.profile_path());
+        desktop.detect_installed_updates();
         desktop.tray_available = tray.is_some();
         desktop.hidden = minimize && desktop.tray_available && cfg!(windows);
         desktop.startup();

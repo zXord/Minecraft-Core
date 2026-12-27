@@ -7,6 +7,7 @@ use egui::{self, Context, Event, Modifiers, PointerButton, Pos2, Rect, epaint::S
 include!("../../../tests/fixtures/window.rs");
 mod client_repairs;
 mod imports;
+mod launcher_update;
 mod legacy;
 mod library;
 mod server_versions;

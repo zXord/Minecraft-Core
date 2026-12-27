@@ -59,7 +59,7 @@ impl Release {
         Ok(())
     }
     #[cfg(feature = "desktop")]
-    pub(crate) fn start(&self, profile: &Root) -> Result<()> {
+    pub(crate) fn prepare(&self, profile: &Root, job: &Job) -> Result<Installer> {
         ensure!(
             installed(profile.path()),
             "Updates are disabled for preview builds"
@@ -74,12 +74,31 @@ impl Release {
             options.share_mode(FILE_SHARE_READ);
         }
         // Deny writes and deletion between the final digest check and launch.
-        let _lease = options.open(&path)?;
+        let lease = options
+            .open(&path)
+            .context("Download the installer again.")?;
         ensure!(
-            self.verified(profile, &Job::default())?,
+            self.verified(profile, job)?,
             "The downloaded update changed. Download it again."
         );
-        std::process::Command::new(&path)
+        Ok(Installer {
+            path,
+            _lease: lease,
+        })
+    }
+}
+
+/// Keep the verified file pinned while the user’s games finish saving.
+#[cfg(feature = "desktop")]
+pub(crate) struct Installer {
+    path: PathBuf,
+    _lease: std::fs::File,
+}
+
+#[cfg(feature = "desktop")]
+impl Installer {
+    pub(crate) fn start(self, profile: &Root) -> Result<()> {
+        std::process::Command::new(&self.path)
             .current_dir(profile.path())
             .arg(format!("/WAITPID={}", std::process::id()))
             .spawn()

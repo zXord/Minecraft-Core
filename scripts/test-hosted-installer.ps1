@@ -24,10 +24,11 @@ $uninstall = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $legacy = Join-Path $uninstall 'ade4bf3b-9814-5be8-858f-034b41fd69d2'
 $native = Join-Path $uninstall 'MinecraftCoreRust'
 $setup = "$repo\dist\Core-Launcher-Setup-$version.exe"
-$previousVersion = '26.12.2'
-$previousHash = '7d01dd591f8939da3e024e1e4a6888421cd516d3a58c778f9dbfcdb976f0f70d'
-if ([version]$version -le [version]$previousVersion) { throw 'The test must upgrade an earlier public release.' }
-$previous = Join-Path $env:RUNNER_TEMP "Core-Launcher-Setup-$previousVersion.exe"
+$releases = [ordered]@{
+    '26.12.2' = '7d01dd591f8939da3e024e1e4a6888421cd516d3a58c778f9dbfcdb976f0f70d'
+    '26.12.3' = '537fea6451cb53bf587ba826e7f693310412e2ec55b5f9db096cfc182adc8899'
+}
+$previous = $null
 $app = "$folder\minecraft-core.exe"
 $remove = "$folder\Uninstall.exe"
 if (!$start -or !$desktop) { throw 'Missing Windows shell folders' }
@@ -86,14 +87,7 @@ Confirm-CoreInstallation
 Confirm-CoreRemoval
 Write-Output 'Reinstallation and silent uninstall passed.'
 
-# Exercise a real native upgrade, including a machine with both profile lists.
-if (Test-Path -LiteralPath $previous) { throw 'Unexpected previous installer' }
-Invoke-WebRequest -Uri "https://github.com/zXord/Minecraft-Core/releases/download/v$previousVersion/Core-Launcher-Setup-$previousVersion.exe" -OutFile $previous -TimeoutSec 180 -MaximumRetryCount 2
-Invoke-TestSetup $previous
-if ((Get-ItemProperty -LiteralPath $native).DisplayVersion -ne $previousVersion -or
-    $shell.CreateShortcut("$start\Core Launcher.lnk").TargetPath -ne $app) {
-    throw 'The previous native version did not install correctly'
-}
+# Exercise real native upgrades on a machine with both profile lists.
 $saved = @{}
 foreach ($label in 'Minecraft Core','Minecraft Core Rust') {
     $data = Join-Path ([Environment]::GetFolderPath('ApplicationData')) $label
@@ -113,12 +107,25 @@ function Confirm-SavedProfiles {
         if ((Get-FileHash -LiteralPath $file).Hash -ne $saved[$file]) { throw "Changed profile data at $file" }
     }
 }
-Invoke-TestSetup $setup
-Confirm-CoreInstallation
-Confirm-SavedProfiles
-Confirm-CoreRemoval
-Confirm-SavedProfiles
-Write-Output "$previousVersion update and silent removal preserved both profile lists and test worlds."
+foreach ($previousVersion in $releases.Keys) {
+    if ([version]$version -le [version]$previousVersion) { throw 'The test must upgrade an earlier public release.' }
+    $previousHash = $releases[$previousVersion]
+    $previous = Join-Path $env:RUNNER_TEMP "Core-Launcher-Setup-$previousVersion.exe"
+    if (Test-Path -LiteralPath $previous) { throw 'Unexpected previous installer' }
+    Invoke-WebRequest -Uri "https://github.com/zXord/Minecraft-Core/releases/download/v$previousVersion/Core-Launcher-Setup-$previousVersion.exe" -OutFile $previous -TimeoutSec 180 -MaximumRetryCount 2
+    Invoke-TestSetup $previous
+    if ((Get-ItemProperty -LiteralPath $native).DisplayVersion -ne $previousVersion -or
+        $shell.CreateShortcut("$start\Core Launcher.lnk").TargetPath -ne $app) {
+        throw 'The previous native version did not install correctly'
+    }
+    Confirm-SavedProfiles
+    Invoke-TestSetup $setup
+    Confirm-CoreInstallation
+    Confirm-SavedProfiles
+    Confirm-CoreRemoval
+    Confirm-SavedProfiles
+    Write-Output "$previousVersion update and silent removal preserved both profile lists and test worlds."
+}
 
 # For the Electron migration, use the original release as data only. Do not launch
 # the older installer, its app, or its uninstaller on the runner.

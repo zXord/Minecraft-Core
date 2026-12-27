@@ -3,9 +3,9 @@
 <p align="center">Play Minecraft Java Edition on Windows, host a world and share a modpack with friends.</p>
 
 <p align="center">
-  <a href="https://github.com/zXord/Minecraft-Core/releases/download/v26.12.3/Core-Launcher-Setup-26.12.3.exe"><img src="docs/showcase/download.svg" width="282" alt="Download Core Launcher 26.12.3 for Windows x64"></a>
+  <a href="https://github.com/zXord/Minecraft-Core/releases/download/v26.12.4/Core-Launcher-Setup-26.12.4.exe"><img src="docs/showcase/download.svg" width="282" alt="Download Core Launcher 26.12.4 for Windows x64"></a>
   <br>
-  <a href="https://github.com/zXord/Minecraft-Core/releases/tag/v26.12.3">v26.12.3</a> ·
+  <a href="https://github.com/zXord/Minecraft-Core/releases/tag/v26.12.4">v26.12.4</a> ·
   <a href="docs/rust-preview.md">Guide</a> ·
   <a href="https://github.com/zXord/Minecraft-Core/issues/new?template=bug_report.yml">Report a bug</a>
 </p>

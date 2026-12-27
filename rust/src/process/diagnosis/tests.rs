@@ -53,7 +53,9 @@ fn cloud_hardlink_failure_has_a_safe_world_upgrade_hint() -> anyhow::Result<()> 
         &root,
         &["[main/ERROR]: Failed to start the minecraft server", error],
     );
-    assert!(report.reason.contains("cloud") && report.hint.contains("outside"));
+    assert!(report.reason.contains("cloud"));
+    assert!(report.hint.contains("sync") && report.hint.contains("local copy"));
+    assert!(!report.hint.contains("outside"));
     assert!(!report.summary().contains("private"));
     assert_eq!(
         analyze(&root, &[&format!("[Server thread/INFO]: {error}")]).issue,

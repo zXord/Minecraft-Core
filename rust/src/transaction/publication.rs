@@ -313,13 +313,24 @@ fn clean_publication(stage: &Root, plan: &Publication) -> Result<bool> {
 }
 
 impl Batch {
-    /// Prepare a private tree, swap only after successful validation, then boot
-    /// at the final path while holding both the writer and runtime leases.
-    /// The final check may hand off a running server together with its lease.
+    #[cfg(test)]
     pub(crate) fn publish<T>(
         self,
         job: &Job,
         check_candidate: bool,
+        validate: impl Fn(&Root, Option<&File>) -> Result<T>,
+    ) -> Result<T> {
+        self.publish_prepared(job, check_candidate, |_| Ok(()), validate)
+    }
+
+    /// Prepare a private tree, swap only after successful validation, then boot
+    /// at the final path while holding both the writer and runtime leases.
+    /// The final check may hand off a running server together with its lease.
+    pub(crate) fn publish_prepared<T>(
+        self,
+        job: &Job,
+        check_candidate: bool,
+        prepare: impl FnOnce(&Root) -> Result<()>,
         validate: impl Fn(&Root, Option<&File>) -> Result<T>,
     ) -> Result<T> {
         self.journal.validate_folders()?;
@@ -368,6 +379,10 @@ impl Batch {
                 Ok(())
             },
         )?;
+        // Prepare only the disposable tree. This includes upgrades that must
+        // finish before either the optional test or the first real launch.
+        prepare(&next)?;
+        job.check()?;
         if check_candidate {
             drop(validate(&next, None)?);
             job.check()?;

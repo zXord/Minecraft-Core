@@ -249,3 +249,25 @@ fn resuming_a_split_server_restore_checks_both_halves_first() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn failed_preparation_never_boots_or_replaces_the_live_directory() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = crate::storage::Root::open(temp.path())?;
+    std::fs::write(root.child("marker")?, b"live")?;
+    let mut called = false;
+    let result: anyhow::Result<()> = crate::transaction::Batch::start(&root)?.publish_prepared(
+        &crate::job::Job::default(),
+        false,
+        |copy| {
+            assert_ne!(copy.path(), root.path());
+            std::fs::write(copy.child("marker")?, b"changed")?;
+            called = true;
+            anyhow::bail!("conversion failed")
+        },
+        |_, _| panic!("must not boot if preparation fails"),
+    );
+    assert!(called && result.is_err());
+    assert_eq!(std::fs::read(root.child("marker")?)?, b"live");
+    assert!(!crate::transaction::needs_recovery(&root)?);
+    Ok(())
+}

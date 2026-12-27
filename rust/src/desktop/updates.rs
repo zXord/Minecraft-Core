@@ -1,7 +1,10 @@
 use super::*;
+use crate::process::Process;
 use crate::update::{self, Release};
 use egui::{Rect, Stroke};
 mod notification;
+#[cfg(all(windows, test, feature = "distribution"))]
+mod rehearsal;
 const CHECK: &str = "Checking for updates";
 const DOWNLOAD: &str = "Downloading update";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -34,6 +37,9 @@ pub(super) struct Updates {
 }
 
 impl Desktop {
+    pub(super) fn detect_installed_updates(&mut self) {
+        self.updates.enabled = update::installed(self.profile_path());
+    }
     pub(super) fn open_update(&mut self) {
         self.updates.toast = None;
         self.updates.popup = true;
@@ -80,6 +86,13 @@ impl Desktop {
                 confirm: false,
             });
         }
+        if self.kind() == Some(Kind::Client) && !self.standalone() && self.friend.session.is_some()
+        {
+            return Some(Guidance {
+                text: "Core couldn’t confirm this server’s launcher version. You may need to wait for the host to update.".into(),
+                confirm: true,
+            });
+        }
         if profiles.iter().any(|p| p.kind == Kind::Server) {
             return Some(Guidance {
                 text: "Players will need this launcher version to join your server.".into(),
@@ -91,7 +104,7 @@ impl Desktop {
             .any(|p| p.kind == Kind::Client && !p.is_standalone())
             .then(|| Guidance {
                 text: "Core servers require matching launcher versions.".into(),
-                confirm: true,
+                confirm: false,
             })
     }
 
@@ -350,25 +363,12 @@ impl Desktop {
                     44.,
                 );
                 if ready {
-                    let running = self.running();
-                    if pack_button(
-                        ui,
-                        button,
-                        "Install & restart",
-                        true,
-                        !self.busy() && !running,
-                    ) {
+                    if pack_button(ui, button, "Install & restart", true, !self.busy()) {
                         self.confirm_install(release);
                     }
-                    if running {
+                    if let Some(text) = self.install_activity() {
                         let line = row(ui, 36.);
-                        left(
-                            ui,
-                            line.left_center(),
-                            "Stop Minecraft before installing.",
-                            regular(15.),
-                            WARN,
-                        );
+                        left(ui, line.left_center(), text, regular(15.), DIM);
                     }
                 } else if pack_button(ui, button, "Download update", true, !self.busy()) {
                     self.download_update(release, false);
@@ -441,45 +441,118 @@ impl Desktop {
             );
         }
     }
-    fn launch_installer(&mut self, release: &Release) -> Result<()> {
+    pub(in crate::desktop) fn install_activity(&self) -> Option<&'static str> {
+        if !self.hub.active_games().is_empty() {
+            Some("You can save and stop Minecraft here.")
+        } else if self.running() {
+            Some("Sharing will pause while Core Launcher restarts.")
+        } else {
+            None
+        }
+    }
+
+    fn begin_install(&mut self, release: Release, games: Vec<(String, Process)>) -> Result<()> {
         ensure!(
             self.updates.enabled,
             "Updates are disabled for preview builds"
         );
-        update::install_ready(
-            &self.profile.root,
-            &self.profile.data.instances,
-            CURRENT,
-            &release.version(),
-            self.busy(),
-            self.running(),
-        )?;
-        release.start(&self.profile.root)?;
-        self.quit = true;
+        ensure!(!self.busy(), "Finish the current task before installing");
+        self.run(
+            "Preparing update",
+            move |hub, job| {
+                let items = hub.instances();
+                let version = release.version();
+                update::check_target(&hub.profile, &items, CURRENT, &version)?;
+                job.report("Verifying installer", 0, 0);
+                let installer = match release.prepare(&hub.profile, &job) {
+                    Ok(verified) => verified,
+                    Err(error) => {
+                        job.check()?;
+                        return Ok(Err(error));
+                    }
+                };
+                // These are the original process handles shown in the prompt.
+                // Never close a different game that started while it was open.
+                for (name, game) in games {
+                    job.report(format!("Stopping {name}"), 0, 0);
+                    game.stop_for_update(&job)
+                        .with_context(|| format!("Could not stop {name}"))?;
+                }
+                job.check()?;
+                update::install_ready(
+                    &hub.profile,
+                    &items,
+                    CURRENT,
+                    &version,
+                    false,
+                    !hub.active_games().is_empty(),
+                )?;
+                Ok(Ok((installer, items, job)))
+            },
+            |app, prepared| {
+                let (installer, items, job) = prepared.inspect_err(|_| {
+                    // A missing or changed payload must offer Download again.
+                    // A save error later on keeps the verified download ready.
+                    app.updates.ready = false;
+                    app.updates.auto_install = false;
+                    app.updates.toast = Some(Notice::default());
+                })?;
+                job.check()?;
+                app.hub
+                    .handoff_update(&items, || installer.start(&app.profile.root))?;
+                app.quit = true;
+                Ok(())
+            },
+        );
         Ok(())
     }
 
     pub(in crate::desktop) fn confirm_install(&mut self, release: Release) {
-        let action = if release.is_older_than(CURRENT) {
+        let games = self.hub.active_games();
+        let version = release.version();
+        let older = release.is_older_than(CURRENT);
+        let guidance = self.update_guidance(&version);
+        self.updates.toast = None;
+        self.updates.popup = false;
+        if games.is_empty() && !older && !guidance.as_ref().is_some_and(|g| g.confirm) {
+            let result = self.begin_install(release, games);
+            self.handle(result);
+            return;
+        }
+        let mut message = format!("Replace Core Launcher {CURRENT} with {version}?");
+        let action = if !games.is_empty() {
+            let mut names = games
+                .iter()
+                .take(3)
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if games.len() > 3 {
+                names.push_str(&format!(" and {} more", games.len() - 3));
+            }
+            if games.iter().any(|(_, game)| game.is_server()) {
+                message.push_str(&format!("\nCore will stop {names} first. Players will disconnect. If saving fails, the update will wait."));
+            } else {
+                message.push_str(&format!(
+                    "\nCore will ask {names} to close and wait for Minecraft to finish saving."
+                ));
+            }
+            "Stop & install"
+        } else if older {
             "Install older version"
         } else {
             "Install"
         };
-        let version = release.version();
-        let mut message =
-            format!("Close the app and replace Core Launcher {CURRENT} with {version}?");
-        if let Some(advice) = self.update_guidance(&version) {
+        if let Some(advice) = guidance {
             message.push('\n');
             message.push_str(&advice.text);
         }
-        self.updates.toast = None;
-        self.updates.popup = false;
         self.confirm(
             crate::desktop::Confirmation::Standard,
             "Install Core Launcher",
             message,
             action,
-            move |app| app.launch_installer(&release),
+            move |app| app.begin_install(release, games),
         );
     }
 
@@ -512,15 +585,8 @@ impl Desktop {
         self.updates.toast = Some(Notice::default());
         self.updates.available = Some(release.clone());
         let auto = std::mem::take(&mut self.updates.auto_install);
-        if (install_this_download || auto) && !release.is_older_than(CURRENT) && !self.running() {
-            if self
-                .update_guidance(&release.version())
-                .is_some_and(|g| g.confirm || install_this_download)
-            {
-                self.confirm_install(release);
-            } else {
-                self.launch_installer(&release)?;
-            }
+        if (install_this_download || auto) && !release.is_older_than(CURRENT) {
+            self.confirm_install(release);
         }
         Ok(())
     }
@@ -573,11 +639,15 @@ pub(super) fn simulated_release(patches_ahead: u64) -> Result<Release> {
 impl Desktop {
     pub(super) fn fixture_update(&mut self, name: &str) -> Result<()> {
         self.updates.enabled = true;
-        let popup = matches!(name, "update-notification" | "update-dialog");
+        let popup = matches!(
+            name,
+            "update-notification" | "update-dialog" | "update-ready-dialog"
+        );
         self.update_available(Ok(Some(simulated_release(1)?)), popup);
         self.updates.checked = None;
-        if name == "update-dialog" {
+        if matches!(name, "update-dialog" | "update-ready-dialog") {
             self.updates.popup = true;
+            self.updates.ready = name == "update-ready-dialog";
             self.updates.toast = None;
         }
         if !popup {
@@ -596,6 +666,142 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_is_not_a_game_and_a_failed_installer_does_not_disconnect_it() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = Root::open(tmp.path())?;
+        let mut app = Desktop::open(base.dir("profile")?.path(), &Context::default())?;
+        for n in 1..=2 {
+            let host = base.dir(&format!("host-{n}"))?;
+            let port = std::net::TcpListener::bind("127.0.0.1:0")?
+                .local_addr()?
+                .port();
+            crate::profile::Server {
+                version: Some("1.21.1".into()),
+                management_port: port,
+                network_access: "loopback".into(),
+                ..Default::default()
+            }
+            .save(&host)?;
+            let server = Instance::new(Kind::Server, &format!("Host {n}"), host.path())?;
+            let id = server.id.clone();
+            app.register(server)?;
+            app.hub.start_host(&id)?;
+        }
+        assert_eq!(app.hub.running().len(), 2);
+        app.updates.enabled = true;
+        app.updates.ready = true;
+        app.confirm_install(simulated_release(1)?);
+        assert!(
+            app.confirm.is_none() && app.busy(),
+            "install should start immediately"
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while app.busy() && Instant::now() < deadline {
+            app.dispatch();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.busy() && !app.quit);
+        assert!(
+            !app.updates.ready,
+            "a failed installer check must offer a fresh download"
+        );
+        assert_eq!(app.hub.running().len(), 2);
+        let items = app.hub.instances();
+        let mut changed = items.clone();
+        changed.reverse();
+        assert!(
+            app.hub
+                .handoff_update(&changed, || panic!("started after a profile change"))
+                .is_err()
+        );
+        assert!(
+            app.hub
+                .handoff_update(&items, || anyhow::bail!("mock installer refused"))
+                .is_err()
+        );
+        assert_eq!(app.hub.running().len(), 2);
+        let mut launches = 0;
+        app.hub.handoff_update(&items, || {
+            launches += 1;
+            Ok(())
+        })?;
+        assert_eq!(launches, 1);
+        assert!(
+            app.hub
+                .handoff_update(&items, || panic!("launched twice"))
+                .is_err()
+        );
+        app.shutdown();
+        assert!(app.hub.running().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_idle_joined_profile_does_not_schedule_a_second_confirmation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = Root::open(tmp.path())?;
+        let mut app = Desktop::open(root.dir("profile")?.path(), &Context::default())?;
+        app.register(Instance::new(
+            Kind::Client,
+            "Guest",
+            root.dir("client")?.path(),
+        )?)?;
+        app.updates.enabled = true;
+        app.finish_update(simulated_release(1)?, &Job::default(), true)?;
+        assert!(app.confirm.is_none() && app.busy());
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
+        while app.busy() && Instant::now() < deadline {
+            app.dispatch();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.busy() && !app.quit);
+        Ok(())
+    }
+
+    #[test]
+    fn a_client_close_is_distinct_from_a_server_disconnect() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = Root::open(tmp.path())?;
+        let mut app = Desktop::open(root.dir("profile")?.path(), &Context::default())?;
+        let player = Instance::new(Kind::Client, "Game", root.dir("game")?.path())?;
+        let id = player.id.clone();
+        app.register(player)?;
+        app.hub.fixture_online(id.clone(), &[]);
+        app.updates.enabled = true;
+        app.confirm_install(simulated_release(1)?);
+        let prompt = app.confirm.as_ref().unwrap();
+        assert_eq!(prompt.button, "Stop & install");
+        assert!(prompt.body.contains("Game") && !prompt.body.contains("Players will disconnect"));
+        let items = app.hub.instances();
+        assert!(
+            app.hub
+                .handoff_update(&items, || panic!("ignored running client"))
+                .is_err()
+        );
+        assert!(app.hub.active(&id) && !app.quit && !app.busy());
+        Ok(())
+    }
+
+    #[test]
+    fn install_with_an_active_world_offers_to_stop_it_in_place() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = Root::open(tmp.path())?;
+        let mut app = Desktop::open(base.dir("profile")?.path(), &Context::default())?;
+        let host = Instance::new(Kind::Server, "Hills", base.dir("server")?.path())?;
+        let id = host.id.clone();
+        app.register(host)?;
+        app.hub.fixture_online(id.clone(), &[]);
+        app.updates.enabled = true;
+        app.updates.ready = true;
+        app.confirm_install(simulated_release(1)?);
+        let prompt = app.confirm.as_ref().expect("review a running game");
+        assert_eq!(prompt.button, "Stop & install");
+        assert!(prompt.body.contains("Hills"));
+        assert!(app.hub.active(&id) && !app.busy() && !app.quit);
+        Ok(())
+    }
     #[test]
     fn host_compatibility_is_rechecked_before_install_and_generic_updates_can_wait() -> Result<()> {
         let tmp = tempfile::tempdir()?;

@@ -21,7 +21,7 @@ pub(crate) mod relocation;
 #[cfg(any(all(windows, feature = "distribution"), all(test, feature = "desktop")))]
 pub(crate) mod removal;
 pub(crate) mod versions;
-#[cfg(feature = "desktop")]
+#[cfg(any(windows, feature = "desktop"))]
 pub(crate) mod world_header;
 
 type Extras = BTreeMap<String, Value>;

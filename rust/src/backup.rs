@@ -296,7 +296,7 @@ pub(crate) fn list_with_job(root: &Root, job: &Job) -> Result<Vec<Backup>> {
     Ok(items)
 }
 
-fn backup_files(root: &Root, scope: Scope, job: &Job) -> Result<archive::Sources> {
+pub(crate) fn backup_files(root: &Root, scope: Scope, job: &Job) -> Result<archive::Sources> {
     let worlds = world_names(root)?;
     archive::Sources::scan(root, |name| allowed(name, scope, &worlds), job)
 }
@@ -388,7 +388,7 @@ fn compress(
 ) -> Result<PendingArchive> {
     let level = if matches!(
         trigger,
-        "before-version-change" | "pre-update" | "pre-restore"
+        "before-version-change" | "before-world-upgrade" | "pre-update" | "pre-restore"
     ) {
         1
     } else {
@@ -397,6 +397,47 @@ fn compress(
     let mut temp = crate::storage::temp_file_in(root.dir("backups")?.path())?;
     items.write(temp.as_file_mut(), level, job, false)?;
     Ok(PendingArchive { temp, level })
+}
+
+/// Block external deletion or writes to the recovery ZIP and sidecar until
+/// the entire world transaction finishes, including any rollback.
+#[cfg(windows)]
+pub(crate) fn pin_world_copy(
+    root: &Root,
+    item: &Backup,
+    verify: bool,
+    job: &Job,
+) -> Result<[fs::File; 2]> {
+    let (zip, meta) = paths(&item.name)?;
+    let mut file = open_source(&root.child(&zip)?)?;
+    let sidecar = open_source(&root.child(&meta)?)?;
+    let (current, meta) = read_info(root, &item.name)?;
+    ensure!(
+        current == *item && !current.automatic,
+        "World backup changed"
+    );
+    if verify {
+        let digest = meta["sha256"].as_str().context("Missing backup checksum")?;
+        ensure!(
+            archive_digest(&mut file, job)? == digest,
+            "World backup checksum mismatch"
+        );
+    }
+    Ok([file, sidecar])
+}
+
+/// The caller holds the backup lock through extraction and publication
+/// of the converted world. Record exactly what was read into each ZIP member.
+#[cfg(windows)]
+pub(crate) fn world_upgrade_copy(
+    root: &Root,
+    files: &mut archive::Sources,
+    job: &Job,
+) -> Result<Backup> {
+    files.track_saved_bytes();
+    let trigger = "before-world-upgrade";
+    let archive = compress(root, trigger, job, files)?;
+    publish_archive(root, Scope::World, trigger, job, archive)
 }
 
 fn publish_archive(

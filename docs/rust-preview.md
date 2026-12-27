@@ -4,7 +4,7 @@
 
 ## Open Core Launcher
 
-Install [Core Launcher for Windows x64](https://github.com/zXord/Minecraft-Core/releases/tag/v26.12.3), then open **Core Launcher** from Start. If you used Minecraft Core, choose **Replace** in setup, open your existing game folders and sign in again. [Report a public bug](https://github.com/zXord/Minecraft-Core/issues/new?template=bug_report.yml) without sharing your account details or invite.
+Install [Core Launcher for Windows x64](https://github.com/zXord/Minecraft-Core/releases/tag/v26.12.4), then open **Core Launcher** from Start. If you used Minecraft Core, choose **Replace** in setup, open your existing game folders and sign in again. [Report a public bug](https://github.com/zXord/Minecraft-Core/issues/new?template=bug_report.yml) without sharing your account details or invite.
 
 Choose **Play Minecraft** to launch your own game, **Join a server** to use an invite or **Set up a server** to host. Open **App settings** for window size, tray behavior, logging and updates.
 
@@ -82,7 +82,7 @@ For indexed Modrinth JARs, Core can recognize existing dependencies and check fo
 
 ### Import game data from another folder
 
-Available in Core Launcher 26.12.3 for standalone games, invited clients and servers.
+Available since Core Launcher 26.12.3 for standalone games, invited clients and servers.
 
 1. Close the previous game or server. For a modpack, install the same release into a **separate** Core Launcher profile. Keep your old folder as the source.
 2. Check **Import data after setup** before installing. This keeps a new server stopped. If you join a host, sign in and finish syncing its required files first. You can switch profiles or restart Core while you wait. Core remembers the request for that profile until you dismiss it or finish the import.
@@ -128,7 +128,9 @@ If you turn direct downloads off, an older backup cannot turn them back on. A fu
 
 ### Profile folders
 
-If Minecraft reports that a cloud folder blocked a hard link during a world upgrade, stop the server and keep a full backup. Copy the complete server to a local folder outside cloud sync. Choose **Set up a server → Open existing server** and select that copy. Start only the copy. Check the world before inviting players again.
+**Upgrading a server in a synced folder?** Let sync finish and close any other copy of the world. Choose **Start server** as usual. On Windows, some sync providers block hard links to existing files. For supported Minecraft world upgrades, Core runs Minecraft’s own converter on a temporary local copy, verifies the result and saves the changes in the original folder. The server stays in place.
+
+Core checks the latest eligible pre-upgrade backup against your world. If it can’t reuse it, it creates a world backup under **Backups**. Keep enough free space for the backup and the temporary files. Leave Core open while it works. If the world changes during conversion, Core stops the upgrade. Let sync finish before retrying. Use **Repair** if Core can’t verify the installed server files.
 
 Open the Core Launcher menu and select **Add profile or server** to add another game. Each name suggests a new subfolder under `Clients` or `Servers`. A modpack starts with the pack’s name. Change the name to update the preview. **Change** selects another parent folder. **Default** restores the suggested parent. Core never merges a new game with an existing folder.
 
@@ -264,7 +266,7 @@ Installing an older launcher cannot undo changes made by a newer version of Mine
 
 The development build opens a separate profile in `%APPDATA%\Minecraft Core Rust Preview`. To try the portable build, extract the ZIP and open **minecraft-core.exe**. It keeps updates disabled. Close the installed launcher before testing a copy of an instance.
 
-Run from the repository root in a Windows x64 developer shell with Rust 1.93 or newer. Install the corresponding C compiler, linker and Windows resource compiler. For MSVC, run inside the Visual Studio developer shell with the Windows SDK. For GNU, put the matching x64 MinGW-w64 tools and `windres.exe` on PATH. Set `RC` to override the resource compiler. Use PowerShell 7 for the scripts.
+Run from the repository root in a Windows x64 developer shell with Rust 1.93 or newer. Windows builds also need a JDK 17 or newer. Put `javac` on PATH or set `JAVAC` to the compiler path. Players use the installed server runtime. Install the corresponding C compiler, linker and Windows resource compiler. For MSVC, run inside the Visual Studio developer shell with the Windows SDK. For GNU, put the matching x64 MinGW-w64 tools and `windres.exe` on PATH. Set `RC` to override the resource compiler. Use PowerShell 7 for the scripts.
 
 ```powershell
 cargo build --release --locked

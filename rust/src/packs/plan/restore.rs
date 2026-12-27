@@ -102,9 +102,12 @@ fn restore(
             backup::release_extraction(root, staging, job)?;
             let mut result = if let (Some(web), Some(rt)) = (web, runtime) {
                 let java = install::ensure_java(root, rt.java_major, web, job)?;
-                let result = batch.publish(job, true, |dir, lease| {
-                    health::validate(dir, &java, &rt, lease, running, job)
-                })?;
+                let result = batch.publish_prepared(
+                    job,
+                    true,
+                    |dir| health::prepare_world(dir, &java, &rt, job),
+                    |dir, lease| health::validate(dir, &java, &rt, lease, running, job),
+                )?;
                 install::finish_java(root, &java, job);
                 job.report(backup::FINISHING_RESTORE, 0, 0);
                 result

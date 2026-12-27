@@ -142,13 +142,17 @@ impl Desktop {
 // A failure carries the exact log record, even if newer events arrive.
 pub(super) type Notice = (String, Option<u64>, Instant);
 
-fn waiting(ctx: &Context, task: &Task) {
+fn waiting(ctx: &Context, task: &Task, background: bool) {
     let age = task.started.elapsed();
     ctx.request_repaint_after(Duration::from_millis(100));
-    if age < Duration::from_millis(500) && !super::data_import::operation(&task.label) {
+    if !background
+        && age < Duration::from_millis(500)
+        && !super::data_import::operation(&task.label)
+    {
         return;
     }
     let progress = task.job.progress();
+    let upgrading = progress.world_upgrade;
     let traffic = task.job.traffic();
     let source = transfer_summary(&task.job);
     let fraction = if progress.backup.is_none() && traffic.transferring() {
@@ -167,6 +171,8 @@ fn waiting(ctx: &Context, task: &Task) {
             Some(pct) => format!("{phase}  ·  {pct}%  ·  {detail}"),
             None => detail,
         }
+    } else if upgrading && let Some(pct) = progress.percent() {
+        format!("{}  ·  {pct}%", progress.label)
     } else if task.label == "Moving profile folder" && progress.total > 0 {
         format!(
             "{}   ·   {}%   ·   {} / {}",
@@ -192,7 +198,13 @@ fn waiting(ctx: &Context, task: &Task) {
     };
     let size = vec2(
         (ctx.content_rect().width() - 32.).min(500.),
-        if label.is_empty() { 63. } else { 87. },
+        if upgrading {
+            111.
+        } else if label.is_empty() {
+            63.
+        } else {
+            87.
+        },
     );
     egui::Area::new("task-progress".into())
         .order(egui::Order::Foreground)
@@ -208,7 +220,23 @@ fn waiting(ctx: &Context, task: &Task) {
             let r = Rect::from_min_size(ui.min_rect().min, size);
             surface(ui, r, 6, PANEL, Stroke::new(1_f32, BORDER));
             let t = at(r.left() + 14., r.top() + 12., r.width() - 122., 26.);
-            truncate(ui, t, &task.label, medium(15.), WHITE, Align::Min);
+            let title = if upgrading {
+                "Upgrading your world on a local copy"
+            } else {
+                &task.label
+            };
+            truncate(ui, t, title, medium(15.), WHITE, Align::Min);
+            if upgrading {
+                let note = at(t.left(), t.top() + 47., r.width() - 28., 22.);
+                truncate(
+                    ui,
+                    note,
+                    "Core saves a backup and keeps your server in the same folder.",
+                    regular(13.2),
+                    DIM,
+                    Align::Min,
+                );
+            }
             if !label.is_empty() {
                 truncate(
                     ui,
@@ -233,7 +261,8 @@ fn waiting(ctx: &Context, task: &Task) {
             } else {
                 "Cancel"
             };
-            if !finishing
+            if !background
+                && !finishing
                 && ActionStyle::Secondary.button(
                     ui,
                     at(r.right() - 106., r.top() + 12., 94., 31.),
@@ -309,8 +338,24 @@ impl Desktop {
             {
                 ctx.request_repaint_after(Duration::from_millis(100));
             } else {
-                waiting(ctx, task);
+                waiting(ctx, task, false);
             }
+        } else if let Some(job) = self
+            .worker
+            .as_ref()
+            .and_then(|worker| worker.upgrading_world())
+        {
+            // The background scheduler reuses its job across servers. Never
+            // attach a foreground Cancel button to its shared shutdown token.
+            waiting(
+                ctx,
+                &Task {
+                    label: "Starting Minecraft".into(),
+                    started: Instant::now(),
+                    job,
+                },
+                true,
+            );
         }
     }
     /// Reserve the strip before laying out the scrollable pane. A notification

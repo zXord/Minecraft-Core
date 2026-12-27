@@ -300,6 +300,11 @@ impl Selection {
             .map(|(_, item)| item.path.as_str())
     }
 
+    #[cfg(windows)]
+    pub(crate) fn expanded_bytes(&self) -> u64 {
+        self.selected.iter().map(|(_, item)| item.size).sum()
+    }
+
     pub(crate) fn extract<'a>(
         self,
         out: &Root,

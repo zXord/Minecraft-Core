@@ -225,7 +225,7 @@ impl Trace {
             ),
             CloudLinks => (
                 "The cloud sync folder blocked a hard link Minecraft needs.".into(),
-                "Keep a backup. Open a copy of the server outside the synced folder and retry there.",
+                "Let sync finish, then repair the server files and retry. Core uses a local copy for supported world upgrades.",
             ),
             Storage => (
                 "The server ran out of disk space.".into(),

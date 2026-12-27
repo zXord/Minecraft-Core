@@ -5,9 +5,12 @@ use flate2::read::GzDecoder;
 use serde::Deserialize;
 use std::{io::Read, path::Path};
 
+#[cfg(feature = "desktop")]
 pub(crate) const MCREGION: i32 = 19132;
+#[cfg(feature = "desktop")]
 pub(crate) const BRIDGE: [u32; 3] = [1, 6, 4];
 
+#[cfg(feature = "desktop")]
 pub(crate) fn release(text: &str) -> Option<[u32; 3]> {
     let mut parts = text.split('.');
     let mut number = [0; 3];
@@ -26,11 +29,17 @@ struct Level {
 
 #[derive(Deserialize)]
 pub(crate) struct Header {
+    #[cfg(windows)]
+    #[serde(rename = "DataVersion")]
+    pub(crate) data_version: Option<i32>,
+    #[cfg(feature = "desktop")]
     pub(crate) version: Option<i32>,
+    #[cfg(feature = "desktop")]
     #[serde(rename = "Version")]
     pub(crate) game: Option<Game>,
 }
 
+#[cfg(feature = "desktop")]
 #[derive(Deserialize)]
 pub(crate) struct Game {
     #[serde(rename = "Name")]

@@ -23,6 +23,12 @@ pub(super) struct Worker {
     handle: Option<JoinHandle<()>>,
 }
 impl Worker {
+    pub(super) fn upgrading_world(&self) -> Option<Job> {
+        self.cancel
+            .progress()
+            .world_upgrade
+            .then(|| self.cancel.clone())
+    }
     pub fn stop(&self) {
         self.cancel.cancel();
         let _ = self.stop.send(());

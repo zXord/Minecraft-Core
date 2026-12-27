@@ -19,12 +19,34 @@ fn main() {
             "An alpha cannot use the distribution channel"
         );
     }
-    if env::var_os("CARGO_FEATURE_DESKTOP").is_none()
-        || env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
-    {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    // Players only need the JRE already used by their server. The small
+    // adapter is built from source, with no Minecraft libraries at build time.
+    let bridge = "src/world_upgrade/CoreWorldUpgrade.java";
+    println!("cargo:rerun-if-changed={bridge}");
+    println!("cargo:rerun-if-env-changed=JAVAC");
+    let compiler = env::var_os("JAVAC").unwrap_or_else(|| "javac".into());
+    let compiled = Command::new(compiler)
+        .args([
+            "-proc:none",
+            "-g:none",
+            "--release",
+            "17",
+            "-encoding",
+            "UTF-8",
+            "-d",
+        ])
+        .arg(&output)
+        .arg(bridge)
+        .status()
+        .expect("Install a JDK 17 or newer to build the world upgrade adapter");
+    assert!(compiled.success(), "Failed to compile {bridge}");
+    if env::var_os("CARGO_FEATURE_DESKTOP").is_none() {
+        return;
+    }
     let file = output.join("application.rc");
     let version = env!("CARGO_PKG_VERSION");
     let numbers = format!(

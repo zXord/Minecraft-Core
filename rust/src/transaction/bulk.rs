@@ -365,7 +365,7 @@ impl Batch {
     /// Stage recovery copies and new files before touching any destination.
     /// Existing files remain subject to the normal journal's before and after
     /// checks, including the old contents of a world being replaced.
-    #[cfg(feature = "desktop")]
+    #[cfg(any(feature = "desktop", windows))]
     pub(crate) fn import_files(
         &mut self,
         additions: &[(&str, Addition<'_>)],

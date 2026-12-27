@@ -145,6 +145,17 @@ fn endpoint(props: &Properties, port: u16) -> Result<SocketAddr> {
     };
     Ok(SocketAddr::new(ip, port))
 }
+pub(super) fn prepare_world(
+    _root: &Root,
+    _java: &Path,
+    _runtime: &Runtime,
+    _job: &Job,
+) -> Result<()> {
+    #[cfg(windows)]
+    crate::world_upgrade::before_publication(_root, &_runtime.minecraft_version, _java, _job)?;
+    Ok(())
+}
+
 fn checked_settings(root: &Root, runtime: &Runtime, job: &Job) -> Result<Server> {
     job.check()?;
     let settings = Server::load(root)?;

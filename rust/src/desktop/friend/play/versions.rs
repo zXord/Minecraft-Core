@@ -221,8 +221,8 @@ impl Desktop {
                     line(ui, "An older version replaces Core Launcher on this PC. Your servers, clients and settings stay in place.", DIM);
                 }
                 let (style, icon, label) = if can_install {
-                    if self.running() {
-                        line(ui, "Stop Minecraft and any running servers before installing.", WARN);
+                    if let Some(text) = self.install_activity() {
+                        line(ui, text, DIM);
                     }
                     (ActionStyle::Primary, Icon::Download, format!("Install Core Launcher {display}"))
                 } else if error.is_some() {
@@ -236,7 +236,7 @@ impl Desktop {
                 let r = row(ui, 44.);
                 let w = (width(ui, &label, bold(16.)) + 70.).min(r.width());
                 let button = at(r.left(), r.top(), w, r.height());
-                if style.button(ui, button, Some(icon), &label, enabled && (!can_install || !self.running()), 16.) {
+                if style.button(ui, button, Some(icon), &label, enabled, 16.) {
                     install = staged;
                     download = !can_install;
                 }

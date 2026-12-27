@@ -87,6 +87,11 @@ impl Sources {
         self.items.len()
     }
 
+    #[cfg(windows)]
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.bytes
+    }
+
     pub(crate) fn track_saved_bytes(&mut self) {
         for item in &mut self.items {
             item.saved = Some(Box::default());

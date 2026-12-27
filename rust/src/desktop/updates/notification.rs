@@ -30,7 +30,6 @@ impl Desktop {
         let version = release.version();
         let downloading = self.downloading_update();
         let ready = self.updates.ready;
-        let running = self.running();
         let advice = self.update_guidance(&version);
         let extra = if advice.is_some() { 48. } else { 0. };
         let manual = advice.as_ref().is_some_and(|v| v.confirm);
@@ -99,18 +98,10 @@ impl Desktop {
                     self.download_progress(ui, at(a.left(), a.top() + 96. + extra, a.width(), 68.));
                 }
                 if ready {
-                    let tip = if running {
-                        "Stop Minecraft before installing."
-                    } else {
-                        "Core Launcher will restart to finish installing."
-                    };
-                    left(
-                        ui,
-                        a.min + vec2(0., 116. + extra),
-                        tip,
-                        regular(15.),
-                        if running { WARN } else { DIM },
-                    );
+                    let tip = self
+                        .install_activity()
+                        .unwrap_or("Core Launcher will restart to finish installing.");
+                    left(ui, a.min + vec2(0., 116. + extra), tip, regular(15.), DIM);
                 } else if !manual {
                     let y = a.bottom() - if downloading { 14. } else { 82. };
                     check(
@@ -129,7 +120,7 @@ impl Desktop {
                 let ignore = at(a.left(), primary.top(), 110., 44.);
                 let later = at(ignore.right() + 12., primary.top(), 149., 44.);
                 if ready {
-                    if pack_button(ui, primary, "Install & restart", true, !running) {
+                    if pack_button(ui, primary, "Install & restart", true, !self.busy()) {
                         self.confirm_install(release.clone());
                     }
                 } else if pack_button(ui, primary, "Download update", true, true) {
@@ -276,7 +267,7 @@ impl Desktop {
                     button,
                     if ready { "Install now" } else { "View details" },
                     ready,
-                    !ready || !self.running(),
+                    !self.busy(),
                 ) {
                     self.updates.toast = None;
                     if ready {
