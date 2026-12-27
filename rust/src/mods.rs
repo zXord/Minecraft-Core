@@ -1291,53 +1291,74 @@ pub fn issues_with_libraries(
     loader: &str,
     libraries: &LoaderLibraries,
 ) -> Vec<String> {
-    use bundles::Provided;
     let mut result = Vec::new();
+    visit_issues(items, loader, libraries, |_, text| result.push(text));
+    result
+}
+
+/// Keep inventory indices through the scan. Display names can overlap or
+/// repeat, and the library can group two distinct installations into one row.
+pub(crate) fn visit_issues(
+    items: &[Item],
+    loader: &str,
+    libraries: &LoaderLibraries,
+    mut warn: impl FnMut(usize, String),
+) {
+    use bundles::Provided;
     let mut ids = std::collections::HashSet::new();
-    let mut direct = std::collections::HashSet::new();
-    for item in items
+    let mut direct = std::collections::HashMap::new();
+    let active = items
         .iter()
-        .filter(|item| item.enabled && item.location != Location::Unassigned)
-    {
+        .enumerate()
+        .filter(|(_, item)| item.enabled && item.location != Location::Unassigned);
+    for (_, item) in active.clone() {
         ids.extend(item.info.ids().map(|id| (item.location, id)));
-        if !item.info.id.is_empty() && !direct.insert((item.location, &item.info.id)) {
-            result.push(format!("{} appears more than once", item.info.id));
+        if !item.info.id.is_empty() {
+            *direct
+                .entry((item.location, &item.info.id))
+                .or_insert(0usize) += 1;
         }
     }
-    for item in items
-        .iter()
-        .filter(|item| item.enabled && item.location != Location::Unassigned)
-    {
+    for (index, item) in active {
+        if direct
+            .get(&(item.location, &item.info.id))
+            .is_some_and(|&n| n > 1)
+        {
+            warn(index, format!("{} appears more than once", item.info.id));
+        }
         let actual = item.info.loader.as_str();
         if !loader.is_empty()
             && !actual.is_empty()
             && loader != actual
             && !(loader == "quilt" && actual == "fabric")
         {
-            result.push(format!(
-                "{} is for {actual}. This instance uses {loader}.",
-                item.file
-            ));
+            warn(
+                index,
+                format!(
+                    "{} is for {actual}. This instance uses {loader}.",
+                    item.file
+                ),
+            );
         }
         for required in &item.info.required {
             if ids.contains(&(item.location, required)) {
                 continue;
             }
-            match libraries.provides(item, required) {
-                Provided::Satisfied => {}
-                Provided::Absent => result.push(format!("{} needs {required}", item.name)),
-                Provided::Mismatch(message) => result.push(format!(
+            let text = match libraries.provides(item, required) {
+                Provided::Satisfied => continue,
+                Provided::Absent => format!("{} needs {required}", item.name),
+                Provided::Mismatch(message) => format!(
                     "{} needs a different version of {required}. {message}",
                     item.name
-                )),
-                Provided::Unknown => result.push(format!(
+                ),
+                Provided::Unknown => format!(
                     "{} needs {required}. Could not verify the version included in Fabric Loader.",
                     item.name
-                )),
-            }
+                ),
+            };
+            warn(index, text);
         }
     }
-    result
 }
 
 #[derive(Clone)]

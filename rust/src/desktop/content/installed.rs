@@ -939,22 +939,11 @@ impl Desktop {
                                 event = Some(RowAction::Match(item.clone()));
                             }
                         }
-                        if mods {
-                            let bad = self
-                                .content
-                                .data
-                                .issues
-                                .iter()
-                                .filter(|s| s.contains(&item.name))
-                                .collect::<Vec<_>>();
-                            if !bad.is_empty() {
-                                let area = cell(r, 3);
-                                glyph(ui, area.center(), Icon::TriangleAlert, 18., WARN);
-                                hit_id(ui, id.with("issue"), area, "Compatibility warning", true)
-                                    .on_hover_text(
-                                        bad.into_iter().cloned().collect::<Vec<_>>().join("\n"),
-                                    );
-                            }
+                        if mods && let Some(warning) = self.content.data.row_warnings.get(&entry.index) {
+                            let area = cell(r, 3);
+                            glyph(ui, area.center(), Icon::TriangleAlert, 18., WARN);
+                            hit_id(ui, id.with("issue"), area, "Compatibility warning", true)
+                                .on_hover_text(warning);
                         }
                         let status = cell(r, 5).shrink2(vec2(6., 0.));
                         if let Some((source, release)) = self

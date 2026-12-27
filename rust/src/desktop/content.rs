@@ -58,7 +58,7 @@ struct Listing {
     show_unmatched: bool,
     // A newly read inventory replaces the whole listing, including the index.
     index: std::sync::OnceLock<installed::Index>,
-    issues: Vec<String>,
+    row_warnings: BTreeMap<usize, String>,
     libraries: mods::LoaderLibraries,
     required: BTreeMap<String, bool>,
     coverage: super::packs::coverage::Coverage,
@@ -90,12 +90,82 @@ impl Listing {
     }
 
     fn recheck_dependencies(&mut self) {
-        self.issues = mods::issues_with_libraries(
+        let mut by_file = BTreeMap::<usize, Vec<String>>::new();
+        mods::visit_issues(
             &self.items,
             self.rt.as_ref().map_or("", |r| r.loader_family.as_str()),
             &self.libraries,
+            |i, text| by_file.entry(i).or_default().push(text),
         );
+        self.row_warnings.clear();
+        if by_file.is_empty() {
+            return;
+        }
+        // Match the real members of each row once, before rendering. Identical
+        // client and server warnings should appear just once in the tooltip.
+        self.row_warnings = self
+            .index()
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let warnings = row
+                    .members
+                    .iter()
+                    .filter_map(|i| by_file.remove(i))
+                    .flatten()
+                    .collect::<BTreeSet<_>>();
+                (!warnings.is_empty()).then(|| {
+                    (
+                        row.index,
+                        warnings.into_iter().collect::<Vec<_>>().join("\n"),
+                    )
+                })
+            })
+            .collect();
     }
+}
+
+#[test]
+fn library_warnings_belong_to_exact_files_and_merge_shared_reasons() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = Root::open(temp.path())?;
+    mods::fixtures::seed(&root, "example.jar", "")?;
+    let mut listing = Listing::local(&root, Kind::Server, Location::Mods, &Job::default())?;
+    let mut item = listing.items[0].clone();
+    item.name = "Example Plus".into();
+    item.info.required = vec!["utility".into()];
+    let mut shared = item.clone();
+    shared.location = Location::Shared;
+    let mut similar = item.clone();
+    similar.file = "sample.jar".into();
+    similar.name = "Example".into();
+    similar.info.required.clear();
+    let mut disabled = item.clone();
+    disabled.enabled = false;
+    listing.items = vec![similar, item, disabled, shared];
+    listing.recheck_dependencies();
+    assert_eq!(
+        listing.row_warnings,
+        BTreeMap::from([(1, "Example Plus needs utility".into())])
+    );
+
+    listing.items[0].info.id = "utility".into();
+    listing.recheck_dependencies();
+    assert_eq!(
+        listing.row_warnings.len(),
+        1,
+        "the client still needs the file"
+    );
+    listing.items[3].info.required.clear();
+    listing.recheck_dependencies();
+    assert!(listing.row_warnings.is_empty());
+    listing.items[1].info.id = "utility".into();
+    listing.recheck_dependencies();
+    assert_eq!(
+        listing.row_warnings.keys().copied().collect::<Vec<_>>(),
+        [0, 1]
+    );
+    Ok(())
 }
 
 struct InstallReview {
