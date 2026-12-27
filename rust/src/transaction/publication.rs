@@ -294,12 +294,17 @@ fn clean_publication(stage: &Root, plan: &Publication) -> Result<bool> {
     let next = Root::open(&stage.child("next")?)?;
     for entry in fs::read_dir(next.path())? {
         let entry = entry?;
-        let meta = fs::symlink_metadata(entry.path())?;
-        if entry.file_name() != ".minecraft-core-runtime.lock"
-            || !meta.is_file()
-            || linked(&meta)
-            || meta.len() != 0
-        {
+        // A completed world conversion leaves its writer and backup locks
+        // alongside the private launcher's runtime lock. Only these empty,
+        // regular files may be discarded with the verified prior tree.
+        let name = entry.file_name();
+        let Some(name @ (LOCK | ".minecraft-core-runtime.lock" | ".minecraft-core-backup.lock")) =
+            name.to_str()
+        else {
+            return Ok(false);
+        };
+        let meta = fs::symlink_metadata(next.child(name)?)?;
+        if !meta.is_file() || linked(&meta) || meta.len() != 0 {
             return Ok(false);
         }
     }

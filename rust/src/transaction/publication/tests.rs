@@ -271,3 +271,48 @@ fn failed_preparation_never_boots_or_replaces_the_live_directory() -> anyhow::Re
     assert!(!crate::transaction::needs_recovery(&root)?);
     Ok(())
 }
+
+#[test]
+fn successful_world_preparation_reclaims_only_known_empty_locks() -> Result<()> {
+    for extra in [None, Some(LOCK), Some(".minecraft-core-unknown.lock")] {
+        let tmp = tempfile::tempdir()?;
+        let root = Root::open(tmp.path())?;
+        let level = root.dir("world")?.child("level.dat")?;
+        fs::write(&level, b"original")?;
+        let mut update = Batch::start(&root)?;
+        update.put("pack.txt", b"new")?;
+        let job = Job::default();
+        update.publish_prepared(
+            &job,
+            false,
+            |next| {
+                let _backup = next.guard(".minecraft-core-backup.lock")?;
+                let mut conversion = Batch::start(next)?;
+                conversion.put("world/level.dat", b"converted")?;
+                conversion.commit(&job)?;
+                if let Some(path) = extra {
+                    let data = if path == LOCK { "preserve me" } else { "" };
+                    fs::write(next.child(path)?, data)?;
+                }
+                Ok(())
+            },
+            |_, lease| {
+                assert!(lease.is_some());
+                Ok(())
+            },
+        )?;
+        assert_eq!(fs::read(&level)?, b"converted");
+        let backups = root.child("backups")?;
+        if let Some(path) = extra {
+            let retained = fs::read_dir(backups)?.next().unwrap()?.path();
+            assert!(retained.join("next").join(path).is_file());
+            assert_eq!(
+                fs::read(retained.join("prior/world/level.dat"))?,
+                b"original"
+            );
+        } else {
+            assert!(!backups.exists(), "Redundant copy of the previous server");
+        }
+    }
+    Ok(())
+}
