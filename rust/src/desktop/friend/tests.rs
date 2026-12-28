@@ -85,6 +85,82 @@ fn local_file_failures_keep_their_remedy_and_never_suggest_a_different_download(
 }
 
 #[test]
+fn two_server_downloads_reach_play_with_one_private_timing_summary() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = Root::open(dir.path())?;
+    let game = base.dir("host")?;
+    let config = base.dir("config")?;
+    let client = base.dir("client")?;
+    Server {
+        version: Some("1.21.1".into()),
+        loader: Some("fabric".into()),
+        loader_version: Some("0.16.10".into()),
+        allow_server_downloads: true,
+        ..Default::default()
+    }
+    .save(&game)?;
+    let shared = game.dir("client/mods")?;
+    let files = [
+        ("first-file.jar", 2_085_418),
+        ("second-file.jar", 2_183_651),
+    ];
+    for (name, size) in files {
+        std::fs::write(shared.child(name)?, vec![42u8; size])?;
+    }
+    let host = Management::start(&base.dir("keys")?, &game, "qa", "127.0.0.1:0".parse()?)?;
+    let item = Instance::new(Kind::Client, "Guest", client.path())?;
+    Session::register(&host.invite("127.0.0.1")?, &item.id, &item.name)?.save(&client)?;
+    crate::auth::test_account().save(&config, &item.id)?;
+    Profile::open(config.path())?.edit(|p| p.register(item))?;
+    let mut app = Desktop::open(config.path(), &Context::default())?;
+    settle(&mut app, |a| !a.busy());
+    assert_eq!(app.friend.changes.missing.len(), 2);
+    app.logs.write_in_background();
+    app.apply_reviewed_mods(Source::Server, true)?;
+    assert!(app.busy());
+    settle(&mut app, |a| !a.busy());
+    assert_eq!(app.friend.changes.count(), 0);
+    app.logs.drain_writer();
+    assert!(!app.logs.unsaved());
+    assert!(crate::diagnostics::Log::open(&config)?.entries() == app.logs.entries());
+    for (name, size) in files {
+        assert!(std::fs::read(client.child(&format!("mods/{name}"))?)? == vec![42u8; size]);
+    }
+    let summaries = app
+        .logs
+        .entries()
+        .iter()
+        .filter_map(|entry| entry.details.data.as_ref())
+        .filter(|data| data["operation"] == "Downloading Mods")
+        .collect::<Vec<_>>();
+    assert_eq!(summaries.len(), 1);
+    let facts = summaries[0];
+    assert_eq!(facts["outcome"], "completed");
+    assert!(facts["receivedBytes"].as_u64().unwrap() >= 4_269_069);
+    for key in [
+        "hostListingMs",
+        "clientReviewMs",
+        "longestServerResponseMs",
+        "longestServerReadMs",
+        "longestFileWriteMs",
+        "longestFileCheckMs",
+        "sharedCommitMs",
+        "refreshClientMs",
+        "beforeWorkerMs",
+        "workerMs",
+        "afterWorkerMs",
+    ] {
+        assert!(facts[key].is_u64(), "Missing {key}");
+    }
+    let summary = facts.to_string();
+    for private in [".jar", "127.0.0.1", "Guest", "https://"] {
+        assert!(!summary.contains(private));
+    }
+    println!("PLAY {summary}");
+    Ok(())
+}
+
+#[test]
 fn a_stale_session_reconnects_silently_on_play_and_waits_on_settings_or_when_hidden() -> Result<()>
 {
     let dir = tempfile::tempdir()?;

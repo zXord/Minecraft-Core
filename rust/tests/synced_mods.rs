@@ -310,6 +310,68 @@ fn local_repair_is_scoped_and_checks_both_files_and_the_previous_receipt() -> Re
 }
 
 #[test]
+fn a_recovered_player_jar_that_returns_requires_fresh_proof_and_a_review() -> Result<()> {
+    use minecraft_core::management::repair_copies;
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let server = base.dir("server")?;
+    let player = base.dir("player")?;
+    let job = Job::default();
+    offer(&server, "current.jar", "widget", "project")?;
+    let (_svc, session) = host(&base, &server)?;
+    session.sync(&player, &[], &job)?;
+    old(&player, "earlier.jar", "widget", "project")?;
+    expected(&player, &["earlier.jar"])?;
+    let info = session.info()?;
+    let rows = offered_mods(&info)?;
+    let check = || changes(&player, "mods", rows, &[], &job);
+    let old = player.child("mods/earlier.jar")?;
+    let receipt = player.child("minecraft-core-manifests/earlier.jar.json")?;
+    let payload = fs::read(&old)?;
+    let archive = player.child(&format!(
+        "minecraft-core-state/replaced-mods/{}/earlier.jar",
+        sha256(&old)?
+    ))?;
+    let ledger = player.child(".minecraft-core-synced-mods.json")?;
+    let before = fs::read(&ledger)?;
+    assert_eq!(repair_copies(&player, &check()?, &job)?, 1);
+    assert!(check()?.ready());
+    // The original manifest stays in recovery. Only the obsolete JAR returned.
+    fs::write(&old, &payload)?;
+    let review = check()?;
+    assert_eq!(review.repairs(), 1);
+    assert_eq!(review.count(), 1);
+    assert!(old.is_file());
+    assert_eq!(session.sync(&player, &[], &job)?, 0);
+    assert!(old.is_file(), "Do not touch an unreviewed local file");
+    write_json(&receipt, &json!({"source":"manual"}))?;
+    assert!(check()?.ready());
+    assert!(repair_copies(&player, &review, &job).is_err());
+    fs::remove_file(&receipt)?;
+    fs::write(&archive, b"different")?;
+    assert!(check()?.ready());
+    assert!(repair_copies(&player, &review, &job).is_err());
+    fs::write(&archive, &payload)?;
+    jar(&player, "earlier.jar", "widget", "personal")?;
+    assert!(check()?.ready());
+    assert!(repair_copies(&player, &review, &job).is_err());
+    fs::write(&old, &payload)?;
+    assert_eq!(
+        session.sync_reviewed(&player, rows, &check()?, None, &job)?,
+        0
+    );
+    assert!(!old.exists());
+    assert_eq!(fs::read(&archive)?, payload);
+    assert_eq!(fs::read(&ledger)?, before);
+    assert!(check()?.ready());
+    fs::write(&old, &payload)?;
+    assert_eq!(repair_copies(&player, &check()?, &job)?, 1);
+    assert!(!old.exists());
+    assert!(check()?.ready());
+    Ok(())
+}
+
+#[test]
 fn verified_import_is_protected_from_personal_edits_even_with_a_stale_row() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let player = Root::open(tmp.path())?;
@@ -398,6 +460,66 @@ fn unselected_optional_import_never_asks_for_an_impossible_keep_action() -> Resu
     session.sync_reviewed(&player, rows, &diff, None, &job)?;
     assert!(changes(&player, "mods", rows, &[], &job)?.ready());
     assert!(player.child("mods/Extra.jar")?.is_file());
+    Ok(())
+}
+
+#[test]
+fn older_hosts_cannot_push_two_releases_of_one_mod_to_play_or_content() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let base = Root::open(tmp.path())?;
+    let player = base.dir("player")?;
+    let server = base.dir("server")?;
+    let job = Job::default();
+    offer(&server, "current.jar", "widget", "one")?;
+    let shared = server.dir("client")?;
+    jar(&shared, "returned.jar", "widget", "1.0")?;
+    write_json(
+        &shared.child("minecraft-core-manifests/returned.jar.json")?,
+        &json!({"projectId":"one","versionId":"v1","sha256":sha256(&shared.child("mods/returned.jar")?)?}),
+    )?;
+    let (_service, session) = host(&base, &server)?;
+    let info = session.info()?;
+    let rows = offered_mods(&info)?;
+    let check = changes(&player, "mods", rows, &[], &job).unwrap_err();
+    assert!(check.to_string().contains("widget") && check.to_string().contains("host"));
+    assert!(session.sync(&player, &[], &job).is_err());
+    assert!(
+        session
+            .apply_shared(
+                &player,
+                SharedRequest {
+                    kind: "mods",
+                    action: SharedAction::Download,
+                    names: &["current.jar".into()],
+                    offered: rows
+                },
+                None,
+                &job
+            )
+            .is_err()
+    );
+    assert!(!player.child("mods/current.jar")?.exists());
+    assert!(!player.child("mods/returned.jar")?.exists());
+    assert!(!player.child(".minecraft-core-synced-mods.json")?.exists());
+    // An unselected alternative should not interfere with the required file.
+    let mut optional = rows.to_vec();
+    optional[0]["required"] = json!(false);
+    assert_eq!(
+        changes(&player, "mods", &optional, &[], &job)?
+            .missing
+            .len(),
+        1
+    );
+    assert!(
+        changes(
+            &player,
+            "mods",
+            &optional,
+            &[optional[0]["fileName"].as_str().unwrap().into()],
+            &job
+        )
+        .is_err()
+    );
     Ok(())
 }
 

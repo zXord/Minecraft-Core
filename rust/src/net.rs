@@ -153,15 +153,18 @@ impl Artifact {
         } else {
             MAX_ARTIFACT
         };
-        let mut buf = vec![0; 128 * 1024];
+        let limit = self.size.unwrap_or(max_size).min(max_size);
+        // Allow one byte beyond the declared length to detect an oversized
+        // response, even for a zero-byte file or an exact block boundary.
+        let mut buf = vec![0; (limit + 1).min(128 << 10) as usize];
         loop {
-            job.check()?;
-            let used = source.read(&mut buf)?;
+            let count = (limit - size + 1).min(buf.len() as u64) as usize;
+            let used = transfer::read_block(&mut source, &mut buf[..count], job)?;
             if used == 0 {
                 break;
             }
             size += used as u64;
-            if size > self.size.unwrap_or(max_size).min(max_size) {
+            if size > limit {
                 return Ok(false);
             }
             let bytes = &buf[..used];
@@ -175,6 +178,9 @@ impl Artifact {
                 h.update(bytes);
             }
             out.write_all(bytes)?;
+            if used < count {
+                break;
+            }
         }
         job.check()?;
         if self.size.is_some_and(|expect| size != expect) {

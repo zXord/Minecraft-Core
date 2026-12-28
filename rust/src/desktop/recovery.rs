@@ -3,6 +3,79 @@
 use super::*;
 use crate::transaction;
 
+/// Keep the post-operation journal check on the worker when reviewing
+/// content and downloading from Play. A changed destination, error or
+/// pending journal still takes the full recovery path on the desktop.
+#[derive(Default)]
+pub(super) struct Checked(Option<Instance>);
+
+impl Checked {
+    pub(super) fn current(app: &Desktop) -> Option<&Instance> {
+        app.instance.as_ref().filter(|item| {
+            matches!(app.page, Page::Mods | Page::Play) && !item.blocked && app.recovery.is_none()
+        })
+    }
+    pub(super) fn inspect(target: Option<Instance>, job: &Job) -> Self {
+        let Some(item) = target.filter(|_| job.check().is_ok()) else {
+            return Self::default();
+        };
+        let start = Instant::now();
+        let result = item
+            .root()
+            .and_then(|root| transaction::needs_recovery(&root));
+        let ms = start.elapsed().as_millis();
+        if ms >= 100 {
+            job.annotate(serde_json::json!({"recoveryCheckMs": ms}));
+        }
+        Self(matches!(result, Ok(false)).then_some(item))
+    }
+    pub(super) fn covers(&self, app: &Desktop) -> bool {
+        self.0
+            .as_ref()
+            .zip(Self::current(app))
+            .is_some_and(|(then, now)| {
+                then.id == now.id
+                    && then.kind == now.kind
+                    && then.path == now.path
+                    && then.extra == now.extra
+            })
+    }
+}
+
+#[test]
+fn clean_content_checks_travel_with_the_completed_worker_and_never_cross_folders() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = Root::open(tmp.path())?;
+    let mut app = Desktop::open(root.dir("profile")?.path(), &Context::default())?;
+    app.page = Page::Mods;
+    let folder = root.dir("host")?;
+    app.instance = Some(Instance::new(Kind::Server, "example", folder.path())?);
+    let check = |app: &mut Desktop| -> Result<Checked> {
+        app.run("Reading installed content", |_, _| Ok(()), |_, _| Ok(()));
+        let Event::Completed(_, _, done) = app
+            .receiver
+            .recv_timeout(std::time::Duration::from_secs(8))?
+        else {
+            anyhow::bail!("Missing completed job");
+        };
+        app.task = None;
+        done?(app)
+    };
+    let clean = check(&mut app)?;
+    assert!(clean.covers(&app));
+    app.page = Page::ClientSetup;
+    assert!(!clean.covers(&app));
+    app.page = Page::Play;
+    app.instance.as_mut().unwrap().path = root.dir("other")?.path().into();
+    assert!(!clean.covers(&app));
+    app.instance.as_mut().unwrap().path = folder.path().into();
+    folder.dir(".minecraft-core-transaction")?;
+    assert!(!check(&mut app)?.covers(&app));
+    app.check_interrupted();
+    assert!(app.recovery.is_some());
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(super) struct Pending {
     pub root: Root,

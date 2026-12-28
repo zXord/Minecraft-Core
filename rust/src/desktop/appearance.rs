@@ -956,20 +956,60 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
                 .extra
                 .insert("inviteSecret".into(), "dpapi:1:test".into());
         }
-        "mods-updates" | "mods-update-note" | "mods-current" | "mods-unlinked"
-        | "mods-empty-updates" | "mods-watch-empty" | "mods-watchlist" | "mods-watch-options"
-        | "mods-watch-add" | "mods-import" | "mods-install" | "mods-dependencies"
-        | "mods-conflict" | "mods-incompatible" | "mods-replace" | "mods-filtered" | "mods"
-        | "client-mods" | "mods-connected" | "manual-mods" | "manual-packs" | "manual-versions"
-        | "client-list" | "client-missing" | "client-mixed" | "client-packs-list"
-        | "client-shaders" | "client-resources" | "client-find" | "mods-issues"
-        | "mods-one-issue" | "mods-valid" | "mods-installed" | "mods-selected"
-        | "mods-collapsed" | "mods-managed" | "shaders" | "resourcepacks" | "mods-find"
-        | "shaders-find" | "resourcepacks-find" | "manual-match" | "manual-pending"
-        | "manual-select" | "manual-confirm" | "manual-none" | "auto-match" | "mods-results"
-        | "mods-versions" | "mods-groups" | "mods-searching" | "mods-rate-limit" => {
-            app.fixture_mods(name)?
-        }
+        "mods-updates"
+        | "mods-update-note"
+        | "mods-current"
+        | "mods-unlinked"
+        | "mods-empty-updates"
+        | "mods-watch-empty"
+        | "mods-watchlist"
+        | "mods-watch-options"
+        | "mods-watch-add"
+        | "mods-import"
+        | "mods-install"
+        | "mods-dependencies"
+        | "mods-conflict"
+        | "mods-incompatible"
+        | "mods-replace"
+        | "mods-filtered"
+        | "mods"
+        | "mods-duplicates"
+        | "mods-duplicates-confirm"
+        | "client-mods"
+        | "mods-connected"
+        | "manual-mods"
+        | "manual-packs"
+        | "manual-versions"
+        | "client-list"
+        | "client-missing"
+        | "client-mixed"
+        | "client-packs-list"
+        | "client-shaders"
+        | "client-resources"
+        | "client-find"
+        | "mods-issues"
+        | "mods-one-issue"
+        | "mods-valid"
+        | "mods-installed"
+        | "mods-selected"
+        | "mods-collapsed"
+        | "mods-managed"
+        | "shaders"
+        | "resourcepacks"
+        | "mods-find"
+        | "shaders-find"
+        | "resourcepacks-find"
+        | "manual-match"
+        | "manual-pending"
+        | "manual-select"
+        | "manual-confirm"
+        | "manual-none"
+        | "auto-match"
+        | "mods-results"
+        | "mods-versions"
+        | "mods-groups"
+        | "mods-searching"
+        | "mods-rate-limit" => app.fixture_mods(name)?,
         "pack-verification" | "pack-observed" | "pack-differences" => {
             app.fixture_observation(name)?
         }
@@ -1330,7 +1370,12 @@ fn frame(name: &str, width: usize, height: usize) -> Result<Capture> {
         // The failure toast lasts five seconds. Use the simulated frame
         // clock even when drawing the previous frame took several seconds.
         if name.starts_with("transfer") {
-            app.set_fixture_download_age(Duration::from_secs_f64(frame_time));
+            let pause = if name == "transfers-slow" {
+                Duration::from_secs(3)
+            } else {
+                Duration::ZERO
+            };
+            app.set_fixture_download_age(Duration::from_secs_f64(frame_time), pause);
         }
         let input = egui::RawInput {
             events,

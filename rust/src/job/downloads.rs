@@ -35,13 +35,15 @@ pub(crate) struct Entry {
     pub origin: Origin,
     pub stage: Stage,
     pub bytes: u64,
+    pub(super) writing: bool,
     #[cfg(any(feature = "desktop", test))]
     pub size: Option<u64>,
     pub speed: u64,
     pub attempt: u8,
     #[cfg(any(feature = "desktop", test))]
     pub position: usize,
-    last: Instant,
+    sampled_at: Instant,
+    last_progress: Instant,
     measured: u64,
 }
 
@@ -49,6 +51,7 @@ impl Entry {
     fn new(name: &str, origin: Origin, size: Option<u64>, position: usize) -> Self {
         #[cfg(not(any(feature = "desktop", test)))]
         let _ = (name, size, position);
+        let now = Instant::now();
         Self {
             #[cfg(any(feature = "desktop", test))]
             name: name.into(),
@@ -59,31 +62,59 @@ impl Entry {
             origin,
             stage: Stage::Queued,
             bytes: 0,
+            writing: false,
             attempt: 1,
             speed: 0,
-            last: Instant::now(),
+            sampled_at: now,
+            last_progress: now,
             measured: 0,
         }
     }
     fn start(&mut self, attempt: u8) {
         self.attempt = attempt;
         self.stage = Stage::Downloading;
-        self.last = Instant::now();
+        self.sampled_at = Instant::now();
+        self.last_progress = self.sampled_at;
         self.measured = 0;
         self.bytes = 0;
+        self.writing = false;
         self.speed = 0;
     }
     fn received(&mut self, n: usize) {
-        if self.stage != Stage::Downloading {
+        if self.stage != Stage::Downloading || n == 0 {
             return;
         }
         self.bytes = self.bytes.saturating_add(n as u64);
-        let elapsed = self.last.elapsed();
+        self.last_progress = Instant::now();
+        let elapsed = self.last_progress - self.sampled_at;
         if elapsed >= Duration::from_millis(350) {
-            self.speed = ((self.bytes - self.measured) as f64 / elapsed.as_secs_f64()) as u64;
-            self.last = Instant::now();
+            self.speed = if elapsed >= meter::SILENCE {
+                0
+            } else {
+                ((self.bytes - self.measured) as f64 / elapsed.as_secs_f64()) as u64
+            };
+            self.sampled_at = self.last_progress;
             self.measured = self.bytes;
         }
+    }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn slow_action(&self) -> Option<&'static str> {
+        if self.stage != Stage::Downloading || self.last_progress.elapsed() < meter::SILENCE {
+            return None;
+        }
+        Some(if self.writing {
+            "Saving file…"
+        } else if self.origin == Origin::Cache {
+            "Checking local copy"
+        } else if self.size.is_some_and(|size| self.bytes >= size) {
+            "Finishing file…"
+        } else {
+            "Waiting for data…"
+        })
+    }
+    #[cfg(all(test, feature = "desktop"))]
+    pub(crate) fn sample_write(&mut self) {
+        self.writing = true;
     }
 }
 
@@ -147,11 +178,11 @@ impl Tracker {
         edit(&mut self.lock().rows);
     }
     #[cfg(all(test, feature = "desktop"))]
-    pub(crate) fn refresh_sample_rates(&self) {
-        let now = Instant::now();
+    pub(crate) fn sample_progress_age(&self, age: Duration) {
+        let now = Instant::now() - age;
         for row in &mut self.lock().rows {
-            if row.stage == Stage::Downloading && row.speed > 0 {
-                row.last = now;
+            if row.stage == Stage::Downloading {
+                row.last_progress = now;
             }
         }
     }
@@ -174,7 +205,7 @@ impl Tracker {
         }
         drop(state);
         for row in &mut entries {
-            if row.speed > 0 && row.last.elapsed() >= meter::SILENCE {
+            if row.speed > 0 && row.last_progress.elapsed() >= meter::SILENCE {
                 row.speed = 0;
             }
         }
@@ -405,6 +436,48 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn when_the_last_byte_has_arrived_the_job_is_no_longer_waiting_for_data() {
+        let mut item = Entry::new("example.jar", Origin::Server, Some(1200), 0);
+        item.start(1);
+        item.received(1200);
+        item.last_progress = Instant::now() - Duration::from_secs(3);
+        assert_eq!(item.slow_action(), Some("Finishing file…"));
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn a_stall_only_changes_the_label_for_the_affected_download() {
+        let tracker = Tracker::default();
+        let mut job = Job::observed();
+        job.watch_downloads(tracker.clone());
+        let queue = job.schedule(2, |_| ("file", Origin::Server, Some(2 << 20)));
+        let (_, writing) = queue.claim().unwrap();
+        let (_, waiting) = queue.claim().unwrap();
+        writing.file_received(4096);
+        waiting.file_received(8192);
+        assert!(tracker.entries().iter().all(|f| f.slow_action().is_none()));
+        let save = writing.placing_file().unwrap();
+        tracker.sample(|files| {
+            for file in files {
+                file.sampled_at = Instant::now() - Duration::from_secs(3);
+                file.last_progress = file.sampled_at;
+                file.speed = 5 << 20;
+            }
+        });
+        let paused = tracker.entries();
+        assert_eq!(paused[0].slow_action(), Some("Saving file…"));
+        assert_eq!(paused[1].slow_action(), Some("Waiting for data…"));
+        assert!(paused.iter().all(|f| f.speed == 0));
+        drop(save);
+        waiting.file_received(4096);
+        writing.stage_file(Stage::Verifying);
+        assert!(tracker.entries().iter().all(|f| f.slow_action().is_none()));
+        assert_eq!(tracker.entries()[1].bytes, 12288);
+        assert_eq!(job.traffic().local_writes, 0);
+    }
     #[test]
     fn bounded_downloads_preserve_order_after_reprioritizing_and_leave_no_stale_batch() -> Result<()>
     {
@@ -500,14 +573,17 @@ mod tests {
         job.watch_downloads(tracker.clone());
         let order = job.schedule(2, |_| ("Mod.jar", Origin::Provider("Modrinth"), Some(1000)));
         let (_, first) = order.claim().unwrap();
-        tracker.lock().rows[0].last = Instant::now() - Duration::from_millis(500);
+        tracker.lock().rows[0].sampled_at = Instant::now() - Duration::from_millis(500);
         first.file_received(500);
         assert!(tracker.entries()[0].speed > 0);
-        tracker.lock().rows[0].last = Instant::now() - Duration::from_secs(3);
+        tracker.lock().rows[0].sampled_at = Instant::now() - Duration::from_secs(3);
+        // A throughput sample can be older than the last received fragment.
+        assert!(tracker.entries()[0].speed > 0);
+        tracker.lock().rows[0].last_progress = Instant::now() - Duration::from_secs(3);
         assert_eq!(tracker.entries()[0].speed, 0);
         #[cfg(feature = "desktop")]
         {
-            tracker.refresh_sample_rates();
+            tracker.sample_progress_age(Duration::ZERO);
             assert!(tracker.entries()[0].speed > 0);
         }
         first.stage_file(Stage::Verifying);

@@ -331,6 +331,62 @@ fn absent(w: &Window, text: &str) {
 }
 
 #[test]
+fn host_resolves_two_installed_versions_without_downloading_again() -> Result<()> {
+    use crate::mods::fixtures::duplicate_fixture;
+    for width in [980., 1280.] {
+        let temp = tempfile::tempdir()?;
+        let root = Root::open(temp.path())?;
+        let host = root.dir("host")?;
+        Server {
+            version: Some("1.21.1".into()),
+            loader: Some("fabric".into()),
+            loader_version: Some("0.16.14".into()),
+            ..Default::default()
+        }
+        .save(&host)?;
+        let shared = host.dir("client")?;
+        duplicate_fixture(&shared, "widget-before.jar", "1.0.0")?;
+        duplicate_fixture(&shared, "widget-after.jar", "2.0.0")?;
+        let before = shared.child("mods/widget-before.jar")?;
+        let after = shared.child("mods/widget-after.jar")?;
+        let mut w = Window::open(&root.dir("profile")?)?;
+        w.size = egui::vec2(width, 780.);
+        w.app
+            .register(Instance::new(Kind::Server, "Test", host.path())?)?;
+        w.dock("Content");
+        w.settle();
+        w.expect("Duplicate");
+        assert_eq!(w.output.iter().filter(|(s, _)| s == "Keep this").count(), 2);
+        for accept in [false, true] {
+            let center = w.locate("2.0.0").center();
+            let button = w
+                .output
+                .iter()
+                .find(|(s, b)| s == "Keep this" && (b.center().y - center.y).abs() < 12.)
+                .context("Current copy action")?
+                .1;
+            w.click_at(button.center());
+            w.expect("Keep this copy?");
+            assert!(
+                w.output
+                    .iter()
+                    .any(|(s, _)| s.contains("widget-before.jar"))
+            );
+            assert!(w.output.iter().any(|(s, _)| s.contains("widget-after.jar")));
+            assert!(before.is_file() && after.is_file());
+            w.click(if accept { "Keep this copy" } else { "Cancel" });
+            assert_eq!(before.is_file(), !accept);
+            assert!(after.is_file());
+        }
+        absent(&w, "Keep this");
+        absent(&w, "Duplicate");
+        w.expect("2.0.0");
+        w.app.verify_host_receipt()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn host_library_sorts_each_section_without_changing_grouped_update_targets() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = Root::open(temp.path())?;
@@ -365,6 +421,35 @@ fn host_library_sorts_each_section_without_changing_grouped_update_targets() -> 
     for prefix in ["server/mods", "server/client/mods"] {
         assert!(root.child(&format!("{prefix}/new.jar"))?.is_file());
         assert!(!root.child(&format!("{prefix}/Zinc.jar"))?.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn bulk_toggle_includes_both_copies_of_each_selected_mod() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = Root::open(temp.path())?;
+    let mut w = host_library(&root)?;
+    w.click("Disabled mods (1)");
+    let check = w
+        .ctx
+        .read_response(egui::Id::new("installed-select-all"))
+        .context("select visible")?;
+    w.click_at(check.rect.center());
+    w.expect("Disable selected (3)");
+    w.click("Delete selected (3)");
+    w.expect("Delete 4 selected files?");
+    w.click("Cancel");
+    w.click("Disable selected (3)");
+    for path in [
+        "server/mods/Zinc.jar",
+        "server/client/mods/Zinc.jar",
+        "server/client/mods/Alpine.jar",
+        "server/mods/Ember.jar",
+        "server/mods/Birch.jar",
+    ] {
+        assert!(root.child(&format!("{path}.disabled"))?.is_file(), "{path}");
+        assert!(!root.child(path)?.exists(), "{path}");
     }
     Ok(())
 }

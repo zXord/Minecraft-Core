@@ -148,7 +148,7 @@ impl Service {
                 next.lock().unwrap().insert(sha.clone(),identity);
                 (title,id)
             } else {
-                (data["name"].clone(),None)
+                (json!(crate::mods::version::asset_name(&data,name)),None)
             };
             let after = path.metadata()?;
             ensure!(meta.len() == after.len() && meta.modified()? == after.modified()?, "Shared content changed during inspection");
@@ -399,41 +399,48 @@ async fn download(service: Shared, kind: &str, name: &str) -> Response {
     if check_content(kind, name).is_err() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let policy = service.clone();
-    let shared_mod = (kind == "mods").then(|| name.to_owned());
-    let permission = tokio::task::spawn_blocking(move || {
-        if !Server::downloads_enabled(&policy.root) {
+    let path = format!("client/{kind}/{name}");
+    let kind = kind.to_owned();
+    let name = name.to_owned();
+    // Root::child validates the parent chain and opens existing files. Keep
+    // these checks and the actual open off both network event-loop threads.
+    let opened = tokio::task::spawn_blocking(move || {
+        if !Server::downloads_enabled(&service.root) {
             return Err(StatusCode::FORBIDDEN);
         }
-        if let Some(name) = shared_mod {
-            let store = crate::mods::Store::new(&policy.root, crate::profile::Kind::Server);
-            if store.restored_shared_mod(&name).unwrap_or(true) {
-                return Err(StatusCode::NOT_FOUND);
-            }
+        let store = crate::mods::Store::new(&service.root, crate::profile::Kind::Server);
+        if store.replaced_share(&kind, &name).unwrap_or(true)
+            || (kind == "mods" && store.restored_shared_mod(&name).unwrap_or(true))
+        {
+            return Err(StatusCode::NOT_FOUND);
         }
-        Ok(())
+        let path = service
+            .root
+            .child(&path)
+            .map_err(|_| StatusCode::NOT_FOUND)?;
+        let file = fs::File::open(path).map_err(|_| StatusCode::NOT_FOUND)?;
+        let meta = file.metadata().map_err(|_| StatusCode::NOT_FOUND)?;
+        if !meta.is_file() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        Ok((file, meta.len()))
     })
     .await
     .unwrap_or(Err(StatusCode::FORBIDDEN));
-    if let Err(status) = permission {
-        return status.into_response();
-    }
-    let Ok(file) = service.root.child(&format!("client/{kind}/{name}")) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let (file, size) = match opened {
+        Ok(pair) => pair,
+        Err(status) => return status.into_response(),
     };
-    let Ok(file) = tokio::fs::File::open(file).await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Ok(meta) = file.metadata().await else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if !meta.is_file() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+    let file = tokio::fs::File::from_std(file);
     Response::builder()
-        .header("content-length", meta.len())
+        .header("content-length", size)
         .header("content-type", "application/octet-stream")
-        .body(Body::from_stream(ReaderStream::new(file)))
+        // Match client-pack delivery. A 4 KiB read schedules a blocking disk
+        // task for every small fragment, even on a loopback connection.
+        .body(Body::from_stream(ReaderStream::with_capacity(
+            file,
+            128 << 10,
+        )))
         .unwrap()
 }
 async fn mod_file(State(s): State<Shared>, Path(name): Path<String>) -> Response {

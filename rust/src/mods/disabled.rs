@@ -36,7 +36,21 @@ impl Store<'_> {
     /// Only check hashes for names which have a disabled counterpart.
     /// Listing a folder must never clean it up or change its timestamps.
     pub(crate) fn visible_entries(&self, dir: &str) -> Result<Vec<fs::DirEntry>> {
-        let entries = fs::read_dir(self.root.child(dir)?)?.collect::<std::io::Result<Vec<_>>>()?;
+        let mut entries =
+            fs::read_dir(self.root.child(dir)?)?.collect::<std::io::Result<Vec<_>>>()?;
+        if self.kind == Kind::Server
+            && let Some(kind) = dir.strip_prefix("client/")
+        {
+            let location = Location::shared_folder(kind)?;
+            let history = replacements::History::read(self.root)?;
+            let mut visible = Vec::with_capacity(entries.len());
+            for entry in entries {
+                if !history.hides(self.root, location, &entry.file_name().to_string_lossy())? {
+                    visible.push(entry);
+                }
+            }
+            entries = visible;
+        }
         if self.kind != Kind::Server || dir != "client/mods" {
             return Ok(entries);
         }

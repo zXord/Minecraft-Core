@@ -48,6 +48,11 @@ fn staged_update_is_atomic_and_preserves_manual_and_disabled_files() -> Result<(
     cancel.cancel();
     assert!(stage(&cancel).is_err());
     assert!(!root.child("version.txt")?.exists());
+    assert!(
+        !root
+            .child("minecraft-core-configs/replaced-shared-files.json")?
+            .exists()
+    );
     stage(&job)?;
     for dir in ["mods", "client/mods"] {
         assert!(root.child(&format!("{dir}/new.jar"))?.is_file());
@@ -72,6 +77,23 @@ fn staged_update_is_atomic_and_preserves_manual_and_disabled_files() -> Result<(
         b"off.jar.disabled"
     );
     assert!(root.child("version.txt")?.is_file());
+    // A runtime upgrade must remember replacements just like a library update.
+    // An actual server-side JAR remains visible because the loader sees it too.
+    for dir in ["mods", "client/mods"] {
+        fs::write(root.child(&format!("{dir}/old.jar"))?, b"old.jar")?;
+    }
+    assert!(
+        !store
+            .list(Location::Shared, &job)?
+            .iter()
+            .any(|i| i.file == "old.jar")
+    );
+    assert!(
+        store
+            .list(Location::Mods, &job)?
+            .iter()
+            .any(|i| i.file == "old.jar")
+    );
     Ok(())
 }
 

@@ -28,6 +28,7 @@ $releases = [ordered]@{
     '26.12.2' = '7d01dd591f8939da3e024e1e4a6888421cd516d3a58c778f9dbfcdb976f0f70d'
     '26.12.3' = '537fea6451cb53bf587ba826e7f693310412e2ec55b5f9db096cfc182adc8899'
     '26.12.4' = '295e3818e7d94e59e7725d7b1267db1c2145c2678f1d44d557b999ef061e5d6a'
+    '26.12.5' = '2e1c68e3e414eee8d45a7abcebd299c06216152ca64efa0c9f4e3e48bc5ee5b2'
 }
 $previous = $null
 $app = "$folder\minecraft-core.exe"

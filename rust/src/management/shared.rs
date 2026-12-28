@@ -214,6 +214,9 @@ impl Session {
                 ),
             }
         }
+        if kind == "mods" && (!downloads.is_empty() || action == SharedAction::Enable) {
+            reconcile::check_selection(current, &chosen, reconcile::Selection::Install)?;
+        }
         config.set_selection(kind, &chosen)?;
         if !downloads.is_empty() {
             return self.sync_files(
@@ -404,7 +407,7 @@ impl Session {
         updates: Option<(&Web, &crate::mods::compatibility::Review)>,
         job: &Job,
     ) -> Result<usize> {
-        let info = self.info_with(job)?;
+        let info = job.measure_max("hostListingMs", || self.info_with(job))?;
         let rt = required_runtime(&info)?;
         ensure!(
             info["clientModpack"].is_null(),
@@ -418,7 +421,11 @@ impl Session {
                 "The client connection changed. Reconnect first."
             );
         }
-        let changes = changes(root, "mods", current, &config.selection("mods")?, job)?;
+        let changes = job.measure_max("clientReviewMs", || {
+            let selected = config.selection("mods")?;
+            reconcile::check_selection(current, &selected, reconcile::Selection::Install)?;
+            inspect_changes(root, "mods", current, &selected, job, |_, _| {})
+        })?;
         ensure!(
             &changes == review,
             "The list of mod changes is out of date. Refresh first."

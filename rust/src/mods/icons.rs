@@ -18,6 +18,16 @@ impl Source {
 }
 
 impl Item {
+    pub(super) fn parsed_details(&self) -> Metadata {
+        let mut info = self.info.clone();
+        // locate_icon moved the member name to the lazy image source. A
+        // fresh listing must resolve it against the *current* JAR path.
+        if let Some(source) = &self.installation.icon {
+            info.icon = Some(source.member.clone());
+        }
+        info
+    }
+
     pub(crate) fn mod_icon(&self) -> Option<Arc<Source>> {
         self.installation.icon.clone()
     }

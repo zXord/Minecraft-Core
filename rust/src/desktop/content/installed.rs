@@ -48,6 +48,7 @@ fn scroll_to_disabled_section_keeps_the_first_visible_row() {
 /// display name or JAR name without lowercasing thousands of strings per frame.
 pub(super) struct Index {
     pub(super) rows: Vec<mods::rows::Row>,
+    pub(super) duplicates: mods::Duplicates,
     search: Vec<String>,
 }
 
@@ -73,8 +74,31 @@ impl Listing {
                     format!("{}\0{}", item.name, item.file).to_lowercase()
                 })
                 .collect();
-            Index { rows, search }
+            Index {
+                rows,
+                search,
+                duplicates: mods::duplicates(&self.items),
+            }
         })
+    }
+
+    pub(super) fn copy_choice(&self, entry: &mods::rows::Row) -> RowAction {
+        let choices = entry
+            .members
+            .iter()
+            .filter_map(|i| {
+                let members = self.index().duplicates.get(i)?;
+                Some(mods::KeepCopy {
+                    keep: self.items[*i].clone(),
+                    others: members
+                        .iter()
+                        .filter(|j| *j != i)
+                        .map(|j| self.items[*j].clone())
+                        .collect(),
+                })
+            })
+            .collect();
+        RowAction::Keep(choices)
     }
 }
 
@@ -91,8 +115,13 @@ impl Content {
     pub(super) fn rows(&self) -> &[mods::rows::Row] {
         &self.data.index().rows
     }
-    fn has_key(&self, item: &Item) -> bool {
-        self.selected.contains(&item_key(item))
+    fn selected_items(&self) -> impl Iterator<Item = &Item> {
+        self.data
+            .index()
+            .rows
+            .iter()
+            .filter(|row| self.selected.contains(&row.key))
+            .flat_map(|row| row.members.iter().map(|&i| &self.data.items[i]))
     }
 }
 
@@ -245,20 +274,16 @@ impl Desktop {
                 self.review_updates()?;
             }
             if count > 0 {
-                let items = self
-                    .content
-                    .data
-                    .items
-                    .iter()
-                    .filter(|v| self.content.has_key(v))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let disable = items.iter().any(|v| v.enabled);
+                // The window repaints while the selection is unchanged. Read the
+                // process state once and only copy metadata on the actual click.
+                let active = writable && self.hub.active(&self.id());
+                let mut disable = false;
+                let mut can = writable;
+                for item in self.content.selected_items() {
+                    disable |= item.enabled;
+                    can &= !(item.managed || active && item.location == Location::Mods);
+                }
                 let label = if disable { "Disable" } else { "Enable" };
-                let can = writable
-                    && !items.iter().any(|i| {
-                        i.managed || self.hub.active(&self.id()) && i.location == Location::Mods
-                    });
                 if ActionStyle::Stop.button(
                     ui,
                     at(controls.right() - 355., y, 166., 32.),
@@ -267,10 +292,11 @@ impl Desktop {
                     can,
                     14.,
                 ) {
+                    let items = self.content.selected_items().cloned().collect::<Vec<_>>();
                     self.confirm(
                         crate::desktop::Confirmation::Destructive,
                         "Delete Selected",
-                        format!("Delete {count} selected files?"),
+                        format!("Delete {} selected files?", items.len()),
                         "Delete",
                         move |app| app.edit_items(items, Edit::Delete),
                     );
@@ -282,10 +308,13 @@ impl Desktop {
                     can,
                     14.,
                 ) {
-                    self.edit_items(
-                        items.into_iter().filter(|r| r.enabled == disable).collect(),
-                        Edit::Toggle,
-                    )?;
+                    let items = self
+                        .content
+                        .selected_items()
+                        .filter(|r| r.enabled == disable)
+                        .cloned()
+                        .collect();
+                    self.edit_items(items, Edit::Toggle)?;
                 }
             }
         }
@@ -644,6 +673,8 @@ impl Desktop {
                                 .max_rect(r.union(detail.unwrap_or(r))),
                         );
                         let item = &self.content.data.items[entry.index];
+                        let copies = &self.content.data.index().duplicates;
+                        let duplicate = entry.members.iter().any(|i| copies.contains_key(i));
                         let action = writable
                             && !item.managed
                             && (!running || entry.category == 1 || entry.category == 3);
@@ -716,9 +747,9 @@ impl Desktop {
                         left(
                             ui,
                             name.left_center() + vec2(0., 12.),
-                            if item.enabled { "Enabled" } else { "Disabled" },
+                            if duplicate { "Duplicate" } else if item.enabled { "Enabled" } else { "Disabled" },
                             regular(13.),
-                            if item.enabled { GREEN } else { MUTED },
+                            if duplicate { WARN } else if item.enabled { GREEN } else { MUTED },
                         );
                         glyph(
                             ui,
@@ -946,7 +977,17 @@ impl Desktop {
                                 .on_hover_text(warning);
                         }
                         let status = cell(r, 5).shrink2(vec2(6., 0.));
-                        if let Some((source, release)) = self
+                        if duplicate {
+                            let can_keep = writable && (!running || !entry.members.iter().any(|i| {
+                                copies.contains_key(i) && self.content.data.items[*i].location == Location::Mods
+                            }));
+                            if ActionStyle::Secondary.button(
+                                ui, status.shrink2(vec2(0., (status.height() - 32.) / 2.)),
+                                None, "Keep this", can_keep, 12.,
+                            ) {
+                                event = Some(self.content.data.copy_choice(entry));
+                            }
+                        } else if let Some((source, release)) = self
                             .content
                             .updates
                             .iter()
@@ -1086,10 +1127,12 @@ impl Desktop {
                 .filter_map(|row| suggestion(row))
                 .map(|(file, side)| (file.clone(), side.to_owned()))
                 .collect::<Vec<_>>();
-            let root = self.root()?;
+            let target = self.selected()?.clone();
             self.run(
                 "Moving mods",
-                move |_, job| Store::new(&root, Kind::Server).assign_many(&suggestions, &job),
+                move |_, job| {
+                    Store::new(&target.root()?, Kind::Server).assign_many(&suggestions, &job)
+                },
                 |app, ()| {
                     app.refresh_content();
                     Ok(())

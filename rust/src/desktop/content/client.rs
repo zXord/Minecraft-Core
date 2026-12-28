@@ -96,7 +96,8 @@ impl Table {
             let key = name.to_lowercase();
             let index = by_name.get(&key).copied();
             let local = index.map(|i| &items[i]);
-            let optional = !management::required_download(data, key.ends_with(".jar"));
+            let is_mod = key.ends_with(".jar");
+            let optional = !management::required_download(data, is_mod);
             seen.insert(key);
             let section = if optional {
                 Section::Optional
@@ -142,7 +143,11 @@ impl Table {
             }
             // Older hosts sent the catalog's release label as the title.
             // Reuse local metadata only when the host advertises those exact bytes.
-            let advertised = data["name"].as_str().filter(|s| !s.is_empty());
+            let advertised = if is_mod {
+                data["name"].as_str().filter(|s| !s.is_empty())
+            } else {
+                mods::version::asset_name(data, name)
+            };
             let title = same_jar
                 .filter(|_| {
                     catalog || advertised.is_none() || data["name"] == data["versionNumber"]
@@ -241,7 +246,7 @@ enum Event {
 impl Desktop {
     fn transfer_content(&mut self, request: Transfer) -> Result<()> {
         let session = self.friend.host()?;
-        let root = self.root()?;
+        let instance = self.selected()?.clone();
         let downloads = matches!(
             request.action,
             SharedAction::Download | SharedAction::DownloadOrUpdate | SharedAction::Update
@@ -267,6 +272,7 @@ impl Desktop {
                 "Updating client files"
             },
             move |hub, job| {
+                let root = instance.root()?;
                 let result = session.apply_selection(
                     &root,
                     SharedRequest {
@@ -320,8 +326,7 @@ impl Desktop {
                     .repairs
                     .clone()
                     .context("Refresh the client files first.")?;
-                let root = self.root()?;
-                let id = self.id();
+                let target = self.selected()?.clone();
                 let mut body = "The current server files are installed. Older copies will be saved outside the mods folder.\n".to_owned();
                 for (name, pair) in changes.replaced.iter().filter(|(_, pair)| pair.installed) {
                     body.push_str(&format!("\n{name} → {}", pair.current));
@@ -333,13 +338,15 @@ impl Desktop {
                     "Repair mods",
                     move |app| {
                         ensure!(
-                            app.id() == id
+                            app.id() == target.id
                                 && app.content.data.remote.repairs.as_ref() == Some(&changes),
                             "Refresh the client files first."
                         );
                         app.run(
                             "Repairing mods",
-                            move |_, job| crate::management::repair_copies(&root, &changes, &job),
+                            move |_, job| {
+                                crate::management::repair_copies(&target.root()?, &changes, &job)
+                            },
                             |app, _| {
                                 app.reset_client_checks();
                                 app.refresh_content();
@@ -769,6 +776,15 @@ fn shared_titles_recover_from_an_older_host_only_for_the_same_jar() {
     assert_eq!(table.groups[0].items[1].title, "New host title");
     assert_eq!(table.groups[1].items[0].title, "Optional Utilities");
     assert!(table.groups[1].items[0].state == State::Disabled);
+}
+
+#[test]
+fn pack_titles_from_an_older_host_separate_the_release_from_the_name() {
+    let offer = serde_json::json!({"fileName":"Alpine 32x - Release 14.zip","name":"Alpine 32x - Release 11",
+        "versionNumber":"Release-14-Frost","projectId":"example1","versionId":"version1","required":true});
+    let table = Table::new(vec![offer], &[], &Changes::default());
+    assert_eq!(table.groups[0].items[0].title, "Alpine 32x");
+    assert_eq!(table.groups[0].items[0].version, "Release-14-Frost");
 }
 
 #[test]

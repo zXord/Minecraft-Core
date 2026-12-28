@@ -96,15 +96,19 @@ impl Item {
         data: &Value,
     ) -> Self {
         let value = |k: &str| data[k].as_str().filter(|s| !s.is_empty());
-        let stored = value("name").filter(|label| {
-            // Imported Modrinth records sometimes used the local filename as
-            // the title. Prefer the author's name only for those placeholders.
-            let placeholder = data["source"] == "modrinth"
-                && data["releaseName"].is_null()
-                && (*label == name || name.strip_suffix(".jar") == Some(*label))
-                && mod_title(&info).is_some();
-            location.kind() != "mod" || !(release_as_name(data) || placeholder)
-        });
+        let stored = if location.kind() == "mod" {
+            value("name").filter(|label| {
+                // Imported Modrinth records sometimes used the local filename as
+                // the title. Prefer the author's name only for those placeholders.
+                let placeholder = data["source"] == "modrinth"
+                    && data["releaseName"].is_null()
+                    && (*label == name || name.strip_suffix(".jar") == Some(*label))
+                    && mod_title(&info).is_some();
+                !(release_as_name(data) || placeholder)
+            })
+        } else {
+            version::asset_name(data, name)
+        };
         let title = stored.or_else(|| mod_title(&info)).unwrap_or(name).into();
         let version = version::recorded(data).unwrap_or(&info.version).into();
         Self {
@@ -160,6 +164,35 @@ pub(crate) fn shared_file_warning(count: usize) -> String {
 pub struct Store<'a> {
     root: &'a Root,
     kind: Kind,
+    #[cfg(feature = "desktop")]
+    reviewed: Option<&'a ReviewJars>,
+}
+
+/// A snapshot of successful parses from the open library. An update still
+/// enumerates the directory, hashes each file and reads the current manifests.
+/// Never reuse ownership, placement, enabled state or catalog information.
+#[cfg(feature = "desktop")]
+#[derive(Clone, Default)]
+pub(crate) struct ReviewJars(std::sync::Arc<std::collections::HashMap<String, Metadata>>);
+#[cfg(feature = "desktop")]
+impl ReviewJars {
+    pub(crate) fn from_listing(items: &[Item]) -> Self {
+        let mut known = std::collections::HashMap::new();
+        for item in items {
+            // Pack-owned rows can carry a display-only receipt until Play
+            // verifies the actual bytes. Never cache a parse under that key.
+            if !item.managed
+                && item.location.kind() == "mod"
+                && !item.info.loader.is_empty()
+                && item.sha256.len() == 64
+            {
+                known
+                    .entry(item.sha256.clone())
+                    .or_insert_with(|| item.parsed_details());
+            }
+        }
+        Self(std::sync::Arc::new(known))
+    }
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Default, Debug)]
 #[serde(default, rename_all = "camelCase")]
@@ -426,7 +459,24 @@ impl Location {
 
 impl<'a> Store<'a> {
     pub fn new(root: &'a Root, kind: Kind) -> Self {
-        Self { root, kind }
+        Self {
+            root,
+            kind,
+            #[cfg(feature = "desktop")]
+            reviewed: None,
+        }
+    }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn for_review(mut self, jars: &'a ReviewJars) -> Self {
+        self.reviewed = Some(jars);
+        self
+    }
+    fn jar_details(&self, path: &Path, _digest: &str) -> Metadata {
+        #[cfg(feature = "desktop")]
+        if let Some(info) = self.reviewed.and_then(|jars| jars.0.get(_digest)) {
+            return info.clone();
+        }
+        inspect_jar(path).unwrap_or_default()
     }
     fn prefix(&self, location: Location) -> Result<&'static str> {
         ensure!(
@@ -563,6 +613,16 @@ impl Store<'_> {
         digest: impl Fn(&str, &Path) -> Result<String> + Sync,
         pack: Option<&crate::packs::state::Installed>,
     ) -> Result<Vec<Item>> {
+        self.list_matching(location, job, digest, pack, |_, _| true)
+    }
+    fn list_matching(
+        &self,
+        location: Location,
+        job: &Job,
+        digest: impl Fn(&str, &Path) -> Result<String> + Sync,
+        pack: Option<&crate::packs::state::Installed>,
+        include: impl Fn(&str, bool) -> bool + Sync,
+    ) -> Result<Vec<Item>> {
         let dir = self.dir(location)?;
         let mut names = vec![];
         let legacy = self.kind == Kind::Server && location == Location::Mods;
@@ -595,6 +655,11 @@ impl Store<'_> {
             if location.validate(name).is_err() {
                 return Ok(None);
             }
+            let managed = (!ownership.is_empty() && ownership.contains(&name.to_ascii_lowercase()))
+                || pack.is_some_and(|p| paired::owns(p, location, name));
+            if !include(&file, managed) {
+                return Ok(None);
+            }
             let path = self.root.child(&format!("{folder}/{file}"))?;
             if !path.is_file() {
                 return Ok(None);
@@ -616,16 +681,14 @@ impl Store<'_> {
                 data
             };
             let info = if location.kind() == "mod" {
-                inspect_jar(&path).unwrap_or_default()
+                self.jar_details(&path, &digest)
             } else {
                 Metadata::default()
             };
             let mut item =
                 Item::from_manifest(location, name, digest, info, path.metadata()?.len(), &data);
             item.installation.required_asset = required_asset;
-            item.managed = (!ownership.is_empty()
-                && ownership.contains(&name.to_ascii_lowercase()))
-                || pack.is_some_and(|p| paired::owns(p, location, name));
+            item.managed = managed;
             item.enabled = *folder != "mods_disabled" && file == name;
             item.installation.legacy_file = (*folder == "mods_disabled").then(|| file.clone());
             #[cfg(feature = "desktop")]
@@ -792,6 +855,31 @@ impl paired::Writer<'_> {
             .map(|item| self.restored_sibling(item))
             .transpose()?
             .flatten();
+        let digest = sha256(path)?;
+        let manifest = self.manifest(location, name)?;
+        let renamed = replace.is_some_and(|item| item.file != name);
+        let returned = self.kind == Kind::Server
+            && renamed
+            && location != Location::Mods
+            && (self.root.child(&dest)?.try_exists()?
+                || self.root.child(&manifest)?.try_exists()?);
+        let (prior_file, prior_receipt) = if returned {
+            let stamp = replacements::rollback(
+                self.root,
+                replace.context("Select a copy to replace")?,
+                release.context("Select a release to restore")?,
+                &digest,
+                &manifest,
+            )?;
+            let file = fingerprint(&self.root.child(&dest)?)?;
+            ensure!(
+                file.as_ref().is_none_or(|v| v == &digest),
+                "{name} changed. Review it in Content."
+            );
+            (file, stamp)
+        } else {
+            (None, None)
+        };
         let mut candidates = vec![dest.clone(), format!("{dest}.disabled")];
         if location == Location::Mods && self.kind == Kind::Server {
             candidates.push(format!("mods_disabled/{name}"));
@@ -801,13 +889,23 @@ impl paired::Writer<'_> {
             ensure!(
                 old.as_ref() == Some(file)
                     || restored.as_ref() == Some(file)
+                    || (file == &dest && prior_file.is_some())
                     || !self.root.child(file)?.try_exists()?,
                 "{name} is already installed"
             );
         }
-        let before = replace
-            .filter(|_| old.as_ref() == Some(&target) || restored.as_ref() == Some(&target))
-            .map(|item| item.sha256.as_str());
+        let before = if let Some(hash) = prior_file.as_deref() {
+            if target == dest {
+                Some(hash)
+            } else {
+                batch.remove_checked(&dest, hash)?;
+                None
+            }
+        } else {
+            replace
+                .filter(|_| old.as_ref() == Some(&target) || restored.as_ref() == Some(&target))
+                .map(|item| item.sha256.as_str())
+        };
         if let (Some(old), Some(item)) = (old, replace) {
             ensure!(item.location == location, "Mismatched location");
             if let Some(copy) = &restored
@@ -834,7 +932,6 @@ impl paired::Writer<'_> {
         let installed = replace
             .and_then(|old| old.installation.installed_at.as_deref())
             .unwrap_or(&now);
-        let digest = sha256(path)?;
         let mut meta = json!({"fileName":name,"name":info.name,"versionNumber":info.version,"source":"manual","sha256":digest,
             "installedAt":installed, "lastUpdated":now});
         if let Some(version) = release {
@@ -855,15 +952,12 @@ impl paired::Writer<'_> {
                 meta["required"] = json!(true);
             }
         }
-        let manifest = self.manifest(location, name)?;
-        if replace.is_none_or(|item| item.file != name) {
-            ensure!(
-                !self.root.child(&manifest)?.try_exists()?,
-                "An existing manifest needs attention"
-            );
-        }
         batch.copy_checked(&target, path, before, &digest)?;
-        batch.json(&manifest, &meta)?;
+        if replace.is_none() || renamed {
+            batch.json_checked(&manifest, &meta, prior_receipt.as_deref())?;
+        } else {
+            batch.json(&manifest, &meta)?;
+        }
         let mut item = Item::from_manifest(location, name, digest, info, bytes, &meta);
         item.enabled = enabled;
         #[cfg(feature = "desktop")]
@@ -1068,7 +1162,12 @@ fn apply_match(data: &mut Value, version: &Release, local_name: Option<&str>) {
     if version.kind != "mod" && !project_title.is_empty() {
         data["name"] = json!(project_title);
     } else if let Some(name) = local_name {
-        data["name"] = json!(name);
+        let title = if version.kind == "mod" || data["beforeManualMatch"].is_object() {
+            name
+        } else {
+            version::archive_title(name, &version.file, &version.number)
+        };
+        data["name"] = json!(title);
     } else if version.kind != "mod" {
         data["name"] = json!(version.name);
     }
@@ -1120,6 +1219,16 @@ pub fn ignored_update(map: &BTreeMap<String, Value>, file: &str, id: &str, numbe
     has("ids", id) || has("vers", number) || has("vers", &normalized_version(number))
 }
 pub fn ignore(root: &Root, file: &str, version: Option<(&str, &str)>) -> Result<()> {
+    set_ignored(root, file, version, &Job::default()).map(drop)
+}
+
+pub(crate) fn set_ignored(
+    root: &Root,
+    file: &str,
+    version: Option<(&str, &str)>,
+    job: &Job,
+) -> Result<BTreeMap<String, Value>> {
+    job.check()?;
     simple_name(file)?;
     let mut batch = Batch::live(root)?;
     let path = root.child(IGNORED)?;
@@ -1149,7 +1258,8 @@ pub fn ignore(root: &Root, file: &str, version: Option<(&str, &str)>) -> Result<
         map.remove(file);
     }
     batch.json(IGNORED, &map)?;
-    batch.commit(&Job::default())
+    batch.commit(job)?;
+    Ok(map)
 }
 
 pub fn updates(
@@ -1168,6 +1278,7 @@ pub(crate) struct UpdateCheck {
     pub offers: Vec<(Item, Release)>,
     /// A successful lookup with no compatible files is different from a
     /// successful lookup that returned the installed version.
+    #[cfg(any(feature = "desktop", test))]
     pub unavailable: std::collections::BTreeSet<String>,
 }
 
@@ -1196,18 +1307,18 @@ fn check_catalog(
     job: &Job,
     mut lookup: impl FnMut(&str, &str) -> Result<Vec<Release>>,
 ) -> Result<UpdateCheck> {
-    let mut unavailable = std::collections::BTreeSet::new();
+    let mut check = UpdateCheck::default();
     let offers = updates_with(root, items, job, |project, kind| {
         let files = lookup(project, kind)?;
+        // Only the desktop library shows a per-project availability badge.
+        #[cfg(any(feature = "desktop", test))]
         if files.is_empty() {
-            unavailable.insert(project.to_owned());
+            check.unavailable.insert(project.to_owned());
         }
         Ok(files)
     })?;
-    Ok(UpdateCheck {
-        offers,
-        unavailable,
-    })
+    check.offers = offers;
+    Ok(check)
 }
 
 fn scan_projects(items: &[Item]) -> BTreeMap<(&str, &str), Vec<usize>> {
@@ -1240,6 +1351,7 @@ fn updates_with(
     // Keep only version IDs and proposed releases, not entire changelogs.
     let count = projects.len() as u64;
     let mut offers = vec![None; items.len()];
+    let duplicates = duplicates(items);
     let mut pins = pins::Pins::default();
     for (i, ((project, kind), indices)) in projects.into_iter().enumerate() {
         job.check()?;
@@ -1259,7 +1371,8 @@ fn updates_with(
         for index in indices {
             let item = &items[index];
             let current = versions.iter().find(|v| v.id == item.version_id);
-            let updating = first.id != item.version_id
+            let updating = !duplicates.contains_key(&index)
+                && first.id != item.version_id
                 && !ignored_update(&ignored, &item.file, &first.id, &first.number);
             pins.observe(item, &versions, current, updating, &ignored);
             if updating {
@@ -1271,6 +1384,7 @@ fn updates_with(
     job.catalog_step("Checked for updates".into(), count, count);
     Ok(rows::group(items)
         .into_iter()
+        .filter(|row| !row.members.iter().any(|i| duplicates.contains_key(i)))
         .filter_map(|row| {
             let i = *row.members.iter().find(|&&i| offers[i].is_some())?;
             let release = offers[i].take()?;
@@ -1378,7 +1492,13 @@ pub struct Proposal {
     /// Recheck the bundled files which satisfied this plan before staging.
     pub(crate) included_dependencies: Vec<Item>,
 }
+mod duplicates;
 mod pins;
+#[cfg(feature = "desktop")]
+pub(crate) use duplicates::Duplicates;
+pub use duplicates::KeepCopy;
+pub(crate) use duplicates::duplicates;
+mod replacements;
 mod review;
 impl Store<'_> {
     pub fn import_files(&self, target: &[Location], paths: &[PathBuf], job: &Job) -> Result<()> {
@@ -1440,10 +1560,25 @@ impl Store<'_> {
             }
             let items = match installed.entry(location) {
                 std::collections::hash_map::Entry::Occupied(v) => v.into_mut(),
-                std::collections::hash_map::Entry::Vacant(v) => v.insert(self.list(location, job)?),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(job.measure_max("longestInventoryMs", || self.list(location, job))?)
+                }
             };
             if let Some(item) = self.included_artifact(items, &release, job)? {
                 anyhow::bail!("{} is already included by your host.", item.name);
+            }
+            if !release.project.is_empty()
+                && items
+                    .iter()
+                    .filter(|item| item.project_id == release.project && item.enabled)
+                    .nth(1)
+                    .is_some()
+            {
+                anyhow::bail!(
+                    "Multiple files match {} in {}. Keep one copy or correct the match in Content.",
+                    release.name,
+                    location.title()
+                );
             }
             let replace = items
                 .iter()
@@ -1477,15 +1612,17 @@ impl Store<'_> {
                 } else {
                     catalog::Installed::Review(&present)
                 };
-                catalog::dependencies_for(
-                    web,
-                    &[&release],
-                    reviewed,
-                    existing,
-                    &request.mc,
-                    &request.loader,
-                    job,
-                )?
+                job.measure_max("longestDependencyLookupMs", || {
+                    catalog::dependencies_for(
+                        web,
+                        &[&release],
+                        reviewed,
+                        existing,
+                        &request.mc,
+                        &request.loader,
+                        job,
+                    )
+                })?
             } else {
                 catalog::Dependencies::default()
             };
@@ -1650,8 +1787,10 @@ impl Store<'_> {
             "Disabled mod changed. Refresh and try again."
         );
         let mut batch = self.batch()?;
-        self.stage_plan(web, proposal, &mut batch, job, enable, record)?;
-        batch.commit(job)?;
+        job.measure_max("prepareInstallMs", || {
+            self.stage_plan(web, proposal, &mut batch, job, enable, record)
+        })?;
+        job.measure_max("installCommitMs", || batch.commit(job))?;
         for file in proposal.groups.iter().flat_map(|g| &g.files) {
             web.requirements.remember(file);
         }
@@ -1687,8 +1826,11 @@ impl Store<'_> {
                 files.push((version.file.clone(), version.artifact.clone()));
             }
         }
-        web.download_many(&stage, &files, job)?;
+        job.measure_max("prepareDownloadsMs", || {
+            web.download_many(&stage, &files, job)
+        })?;
         let mut changes = Vec::new();
+        let mut retired = replacements::Replacements::default();
         for group in &proposal.groups {
             for (i, version) in group.files.iter().enumerate() {
                 job.check()?;
@@ -1706,6 +1848,11 @@ impl Store<'_> {
                     old,
                     activate,
                 )?;
+                if self.kind == Kind::Server
+                    && let Some(old) = old
+                {
+                    retired.record(old, &installed);
+                }
                 record(old, installed);
                 if let Some(old) = old.filter(|item| !item.enabled) {
                     changes.push((group.location, old.file.as_str(), false));
@@ -1715,6 +1862,7 @@ impl Store<'_> {
         }
         if self.kind == Kind::Server {
             self.stage_disabled_changes(batch, changes)?;
+            retired.stage(self.root, batch)?;
         }
         Ok(())
     }

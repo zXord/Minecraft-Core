@@ -43,10 +43,18 @@ impl Task {
             data.insert("alpha".into(), json!(alpha));
         }
         data.insert("operation".into(), json!(self.label));
-        data.insert(
-            "elapsedMs".into(),
-            json!(self.started.elapsed().as_millis()),
-        );
+        let now = Instant::now();
+        data.insert("elapsedMs".into(), json!((now - self.started).as_millis()));
+        // Include dispatch and applying the result in the last interval.
+        // This distinguishes a slow operation from a window slow to show it.
+        if let Some((start, end)) = self.job.work_times() {
+            data.insert(
+                "beforeWorkerMs".into(),
+                json!((start - self.started).as_millis()),
+            );
+            data.insert("workerMs".into(), json!((end - start).as_millis()));
+            data.insert("afterWorkerMs".into(), json!((now - end).as_millis()));
+        }
         if outcome != "completed" || !data.contains_key("outcome") {
             data.insert("outcome".into(), json!(outcome));
         }
@@ -64,7 +72,7 @@ impl Desktop {
         let facts = task.job.facts();
         // Ordinary local reads already have a start entry. Do not double the
         // number of messages or write one message for each file or version.
-        if !cancelled && facts.is_empty() {
+        if !cancelled && facts.is_empty() && task.started.elapsed().as_secs() == 0 {
             return;
         }
         let outcome = if cancelled {
@@ -96,4 +104,72 @@ impl Desktop {
         };
         self.record_details(&message, level, task.report(outcome, None));
     }
+}
+
+#[test]
+#[ignore = "Compare dispatch time when writing a transfer summary inline or in the background"]
+fn timed_download_summary_in_event_loop() -> Result<()> {
+    for background in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let mut app = Desktop::open(temp.path(), &Context::default())?;
+        if background {
+            app.logs.write_in_background();
+        }
+        let before = app.logs.entries().len();
+        let task = Task {
+            label: "Downloading Mods".into(),
+            job: Job::observed(),
+            started: Instant::now(),
+        };
+        task.job.annotate(json!({
+            "batchFiles":2, "batchReceivedBytes":4_269_069, "batchStaged":2,
+            "clientReviewMs":35, "hostListingMs":28, "longestFileCheckMs":12,
+            "longestFileWriteMs":8, "longestServerReadMs":3,
+            "longestServerResponseMs":1, "refreshClientMs":50, "sharedCommitMs":48
+        }));
+        task.job.finished_work(task.started, Instant::now());
+        let mut times = Vec::new();
+        for _ in 0..60 {
+            let start = Instant::now();
+            app.log_completion(&task, false);
+            times.push(start.elapsed().as_micros());
+        }
+        app.logs.drain_writer();
+        assert_eq!(app.logs.entries().len(), before + times.len());
+        assert!(!app.logs.unsaved());
+        times.sort_unstable();
+        eprintln!(
+            "SUMMARY background={background} p50_us={} p95_us={} max_us={}",
+            times[29], times[56], times[59]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn slow_local_work_leaves_one_timing_record_while_fast_reads_stay_quiet() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut app = Desktop::open(temp.path(), &Context::default())?;
+    let before = app.logs.entries().len();
+    let mut task = Task {
+        label: "Reading installed content".into(),
+        job: Job::observed(),
+        started: Instant::now(),
+    };
+    app.log_completion(&task, false);
+    assert_eq!(app.logs.entries().len(), before);
+    task.started -= std::time::Duration::from_secs(3);
+    let start = task.started + std::time::Duration::from_millis(250);
+    task.job
+        .finished_work(start, start + std::time::Duration::from_secs(2));
+    app.log_completion(&task, false);
+    assert_eq!(app.logs.entries().len(), before + 1);
+    let row = app.logs.entries().back().unwrap();
+    let data = row.details.data.as_ref().unwrap();
+    assert!(data["elapsedMs"].as_u64().unwrap() >= 3000);
+    assert_eq!(data["beforeWorkerMs"], 250);
+    assert_eq!(data["workerMs"], 2000);
+    assert!(data["afterWorkerMs"].as_u64().unwrap() >= 750);
+    assert_eq!(data["operation"], task.label);
+    Ok(())
 }

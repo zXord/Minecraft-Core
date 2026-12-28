@@ -1,5 +1,20 @@
 use super::*;
 
+fn percentage(bytes: u64, size: u64) -> String {
+    if bytes == 0 || size == 0 {
+        return "0%".into();
+    }
+    if bytes >= size {
+        return "100%".into();
+    }
+    let scaled = u128::from(bytes) * 100;
+    let total = u128::from(size);
+    if scaled < total {
+        return "<1%".into();
+    }
+    format!("{}%", ((scaled + total / 2) / total).min(99))
+}
+
 fn height(file: &Entry) -> f32 {
     match file.stage {
         Stage::Downloading | Stage::Verifying => {
@@ -331,10 +346,11 @@ fn entry(
 ) -> Option<Action> {
     let (text, accent) = match file.stage {
         Stage::Queued => (format!("Queued · #{}", number(file.position as u64)), MUTED),
-        Stage::Downloading if file.attempt > 1 => {
-            (format!("Retrying · attempt {}", file.attempt), WARN)
-        }
-        Stage::Downloading => ("Downloading…".into(), LIGHT),
+        Stage::Downloading => match file.slow_action() {
+            Some(action) => (action.into(), LIGHT),
+            None if file.attempt > 1 => (format!("Retrying · attempt {}", file.attempt), WARN),
+            None => ("Downloading…".into(), LIGHT),
+        },
         Stage::Verifying if file.origin == Origin::Cache => ("Checking local copy".into(), LIGHT),
         Stage::Verifying => ("Verifying…".into(), LIGHT),
         Stage::Staged => ("Verified".into(), DIM),
@@ -406,7 +422,7 @@ fn entry(
             end(
                 ui,
                 pos2(x + w, y + 51.),
-                format!("{:.0}%", pct * 100.),
+                percentage(file.bytes, file.size.unwrap_or_default()),
                 regular(14.),
                 WHITE,
             );

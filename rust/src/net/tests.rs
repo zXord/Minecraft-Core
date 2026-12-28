@@ -2,6 +2,50 @@ use super::*;
 use crate::job::downloads::{Origin, Tracker};
 
 #[test]
+fn provider_fragments_share_one_write_per_block_and_never_overread_a_size_limit() -> Result<()> {
+    struct Source(usize);
+    impl Read for Source {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(4096).min(self.0);
+            self.0 -= n;
+            buf[..n].fill(9);
+            Ok(n)
+        }
+    }
+    #[derive(Default)]
+    struct Sink(Vec<usize>);
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            assert!(buf.iter().all(|v| *v == 9));
+            self.0.push(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let job = Job::observed();
+    let n = 2 * (128 << 10) + 17;
+    let mut spec = Artifact {
+        sha256: Some(hex::encode(Sha256::digest(vec![9; n]))),
+        size: Some(n as u64),
+        ..Default::default()
+    };
+    for size in [Some(n as u64), None] {
+        spec.size = size;
+        let mut sink = Sink::default();
+        assert!(spec.stream(Source(n), &mut sink, &job)?);
+        assert_eq!(sink.0, [128 << 10, 128 << 10, 17]);
+        assert!(!spec.stream(Source(n - 1), io::sink(), &job)?);
+    }
+    let mut excess = Source(8192);
+    spec.size = Some(7);
+    assert!(!spec.stream(&mut excess, io::sink(), &job)?);
+    assert_eq!(excess.0, 8192 - 8);
+    Ok(())
+}
+
+#[test]
 #[ignore = "Local cache benchmark. CORE_REVIEW_LENGTHS is a JSON array of byte counts only."]
 fn timed_batch_from_verified_local_cache() -> Result<()> {
     let raw =

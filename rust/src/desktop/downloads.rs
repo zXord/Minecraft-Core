@@ -287,10 +287,9 @@ impl Desktop {
 
 #[cfg(test)]
 impl Desktop {
-    pub(super) fn set_fixture_download_age(&mut self, elapsed: Duration) {
-        // The transfer row represents an active sample in every simulated
-        // frame, even when rendering the last frame took over two seconds.
-        self.downloads.tracker.refresh_sample_rates();
+    pub(super) fn set_fixture_download_age(&mut self, elapsed: Duration, pause: Duration) {
+        // Sample the intended pause regardless of the time it took to paint.
+        self.downloads.tracker.sample_progress_age(pause);
         if let Some(finished) = &mut self.downloads.finished {
             let now = Instant::now();
             *finished = now.checked_sub(elapsed).unwrap_or(now);
@@ -367,6 +366,25 @@ impl Desktop {
                 d.active = false;
                 d.finished = Some(Instant::now());
             }
+        }
+        if matches!(name, "transfers-partial" | "transfers-slow") {
+            queue.claim();
+            d.tracker.sample(|rows| {
+                for (row, (bytes, size)) in rows
+                    .iter_mut()
+                    .zip([(4096, 2_085_418), (2_183_650, 2_183_651)])
+                {
+                    row.origin = Origin::Server;
+                    row.speed = 0;
+                    row.bytes = bytes;
+                    row.size = Some(size);
+                }
+                if name == "transfers-slow" {
+                    rows[0].attempt = 2;
+                    rows[1].bytes += 1;
+                    rows[1].sample_write();
+                }
+            });
         }
         if name == "transfers-done" {
             d.finish(None, false);

@@ -227,7 +227,9 @@ impl Proposal {
                         && !changes.iter().any(|c| c.to.project == m.project_id)
                 })
                 .collect::<Vec<_>>();
-            remember_dependents(web, &active, &changes, job)?;
+            job.measure_max("longestDependentCheckMs", || {
+                remember_dependents(web, &active, &changes, job)
+            })?;
             let mut validate = |parent: &str, rules: &[catalog::Dependency]| {
                 for rule in rules {
                     for change in &changes {

@@ -22,6 +22,22 @@ fn reserved(offer: &[Value]) -> std::collections::HashSet<String> {
 }
 
 impl Review {
+    #[cfg(feature = "desktop")]
+    pub(crate) fn personal_files(root: &Root, offered: &[Value], job: &Job) -> Result<Vec<Item>> {
+        // Play verifies shared files separately. Apply the same eligibility
+        // rules as build() before opening another JAR or reading its manifest.
+        let store = Store::new(root, Kind::Client);
+        let claimed = reserved(offered);
+        store.list_matching(
+            Location::Mods,
+            job,
+            |_, path| sha256(path),
+            store.client_pack()?.as_ref(),
+            |file, managed| {
+                !managed && !file.ends_with(".disabled") && !claimed.contains(&file.to_lowercase())
+            },
+        )
+    }
     pub fn check(
         root: &Root,
         target: &Runtime,
@@ -56,6 +72,7 @@ impl Review {
             "Use the matching client pack"
         );
         let offered = reserved(offered);
+        let duplicates = duplicates(items);
         let ignored = ignored(root)?;
         let eligible = |item: &Item| {
             item.location == Location::Mods
@@ -84,6 +101,13 @@ impl Review {
         for (index, item) in items.iter().enumerate() {
             job.check()?;
             if !eligible(item) {
+                continue;
+            }
+            if duplicates.contains_key(&index) {
+                result.errors.push((
+                    item.clone(),
+                    "Choose one copy in Content before updating.".into(),
+                ));
                 continue;
             }
             let id = &item.project_id;
@@ -297,6 +321,40 @@ impl Review {
 mod tests {
     use super::super::fixtures::{cached, seed};
     use super::*;
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn personal_update_check_never_reopens_host_or_disabled_manifests() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = Root::open(tmp.path())?;
+        let job = Job::default();
+        seed(&root, "mine.jar", "mine")?;
+        let host = [json!({"fileName":"HOST.jar"})];
+        for filename in ["host.jar", "off.jar.disabled", "retired.jar"] {
+            seed(&root, filename, "irrelevant")?;
+            let name = filename.trim_end_matches(".disabled");
+            // Fail if a scan attempts to read any excluded manifest.
+            fs::write(
+                root.child(&format!("minecraft-core-manifests/{name}.json"))?,
+                b"{",
+            )?;
+        }
+        crate::storage::write_json(
+            &root.child(".minecraft-core-synced-mods.json")?,
+            &json!({"retired.jar":sha256(&root.child("mods/retired.jar")?)?}),
+        )?;
+        let entries = Review::personal_files(&root, &host, &job)?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file, "mine.jar");
+        assert_eq!(entries[0].sha256, sha256(&root.child("mods/mine.jar")?)?);
+        assert!(Review::personal_files(&root, &[], &job).is_err());
+        assert!(
+            Store::new(&root, Kind::Client)
+                .list(Location::Mods, &job)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn a_local_mod_can_hold_its_library_back_without_adding_a_second_offer() -> Result<()> {

@@ -448,7 +448,7 @@ fn cancelled_companion_inspection_rejects_a_completed_result() -> Result<()> {
             app.task.as_ref().unwrap().job.clone(),
             Ok(Box::new(move |app| {
                 app.pack.pairing.inspected = Some(review);
-                Ok(())
+                Ok(Default::default())
             })),
         ))
         .unwrap();

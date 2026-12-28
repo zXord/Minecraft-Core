@@ -222,6 +222,27 @@ fn large_mod_library_workload() -> Result<()> {
             durations[59],
             durations[113]
         );
+        for select in [true, false] {
+            let check = window
+                .ctx
+                .read_response(egui::Id::new("installed-select-all"))
+                .context("select visible rows")?;
+            window.click_at(check.rect.center());
+            if select {
+                window.expect(&format!("Disable selected ({count})"));
+                durations.clear();
+                for _ in 0..120 {
+                    let now = Instant::now();
+                    window.tick(vec![]);
+                    durations.push(now.elapsed().as_micros());
+                }
+                durations.sort_unstable();
+                eprintln!(
+                    "SELECTED count={count} ui_frame_p50_us={} ui_frame_p95_us={}",
+                    durations[59], durations[113]
+                );
+            }
+        }
         let header = format!("Mod Name ({count})");
         let enabled = format!("Enabled mods ({count})");
         window.click(&header);

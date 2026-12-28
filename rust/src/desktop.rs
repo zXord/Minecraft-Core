@@ -106,9 +106,9 @@ const CLIENT_TABS: &[(Page, &str)] = &[
     (Page::Settings, "Settings"),
 ];
 
-type Callback = Box<dyn FnOnce(&mut Desktop) -> Result<()> + Send>;
+type Callback<T = ()> = Box<dyn FnOnce(&mut Desktop) -> Result<T> + Send>;
 enum Event {
-    Completed(u64, Job, Result<Callback>),
+    Completed(u64, Job, Result<Callback<recovery::Checked>>),
     Peer(u64, Instant, Result<friend::Check>),
     Browser(u64, String),
     Background {
@@ -541,15 +541,23 @@ impl Desktop {
         });
         self.clear_notices();
         self.log(label.into(), false);
+        let target = recovery::Checked::current(self).cloned();
         std::thread::spawn(move || {
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(hub, job.clone())))
-                    .unwrap_or_else(|_| {
-                        Err(anyhow::anyhow!(
-                            "A background operation stopped unexpectedly"
-                        ))
-                    })
-                    .map(|value| Box::new(move |app: &mut Self| done(app, value)) as Callback);
+            let started = Instant::now();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let value = work(hub, job.clone())?;
+                let checked = recovery::Checked::inspect(target, &job);
+                Ok(Box::new(move |app: &mut Self| {
+                    done(app, value)?;
+                    Ok(checked)
+                }) as Callback<recovery::Checked>)
+            }))
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "A background operation stopped unexpectedly"
+                ))
+            });
+            job.finished_work(started, Instant::now());
             let _ = tx.send(Event::Completed(epoch, job, result));
             ctx.request_repaint();
         });
@@ -630,6 +638,8 @@ impl Desktop {
                     }
                     if epoch == self.epoch && !self.quit && !abandoned {
                         let applied = result.and_then(|done| done(self));
+                        let checked = applied.as_ref().is_ok_and(|scan| scan.covers(self));
+                        let applied = applied.map(drop);
                         if (applied.is_ok() || cancelled)
                             && let Some(task) = &finished
                         {
@@ -691,7 +701,7 @@ impl Desktop {
                         {
                             self.task_error(error, finished.as_ref());
                         }
-                        if !self.busy() {
+                        if !checked && !self.busy() {
                             self.check_interrupted();
                         }
                     }

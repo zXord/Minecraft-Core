@@ -352,6 +352,7 @@ use mods::rows::{key as item_key, same as same_entry};
 enum RowAction {
     Assign(String, String),
     Edit(Item, Edit),
+    Keep(Vec<mods::KeepCopy>),
     Required(String, bool),
     AssetRequired(Item, bool),
     Identify(Item),
@@ -593,6 +594,47 @@ impl Desktop {
         true
     }
 
+    fn change_ignored_update(
+        &mut self,
+        file: String,
+        version: Option<(String, String)>,
+    ) -> Result<()> {
+        let instance = self.selected()?.clone();
+        let skipping = version.is_some();
+        self.run(
+            "Saving update preference",
+            move |_, job| {
+                let release = version
+                    .as_ref()
+                    .map(|(id, number)| (id.as_str(), number.as_str()));
+                let ignored = mods::set_ignored(&instance.root()?, &file, release, &job)?;
+                Ok((file, ignored))
+            },
+            move |app, (file, ignored)| {
+                app.content.data.ignored = ignored;
+                app.content.update_scan = None;
+                let loc = app.content.location;
+                let pending = if app.kind() == Some(Kind::Server) {
+                    &mut app.server.pending
+                } else {
+                    &mut app.friend.asset_updates
+                };
+                if skipping {
+                    pending.cancel(loc);
+                    if let Some(updates) = &mut app.content.updates {
+                        updates.retain(|(v, _)| v.file != file);
+                    }
+                    app.remember_updates()?;
+                } else {
+                    app.content.updates = None;
+                    pending.forget(loc);
+                }
+                Ok(())
+            },
+        );
+        Ok(())
+    }
+
     fn handle_row(&mut self, request: RowAction) -> Result<()> {
         if let RowAction::Edit(item, edit) = &request
             && self.warn_before_removal(item, *edit)
@@ -600,11 +642,55 @@ impl Desktop {
             return Ok(());
         }
         match request {
+            RowAction::Keep(choices) => {
+                let target = self.selected()?.clone();
+                let describe = |item: &Item| {
+                    let side = folder_name(item.location, target.kind == Kind::Server);
+                    if item.version.is_empty() || item.file.contains(&item.version) {
+                        format!("{side}  ·  {}", item.file)
+                    } else {
+                        format!("{side}  ·  {}  ·  {}", item.version, item.file)
+                    }
+                };
+                let mut lines = vec!["Keep installed".to_string()];
+                lines.extend(choices.iter().map(|c| describe(&c.keep)));
+                lines.push("\nMove to recovery".to_string());
+                lines.extend(choices.iter().flat_map(|c| c.others.iter()).map(describe));
+                self.confirm(
+                    crate::desktop::Confirmation::Standard,
+                    "Keep this copy?",
+                    lines.join("\n"),
+                    "Keep this copy",
+                    move |app| {
+                        let current = app.selected()?;
+                        ensure!(
+                            current.id == target.id
+                                && current.path == target.path
+                                && current.kind == target.kind,
+                            "Reopen the profile to review these files."
+                        );
+                        app.run(
+                            "Resolving duplicate files",
+                            move |_, job| {
+                                Store::new(&target.root()?, target.kind).keep_copies(&choices, &job)
+                            },
+                            |app, _| {
+                                app.refresh_content();
+                                app.notify("Other copies moved to recovery.");
+                                Ok(())
+                            },
+                        );
+                        Ok(())
+                    },
+                );
+            }
             RowAction::Assign(file, category) => {
-                let root = self.root()?;
+                let target = self.selected()?.clone();
                 self.run(
                     "Moving mod",
-                    move |_, job| Store::new(&root, Kind::Server).assign(&file, &category, &job),
+                    move |_, job| {
+                        Store::new(&target.root()?, Kind::Server).assign(&file, &category, &job)
+                    },
                     |app, ()| {
                         app.refresh_content();
                         Ok(())
@@ -700,20 +786,9 @@ impl Desktop {
                 self.content.begin_watch(Some(item.project_id));
             }
             RowAction::Ignore(file, id, number) => {
-                let root = self.root()?;
-                mods::ignore(&root, &file, Some((&id, &number)))?;
-                self.content.data.ignored = mods::ignored(&root)?;
-                if let Some(updates) = &mut self.content.updates {
-                    updates.retain(|(v, _)| v.file != file);
-                }
-                self.remember_updates()?;
+                self.change_ignored_update(file, Some((id, number)))?;
             }
-            RowAction::Unignore(file) => {
-                mods::ignore(&self.root()?, &file, None)?;
-                self.content.data.ignored.remove(&file);
-                self.content.updates = None;
-                self.server.pending.forget(self.content.location);
-            }
+            RowAction::Unignore(file) => self.change_ignored_update(file, None)?,
         }
         Ok(())
     }
@@ -724,17 +799,17 @@ impl Desktop {
     fn propose_for(&mut self, request: Request, selected: Option<Item>) -> Result<()> {
         let instance = self.selected()?.clone();
         let placement = self.content.placement(&request);
+        let jars = mods::ReviewJars::from_listing(&self.content.data.items);
         self.content.allow_incompatible = false;
         self.run(
             "Checking dependencies",
             move |hub, job| {
                 request.trace(&job, "dependencies");
-                let plan = Store::new(&instance.root()?, instance.kind).propose_scoped(
-                    &hub.web,
-                    &request,
-                    &job,
-                    |location, dep| placement.accepts(instance.kind, location, dep),
-                )?;
+                let plan = Store::new(&instance.root()?, instance.kind)
+                    .for_review(&jars)
+                    .propose_scoped(&hub.web, &request, &job, |location, dep| {
+                        placement.accepts(instance.kind, location, dep)
+                    })?;
                 if let Some(item) = &selected {
                     ensure!(
                         plan.groups.len() == request.target.len()
@@ -742,7 +817,9 @@ impl Desktop {
                         "The mod list changed. Check updates again."
                     );
                 }
-                placement.review(request, plan, instance.kind, selected, &hub, &job)
+                job.measure_max("reviewDetailsMs", || {
+                    placement.review(request, plan, instance.kind, selected, &hub, &job)
+                })
             },
             |app, plan| {
                 app.content.show_review(plan);
@@ -786,7 +863,7 @@ impl Desktop {
         Ok(())
     }
     fn check_updates(&mut self) -> Result<()> {
-        let root = self.root()?;
+        let instance = self.selected()?.clone();
         self.content.update_scan = None;
         self.server.pending.cancel(self.content.location);
         let list = self.content.data.items.clone();
@@ -795,7 +872,15 @@ impl Desktop {
         self.run(
             "Checking for updates",
             move |hub, job| {
-                mods::updates_for(&root, &hub.web, &list, &mc, &loader, runtime.as_ref(), &job)
+                mods::updates_for(
+                    &instance.root()?,
+                    &hub.web,
+                    &list,
+                    &mc,
+                    &loader,
+                    runtime.as_ref(),
+                    &job,
+                )
             },
             |app, updates| {
                 app.content.checked_at = Some(Instant::now());
@@ -943,6 +1028,11 @@ impl Desktop {
             }
             self.content.drop_closed = name != "mods-installed";
         }
+        if matches!(name, "mods-duplicates" | "mods-duplicates-confirm") {
+            let shared = self.root()?.dir("client")?;
+            mods::fixtures::duplicate_fixture(&shared, "widget-before.jar", "1.0.0")?;
+            mods::fixtures::duplicate_fixture(&shared, "widget-after.jar", "2.0.0")?;
+        }
         self.go(Page::Mods);
         let now = Instant::now();
         while self.busy() && now.elapsed() < Duration::from_secs(6) {
@@ -956,6 +1046,15 @@ impl Desktop {
         );
         if name == "mods-installed" {
             self.content.drop_closed = false;
+        }
+        if name == "mods-duplicates-confirm" {
+            let row = self
+                .content
+                .rows()
+                .iter()
+                .find(|row| self.content.data.items[row.index].file == "widget-after.jar")
+                .context("Expected duplicate fixture")?;
+            self.handle_row(self.content.data.copy_choice(row))?;
         }
         if library_sample
             || matches!(

@@ -6,11 +6,11 @@ const TITLE: Color32 = DIM;
 
 impl Desktop {
     pub(super) fn check_mod_requirements(&mut self) -> Result<()> {
-        let root = self.root()?;
+        let target = self.selected()?.clone();
         self.content.inspection = None;
         self.run(
             "Checking mod compatibility...",
-            move |hub, job| Report::inspect(&root, &hub.web, &job),
+            move |hub, job| Report::inspect(&target.root()?, &hub.web, &job),
             |app, report| {
                 if report.checked == 0 {
                     app.notify("No enabled mods with project information found");

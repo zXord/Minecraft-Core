@@ -529,6 +529,7 @@ impl Session {
             .as_array()
             .or_else(|| info["requiredMods"].as_array())
             .context("Missing mod list")?;
+        reconcile::check_selection(files, optional, reconcile::Selection::Install)?;
         let selected: Vec<_> = files
             .iter()
             .filter(|row| {
@@ -712,7 +713,15 @@ impl Session {
             }
             let mut previous = ownership.clone();
             reconcile::extend(&mut previous, &imported);
-            replacements = reconcile::plan(root, host, &selected, &previous, &imported, job)?;
+            replacements = reconcile::plan(
+                root,
+                host,
+                &selected,
+                &previous,
+                &imported,
+                scope.review.is_some(),
+                job,
+            )?;
             if let Some(review) = scope.review {
                 ensure!(
                     review.replaced == replacements,
@@ -800,7 +809,9 @@ impl Session {
                 .stage(web, &proposal, &mut batch, job)?;
             count += proposal.groups.len();
         }
-        shared::commit(root, batch, scope.config.as_ref(), job)?;
+        job.measure_max("sharedCommitMs", || {
+            shared::commit(root, batch, scope.config.as_ref(), job)
+        })?;
         Ok(count)
     }
 }
@@ -810,7 +821,7 @@ impl Session {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SharedDownload(pub(crate) crate::control::Source);
 impl SharedDownload {
-    /// Both copy_bounded and Web::fetch may report network or local file errors.
+    /// Both server transfers and Web::fetch may report network or local file errors.
     /// Offer another provider only when the request or its response failed.
     pub(crate) fn classify(self, error: anyhow::Error) -> anyhow::Error {
         use std::io::{Error, ErrorKind};
@@ -946,6 +957,9 @@ pub fn changes(
     selection: &[String],
     job: &Job,
 ) -> Result<Changes> {
+    if kind == "mods" {
+        reconcile::check_selection(offered, selection, reconcile::Selection::Review)?;
+    }
     inspect_changes(root, kind, offered, selection, job, |_, _| {})
 }
 
@@ -1041,7 +1055,7 @@ pub(crate) fn inspect_changes(
     let imported = if kind == "mods" {
         let imported = legacy::imports(root, &owned, job)?;
         reconcile::extend(&mut owned, &imported);
-        diff.replaced = reconcile::plan(root, offered, &names, &owned, &imported, job)?;
+        diff.replaced = reconcile::plan(root, offered, &names, &owned, &imported, true, job)?;
         imported
     } else {
         BTreeMap::new()

@@ -326,6 +326,7 @@ struct Shell {
 impl Shell {
     fn open(profile: Profile, minimize: bool, started: Instant) -> Result<Self> {
         let mut desktop = Desktop::with_profile(profile, &Context::default())?;
+        desktop.logs.write_in_background();
         let (tx, events) = mpsc::channel();
         let wake = Wake::new(tx);
         let activation = Activation::watch(desktop.profile.root.clone(), wake.clone());
@@ -474,6 +475,8 @@ impl Shell {
 impl Drop for Shell {
     fn drop(&mut self) {
         self.desktop.shutdown();
+        // Keep the profile lock until the last accepted record is on disk.
+        self.desktop.logs.drain_writer();
     }
 }
 fn icon() -> Result<egui::IconData> {

@@ -556,7 +556,7 @@ impl Desktop {
         Ok(())
     }
     pub(in crate::desktop) fn verify_requirement(&mut self, verify: bool) -> Result<()> {
-        let root = self.root()?;
+        let instance = self.selected()?.clone();
         let session = self.friend.host()?;
         self.discard_client_review();
         self.friend.verified = false;
@@ -566,7 +566,7 @@ impl Desktop {
             } else {
                 "Checking matching pack requirement"
             },
-            move |_, job| Connection::read(&root, session, &job),
+            move |_, job| Connection::read(&instance.root()?, session, &job),
             Self::accept_connection,
         );
         Ok(())
@@ -693,10 +693,10 @@ impl Desktop {
     }
 
     fn inspect_client(&mut self, rt: Runtime) -> Result<()> {
-        let root = self.root()?;
+        let instance = self.selected()?.clone();
         self.run(
             "Checking client files",
-            move |_, job| client::check_files(&root, &rt, &job),
+            move |_, job| client::check_files(&instance.root()?, &rt, &job),
             |app, report| {
                 if report.incomplete {
                     app.friend.files = GameFiles::Missing;
@@ -727,7 +727,6 @@ impl Desktop {
         Ok(())
     }
     fn download_game(&mut self, rt: Runtime, full: bool) -> Result<()> {
-        let root = self.root()?;
         let item = self.selected()?.clone();
         let session = if item.is_standalone() {
             None
@@ -744,6 +743,7 @@ impl Desktop {
                 "Downloading Minecraft Client"
             },
             move |hub, job| {
+                let root = item.root()?;
                 if let Some(session) = &session {
                     let info = session.info_with(&job)?;
                     ensure!(
@@ -826,7 +826,7 @@ impl Desktop {
     }
 
     fn apply_reviewed_mods(&mut self, source: Source, approved: bool) -> Result<()> {
-        let root = self.root()?;
+        let instance = self.selected()?.clone();
         let offered = management::offered_mods(&self.friend.info)?.to_vec();
         ensure!(
             !self.hub.active(&self.id()),
@@ -859,6 +859,7 @@ impl Desktop {
                 "Updating mods"
             },
             move |hub, job| {
+                let root = instance.root()?;
                 let sync = session.sync_selection(
                     &root,
                     &offered,
@@ -869,7 +870,9 @@ impl Desktop {
                 );
                 job.check()?;
                 Ok(match sync {
-                    Ok(_) => Ok(Connection::read(&root, session, &job)?),
+                    Ok(_) => Ok(job.measure_max("refreshClientMs", || {
+                        Connection::read(&root, session, &job)
+                    })?),
                     Err(e) => Err(e),
                 })
             },
@@ -895,7 +898,7 @@ impl Desktop {
         Ok(())
     }
     fn apply_assets(&mut self, index: usize, required: bool, approved: bool) -> Result<()> {
-        let root = self.root()?;
+        let instance = self.selected()?.clone();
         let session = self.friend.host()?;
         ensure!(
             !self.hub.active(&self.id()),
@@ -921,6 +924,7 @@ impl Desktop {
         self.run_download(
             "Updating assets",
             move |hub, job| {
+                let root = instance.root()?;
                 session.apply_asset_downloads(
                     &root,
                     kind,
@@ -948,11 +952,12 @@ impl Desktop {
         names: Vec<String>,
         offered: Vec<Value>,
     ) -> Result<()> {
-        let root = self.root()?;
+        let instance = self.selected()?.clone();
         let session = self.friend.host()?;
         self.run_download(
             label,
             move |_, job| {
+                let root = instance.root()?;
                 session.apply_shared(
                     &root,
                     management::SharedRequest {

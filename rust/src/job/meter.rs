@@ -58,6 +58,8 @@ pub(super) struct Meter {
     pub(super) labels: VecDeque<String>,
     #[cfg(feature = "desktop")]
     pub(super) diagnostics: serde_json::Map<String, serde_json::Value>,
+    #[cfg(feature = "desktop")]
+    worker: Option<(Instant, Instant)>,
     totals: Traffic,
     batches: usize,
     sources: BTreeMap<&'static str, usize>,
@@ -81,9 +83,12 @@ impl Meter {
     }
 }
 
-pub(crate) struct LocalWrite(Arc<Mutex<Meter>>);
+pub(crate) struct LocalWrite(Arc<Mutex<Meter>>, Option<super::downloads::Tracker>);
 impl Drop for LocalWrite {
     fn drop(&mut self) {
+        if let Some(tracker) = &self.1 {
+            tracker.current(|entry| entry.writing = false);
+        }
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.moved();
         state.totals.local_writes -= 1;
@@ -144,7 +149,7 @@ impl Drop for Batch {
             #[cfg(feature = "desktop")]
             if let Some((done, total)) = state.totals.files
                 && let Some((started, initial)) = state.batch_start
-                && total >= 100
+                && (total >= 100 || state.longest_gap >= SILENCE)
                 && state
                     .diagnostics
                     .get("batchFiles")
@@ -175,13 +180,40 @@ impl Drop for Batch {
     }
 }
 impl Job {
-    /// Only track local cache-to-destination writes, including the final
-    /// flush and rename. No application lock is held while disk I/O runs.
+    /// Track local writes separately from waiting for more network data.
+    /// The drawer and meter are never locked together or during disk I/O.
     pub(crate) fn placing_file(&self) -> Option<LocalWrite> {
-        let meter = self.meter.as_ref().filter(|_| self.counted_download)?;
+        let meter = self.meter.as_ref()?;
+        if let Some(tracker) = &self.downloads {
+            tracker.current(|entry| entry.writing = true);
+        }
         let mut state = meter.lock().unwrap_or_else(|e| e.into_inner());
+        state.moved();
         state.totals.local_writes += 1;
-        Some(LocalWrite(meter.clone()))
+        Some(LocalWrite(meter.clone(), self.downloads.clone()))
+    }
+    /// Retain a fixed set of operation timings, never per-file details. Use
+    /// the longest sample for parallel workers, whose work can overlap.
+    pub(crate) fn measure_max<T>(&self, field: &'static str, work: impl FnOnce() -> T) -> T {
+        #[cfg(not(feature = "desktop"))]
+        let _ = field;
+        #[cfg(feature = "desktop")]
+        let started = Instant::now();
+        let value = work();
+        #[cfg(feature = "desktop")]
+        if let Some(meter) = &self.meter {
+            let ms = started.elapsed().as_millis() as u64;
+            let mut state = meter.lock().unwrap_or_else(|e| e.into_inner());
+            if state
+                .diagnostics
+                .get(field)
+                .and_then(|v| v.as_u64())
+                .is_none_or(|previous| ms > previous)
+            {
+                state.diagnostics.insert(field.into(), ms.into());
+            }
+        }
+        value
     }
     pub(super) fn batch(&self, count: usize) -> Option<Batch> {
         let meter = self.meter.as_ref().filter(|_| count > 1)?;
@@ -237,6 +269,20 @@ impl Job {
                     .clone()
             })
             .unwrap_or_default()
+    }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn finished_work(&self, start: Instant, end: Instant) {
+        if let Some(meter) = &self.meter {
+            meter.lock().unwrap_or_else(|e| e.into_inner()).worker = Some((start, end));
+        }
+    }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn work_times(&self) -> Option<(Instant, Instant)> {
+        self.meter
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .worker
     }
     /// Only provider labels are retained. Never put a URL, token, invite or
     /// a local address in the display meter.
@@ -401,6 +447,47 @@ impl ResponseProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn a_wait_before_the_write_is_not_reported_as_a_disk_delay() {
+        use crate::job::downloads::Origin;
+        let job = Job::observed();
+        let order = job.schedule(2, |_| ("secret-file", Origin::Server, Some(99)));
+        let worker = order.claim().unwrap().1;
+        let response = worker.response(Some(99), "Your server").unwrap();
+        response.sample_pause(Duration::from_secs(4));
+        drop(worker.placing_file());
+        drop(order);
+        assert_eq!(job.facts()["localWriteDuringPause"], false);
+        assert!(job.facts()["longestPauseMs"].as_u64().unwrap() >= 4000);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn two_slow_shared_files_leave_one_anonymous_pause_summary() {
+        use crate::job::downloads::{Origin, Stage};
+        let job = Job::observed();
+        let order = job.schedule(2, |_| ("private.jar", Origin::Server, Some(4096)));
+        for i in 0..2 {
+            let worker = order.claim().unwrap().1;
+            let mut response = worker.response(Some(4096), "Your server").unwrap();
+            response.received(4096);
+            if i == 0 {
+                let write = worker.placing_file().unwrap();
+                response.sample_pause(Duration::from_secs(3));
+                drop(write);
+            }
+            worker.stage_file(Stage::Staged);
+        }
+        drop(order);
+        let data = job.facts();
+        assert_eq!(data.get("batchFiles"), Some(&serde_json::json!(2)));
+        assert_eq!(data["batchReceivedBytes"], 8192);
+        assert_eq!(data["localWriteDuringPause"], true);
+        assert!(data["longestPauseMs"].as_u64().unwrap() >= 3000);
+        assert!(!serde_json::to_string(&data).unwrap().contains("private"));
+    }
 
     #[cfg(feature = "desktop")]
     #[test]

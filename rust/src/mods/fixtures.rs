@@ -3,6 +3,144 @@ use crate::storage::write_json;
 use sha2::{Digest, Sha512};
 use std::io::Write;
 mod pins;
+/// Local performance test. Source files are only read, all changes are
+/// inside the temporary host and the checks never start Java.
+#[cfg(feature = "desktop")]
+#[test]
+#[ignore = "Compare repeated mod reviews using a local JAR corpus"]
+fn repeated_review_timings() -> Result<()> {
+    use std::time::Instant;
+    let jars = std::env::var_os("MC_QA_BENCH_JARS").context("Set MC_QA_BENCH_JARS")?;
+    let mut sources = Vec::new();
+    for entry in fs::read_dir(jars)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() && entry.path().extension().is_some_and(|x| x == "jar") {
+            sources.push(entry.path());
+        }
+    }
+    sources.sort();
+    sources.truncate(400);
+    ensure!(!sources.is_empty());
+    for (count, runs) in [(sources.len(), 40), (400, 12)] {
+        let tmp = tempfile::tempdir()?;
+        let root = Root::open(tmp.path())?;
+        let mods = root.dir("mods")?;
+        for i in 0..count {
+            let path = mods.child(&format!("item-{i}.jar"))?;
+            fs::copy(&sources[i % sources.len()], &path)?;
+            if i >= sources.len() {
+                // Force distinct hashes even for repeated examples.
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)?
+                    .write_all(&i.to_le_bytes())?;
+            }
+        }
+        let job = Job::observed();
+        let store = Store::new(&root, Kind::Server);
+        let before = store.list(Location::Mods, &job)?;
+        ensure!(before.len() == count);
+        for pass in 0..runs {
+            for cached in [pass % 2 == 1, pass % 2 == 0] {
+                let t = Instant::now();
+                let parsed = cached.then(|| ReviewJars::from_listing(&before));
+                let prep = t.elapsed().as_micros();
+                let current = if let Some(parsed) = &parsed {
+                    Store::new(&root, Kind::Server)
+                        .for_review(parsed)
+                        .list(Location::Mods, &job)?
+                } else {
+                    store.list(Location::Mods, &job)?
+                };
+                let us = t.elapsed().as_micros();
+                ensure!(current.len() == count);
+                for (a, b) in current.iter().zip(&before) {
+                    ensure!(a.sha256 == b.sha256 && a.name == b.name && a.file == b.file);
+                    ensure!(a.info.id == b.info.id && a.info.version == b.info.version);
+                    ensure!(
+                        a.info.provides == b.info.provides && a.info.required == b.info.required
+                    );
+                    ensure!(
+                        a.info.optional == b.info.optional
+                            && a.info.fabric_rules == b.info.fabric_rules
+                    );
+                    ensure!(a.mod_icon().is_some() == b.mod_icon().is_some());
+                }
+                println!("REVIEW,{count},{pass},{cached},{prep},{us}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn review_reuses_only_matching_jar_details_and_always_reads_new_state() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = Root::open(tmp.path())?;
+    let dir = root.dir("mods")?;
+    let path = dir.child("first.jar")?;
+    let write = |id: &str| -> Result<()> {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path)?);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("fabric.mod.json", options)?;
+        zip.write_all(
+            serde_json::to_string(&json!({"id":id,"name":id,"version":"1.0","icon":"art.png"}))?
+                .as_bytes(),
+        )?;
+        zip.start_file("art.png", options)?;
+        zip.write_all(b"icon")?;
+        zip.finish()?;
+        Ok(())
+    };
+    write("original")?;
+    let job = Job::observed();
+    let list = Store::new(&root, Kind::Server);
+    let mut before = list.list(Location::Mods, &job)?;
+    // A marker confined to the earlier in-memory parse lets this test
+    // distinguish an actual hit from a second identical archive read.
+    before[0].info.name = "cached".into();
+    let mut locked = before.clone();
+    locked[0].managed = true;
+    let unverified = ReviewJars::from_listing(&locked);
+    let actual = Store::new(&root, Kind::Server)
+        .for_review(&unverified)
+        .list(Location::Mods, &job)?;
+    assert_eq!(
+        actual[0].info.name, "original",
+        "Pack display hashes may be provisional"
+    );
+    let parsed = ReviewJars::from_listing(&before);
+    let review = Store::new(&root, Kind::Server).for_review(&parsed);
+    let metadata = root
+        .dir("minecraft-core-manifests")?
+        .child("first.jar.json")?;
+    write_json(
+        &metadata,
+        &json!({"name":"renamed","projectId":"p","sha256":before[0].sha256}),
+    )?;
+    let disabled = dir.child("first.jar.disabled")?;
+    fs::rename(&path, &disabled)?;
+    let item = review.list(Location::Mods, &job)?.remove(0);
+    assert_eq!(item.info.name, "cached");
+    assert_eq!(item.name, "renamed");
+    assert!(!item.enabled);
+    assert_eq!(item.project_id, "p");
+    assert_eq!(item.mod_icon().unwrap().read().unwrap(), b"icon");
+    fs::rename(&disabled, &path)?;
+    write("replaced")?;
+    let replaced = review.list(Location::Mods, &job)?.remove(0);
+    assert_eq!(item.bytes, replaced.bytes);
+    assert_ne!(item.sha256, replaced.sha256);
+    assert_eq!(replaced.info.id, "replaced");
+    assert!(replaced.project_id.is_empty());
+    assert!(replaced.enabled);
+    fs::remove_file(&path)?;
+    assert!(review.list(Location::Mods, &job)?.is_empty());
+    Ok(())
+}
+
 pub(crate) fn seed(root: &Root, file: &str, id: &str) -> Result<()> {
     root.dir("mods")?;
     root.dir("minecraft-core-manifests")?;
@@ -13,6 +151,23 @@ pub(crate) fn seed(root: &Root, file: &str, id: &str) -> Result<()> {
             file.trim_end_matches(".disabled")
         ))?,
         &json!({"name":file,"versionNumber":"1","projectId":id,"versionId":if id.is_empty(){""}else{"previous"}}),
+    )
+}
+
+pub(crate) fn duplicate_fixture(root: &Root, file: &str, version: &str) -> Result<()> {
+    seed(root, file, "widget-project")?;
+    let path = root.child(&format!("mods/{file}"))?;
+    let mut z = zip::ZipWriter::new(fs::File::create(&path)?);
+    z.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+    write!(
+        z,
+        "{}",
+        json!({"id":"widget","version":version,"name":"Widget"})
+    )?;
+    z.finish()?;
+    write_json(
+        &root.child(&format!("minecraft-core-manifests/{file}.json"))?,
+        &json!({"name":"Widget","projectId":"widget-project","versionId":version,"versionNumber":version,"sha256":sha256(&path)?}),
     )
 }
 
@@ -154,6 +309,74 @@ fn release_labels_do_not_replace_the_mod_name_in_receipts_or_on_disk() -> Result
 }
 
 #[test]
+fn pack_titles_follow_the_installed_version_in_the_library_and_host_offer() -> Result<()> {
+    use crate::management::{Management, Session};
+    let tmp = tempfile::tempdir()?;
+    let root = Root::open(tmp.path())?;
+    let host = root.dir("host")?;
+    let profile = root.dir("profile")?;
+    crate::profile::Server {
+        version: Some("1.21.1".into()),
+        network_access: "loopback".into(),
+        ..Default::default()
+    }
+    .save(&host)?;
+    let store = Store::new(&host, Kind::Server);
+    let service = Management::start(&profile, &host, "test", "127.0.0.1:0".parse()?)?;
+    let peer = Session::register(&service.invite("127.0.0.1")?, "guest", "Guest")?;
+    for (location, old, current, number, title) in [
+        (
+            Location::Resources,
+            "Sample 64x - Release 3",
+            "Sample 64x - Release 8.zip",
+            "Release-8-Winter",
+            "Sample 64x",
+        ),
+        (
+            Location::Shaders,
+            "Sample Sky v2.1",
+            "Sample Sky v2.2.zip",
+            "2.2",
+            "Sample Sky",
+        ),
+    ] {
+        let name = location.folder();
+        let zip = host.dir(&format!("client/{name}"))?.child(current)?;
+        fs::write(&zip, b"test pack")?;
+        let digest = sha256(&zip)?;
+        host.dir("client/minecraft-core-manifests")?;
+        let receipt = host.child(&store.manifest(location, current)?)?;
+        let record = json!({"source":"modrinth","projectId":"project","versionId":"current","name":old,
+            "versionNumber":number,"releaseName":"Winter update","fileName":current,"required":true,"sha256":digest});
+        write_json(&receipt, &record)?;
+        let before = fs::read(&receipt)?;
+        let row = store.list(location, &Job::default())?.remove(0);
+        let offers = peer.assets(name)?;
+        let release = Release {
+            project: "project".into(),
+            id: "current".into(),
+            file: current.into(),
+            name: "Winter update".into(),
+            number: number.into(),
+            kind: location.kind().into(),
+            ..Default::default()
+        };
+        let mut updated = json!({});
+        apply_match(&mut updated, &release, Some(old));
+        assert_eq!(row.name, title);
+        assert_eq!(updated["name"], title);
+        assert_eq!(row.version, number);
+        assert_eq!(offers[0]["name"], title);
+        assert_eq!(offers[0]["versionNumber"], number);
+        assert_eq!(offers[0]["required"], true);
+        assert_eq!(fs::read(&receipt)?, before);
+        assert_eq!(sha256(&zip)?, digest);
+    }
+    service.stop();
+    Ok(())
+}
+
+#[test]
 fn existing_release_labels_are_repaired_without_changing_user_files() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let base = Root::open(tmp.path())?;
@@ -281,6 +504,33 @@ fn real_mod_titles_survive_an_update_and_reloading_older_records() -> Result<()>
             release.name, reopened.name, reopened.version
         );
     }
+    Ok(())
+}
+
+#[test]
+fn duplicate_releases_in_one_folder_are_not_an_update_to_an_installed_file() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = Root::open(tmp.path())?;
+    let client = root.dir("client")?;
+    seed(&client, "old.jar", "update")?;
+    seed(&client, "new.jar", "update")?;
+    let job = Job::default();
+    let store = Store::new(&root, Kind::Server);
+    let mut rows = store.list(Location::Shared, &job)?;
+    for item in &mut rows {
+        item.info.id = "real_mod".into();
+        if item.file == "new.jar" {
+            item.version_id = "new".into();
+        }
+    }
+    let latest = cached(&root)?;
+    let check = |items: &[Item]| updates_with(&root, items, &job, |_, _| Ok(vec![latest.clone()]));
+    assert!(check(&rows)?.is_empty());
+    rows.reverse();
+    assert!(check(&rows)?.is_empty());
+    // The server copy and the player copy are intentionally independent.
+    rows[0].location = Location::Mods;
+    assert_eq!(check(&rows)?.len(), 1);
     Ok(())
 }
 

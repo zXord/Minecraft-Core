@@ -412,9 +412,10 @@ impl Transition {
             }
         }
         store.extend_disabled(batch, &disabled)?;
+        let mut retired = replacements::Replacements::default();
         for (side, version, item) in updates {
             job.check()?;
-            writer.add(
+            let installed = writer.add(
                 batch,
                 side,
                 &stage.child(&version.file)?,
@@ -422,8 +423,11 @@ impl Transition {
                 item,
                 false,
             )?;
+            if let Some(old) = item {
+                retired.record(old, &installed);
+            }
         }
-        Ok(())
+        retired.stage(root, batch)
     }
 }
 

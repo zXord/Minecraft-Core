@@ -730,6 +730,7 @@ fn preferred<'a>(list: &'a [Release], mc: &str, loader: &str) -> Option<&'a Rele
 impl Desktop {
     fn install_from_result(&mut self, project: Hit) -> Result<()> {
         let instance = self.selected()?.clone();
+        let jars = mods::ReviewJars::from_listing(&self.content.data.items);
         let server = instance.kind == Kind::Server;
         let runtime = self.content.data.rt.clone();
         let target = self.content.destinations();
@@ -744,7 +745,7 @@ impl Desktop {
             "Installing files",
             move |hub, job| {
                 let root = instance.root()?;
-                let store = Store::new(&root, instance.kind);
+                let store = Store::new(&root, instance.kind).for_review(&jars);
                 market::lookup(&job, &project, kind, &mc, &loader);
                 let mut release = if let Some(release) = visible {
                     job.annotate(serde_json::json!({"usedOpenHistory":true}));

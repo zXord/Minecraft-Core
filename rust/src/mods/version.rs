@@ -5,6 +5,79 @@ use serde_json::Value;
 
 const JAR_VERSION: &str = "${file.jarVersion}";
 
+/// An older host may retain the previous ZIP's version in its project name.
+/// Only shorten an explicit release label when the file and the recorded
+/// version agree. Numbers in project names and user labels stay intact.
+pub(crate) fn asset_name<'a>(data: &'a Value, file: &str) -> Option<&'a str> {
+    let title = data["name"].as_str().filter(|s| !s.is_empty())?;
+    if data["source"].as_str().is_some_and(|v| v != "modrinth")
+        || data["beforeManualMatch"].is_object()
+        || ["projectId", "versionId"]
+            .iter()
+            .any(|k| data[*k].as_str().is_none_or(str::is_empty))
+    {
+        return Some(title);
+    }
+    Some(archive_title(
+        title,
+        file,
+        recorded(data).unwrap_or_default(),
+    ))
+}
+
+pub(super) fn archive_title<'a>(title: &'a str, file: &str, version: &str) -> &'a str {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(.+?)[ _-]+(release|version|v)[ _-]*([0-9]+(?:\.[0-9]+)*)$").unwrap()
+    });
+    static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:(?:release|version|v)[ _-]*)?([0-9]+(?:\.[0-9]+)*)(?:$|[ _+-])")
+            .unwrap()
+    });
+    if let Some((stem, ext)) = file.rsplit_once('.')
+        && ext.eq_ignore_ascii_case("zip")
+        && let Some(previous) = LABEL.captures(title)
+        && let Some(current) = LABEL.captures(stem)
+        && previous[1].eq_ignore_ascii_case(&current[1])
+        && previous[2].eq_ignore_ascii_case(&current[2])
+        && previous[3] != current[3]
+        && let Some(number) = NUMBER.captures(version)
+        && number[1] == current[3]
+    {
+        return previous.get(1).unwrap().as_str();
+    }
+    title
+}
+
+#[test]
+fn pack_titles_preserve_project_numbers_manual_names_and_ambiguous_matches() {
+    use serde_json::json;
+    let file = "Alpine 32x - Release 12.zip";
+    let mut data = json!({"source":"modrinth", "projectId":"sample", "versionId":"winter",
+        "versionNumber":"Release-12-Winter", "name":"Alpine 32x - Release 1"});
+    assert_eq!(asset_name(&data, file), Some("Alpine 32x"));
+    for name in [
+        "Alpine 32x",
+        "Alpine 32x - Release 12",
+        "Other 32x - Release 1",
+        "Alpine 32x V2",
+        "Alpine 32x 2020",
+    ] {
+        data["name"] = name.into();
+        assert_eq!(asset_name(&data, file), Some(name));
+    }
+    let old = "Alpine 32x - Release 1";
+    data["name"] = old.into();
+    assert_eq!(asset_name(&data, "Alpine 32x - Release 2.zip"), Some(old));
+    assert_eq!(asset_name(&data, "Alpine 32x - Release 12.jar"), Some(old));
+    data["source"] = "manual".into();
+    assert_eq!(asset_name(&data, file), Some(old));
+    data["source"] = "modrinth".into();
+    data["beforeManualMatch"] = json!({});
+    assert_eq!(asset_name(&data, file), Some(old));
+}
+
 pub(crate) fn recorded(data: &Value) -> Option<&str> {
     data["versionNumber"]
         .as_str()

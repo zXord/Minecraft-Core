@@ -16,6 +16,10 @@ pub use details::Details;
 mod settings;
 pub use settings::{Filter, Format, Level, Settings};
 mod export;
+#[cfg(feature = "desktop")]
+mod writer;
+#[cfg(all(test, feature = "desktop"))]
+mod writer_tests;
 // Each free-text field can contain 4,096 four-byte characters. Keep room
 // for all five, structured context, and metadata written by record_details.
 const MAX_LINE: usize = 128 * 1024;
@@ -46,12 +50,18 @@ pub struct Entry {
 pub struct Log {
     folder: Option<Root>,
     entries: VecDeque<Entry>,
-    size: u64,
+    file: LogFile,
+    #[cfg(feature = "desktop")]
+    writer: Option<writer::Writer>,
     // Retain a bounded tail in order while the folder is unavailable.
     pending: usize,
-    needs_separator: bool,
     last_id: u64,
     settings: Settings,
+}
+#[derive(Clone, Copy, Default)]
+struct LogFile {
+    size: u64,
+    needs_separator: bool,
 }
 pub fn scrub(text: &str) -> String {
     // Also cover header syntax and diagnostic values printed with spaces
@@ -167,13 +177,13 @@ impl Log {
             if expired(meta.modified()?, &log.settings) {
                 atomic(&path, |_| Ok(()))?;
             } else {
-                log.size = meta.len();
-                if log.size > 0 {
+                log.file.size = meta.len();
+                if log.file.size > 0 {
                     let mut file = File::open(&path)?;
                     file.seek(SeekFrom::End(-1))?;
                     let mut last = [0];
                     file.read_exact(&mut last)?;
-                    log.needs_separator = last[0] != b'\n';
+                    log.file.needs_separator = last[0] != b'\n';
                 }
                 log.load_tail(&path, &mut budget)?;
             }
@@ -247,7 +257,31 @@ impl Log {
         self.last_id
     }
     pub fn unsaved(&self) -> bool {
+        #[cfg(feature = "desktop")]
+        if self.writer.as_ref().is_some_and(writer::Writer::stopped) {
+            return true;
+        }
         self.folder.is_none() || self.pending != 0
+    }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn write_in_background(&mut self) {
+        self.writer.get_or_insert_default();
+    }
+    #[cfg(feature = "desktop")]
+    pub(crate) fn drain_writer(&mut self) {
+        let Some(writer) = &mut self.writer else {
+            return;
+        };
+        if let Some((file, saved)) = writer.drain() {
+            self.file = file;
+            // An error may have left more than one record in the queue.
+            self.pending = self
+                .entries
+                .iter()
+                .rev()
+                .take_while(|row| row.details.id.unwrap_or_default() > saved)
+                .count();
+        }
     }
     /// Reopen this profile and append only the retained, unsaved records.
     /// Never renumber a live record. A pending notice may point straight at it.
@@ -260,6 +294,14 @@ impl Log {
                 profile.child("logs")? == folder.path(),
                 "Select the original log folder."
             );
+        }
+        #[cfg(feature = "desktop")]
+        {
+            ensure!(
+                self.writer.as_ref().is_none_or(writer::Writer::idle),
+                "The log is still saving. Retry in a moment."
+            );
+            self.drain_writer();
         }
         let mut disk = Self::configured(profile, settings)?;
         while self.pending != 0 {
@@ -278,6 +320,10 @@ impl Log {
                 );
             }
             self.pending -= 1;
+        }
+        #[cfg(feature = "desktop")]
+        {
+            disk.writer = self.writer.take();
         }
         *self = disk;
         Ok(())
@@ -342,36 +388,11 @@ impl Log {
     }
     fn append(&mut self, entry: &Entry) -> Result<()> {
         if let Some(dir) = &self.folder {
-            let mut line = serde_json::to_vec(entry)?;
-            line.push(b'\n');
-            let path = dir.child(FILE)?;
-            if self.size + line.len() as u64 > self.settings.max_file_size * (1 << 20) {
-                let archived = dir.child(&format!(
-                    "application-{}.jsonl",
-                    uuid::Uuid::new_v4().simple()
-                ))?;
-                ensure!(!archived.try_exists()?, "Log archive already exists");
-                if path.try_exists()? {
-                    ensure!(
-                        path.is_file(),
-                        "The application log path must point to a file."
-                    );
-                    fs::rename(&path, archived)?;
-                }
-                self.size = 0;
-                self.needs_separator = false;
-                retain(dir, &self.settings)?;
+            #[cfg(feature = "desktop")]
+            if let Some(writer) = &mut self.writer {
+                return writer.queue(dir, self.file, entry, &self.settings);
             }
-            if self.needs_separator {
-                line.insert(0, b'\n');
-            }
-            OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(path)?
-                .write_all(&line)?;
-            self.needs_separator = false;
-            self.size += line.len() as u64;
+            self.file.append(dir, entry, &self.settings)?;
         }
         Ok(())
     }
@@ -389,6 +410,8 @@ impl Log {
         Ok(())
     }
     pub fn clear(&mut self) -> Result<()> {
+        #[cfg(feature = "desktop")]
+        self.drain_writer();
         if let Some(dir) = &self.folder {
             for (_, path) in archives(dir)? {
                 fs::remove_file(path)?;
@@ -396,8 +419,43 @@ impl Log {
             atomic(&dir.child(FILE)?, |_| Ok(()))?;
         }
         self.clear_memory();
+        self.file = LogFile::default();
+        Ok(())
+    }
+}
+
+impl LogFile {
+    fn append(&mut self, dir: &Root, entry: &Entry, settings: &Settings) -> Result<()> {
+        let mut line = serde_json::to_vec(entry)?;
+        line.push(b'\n');
+        let path = dir.child(FILE)?;
+        if self.size + line.len() as u64 > settings.max_file_size * (1 << 20) {
+            let archived = dir.child(&format!(
+                "application-{}.jsonl",
+                uuid::Uuid::new_v4().simple()
+            ))?;
+            ensure!(!archived.try_exists()?, "Log archive already exists");
+            if path.try_exists()? {
+                ensure!(
+                    path.is_file(),
+                    "The application log path must point to a file."
+                );
+                fs::rename(&path, archived)?;
+            }
+            self.size = 0;
+            self.needs_separator = false;
+            retain(dir, settings)?;
+        }
+        if self.needs_separator {
+            line.insert(0, b'\n');
+        }
+        OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)?
+            .write_all(&line)?;
         self.needs_separator = false;
-        self.size = 0;
+        self.size += line.len() as u64;
         Ok(())
     }
 }

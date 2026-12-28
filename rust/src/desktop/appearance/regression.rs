@@ -1533,6 +1533,36 @@ fn the_active_transfer_and_the_queue_each_show_their_own_source() -> Result<()> 
 }
 
 #[test]
+fn shared_downloads_never_round_a_partial_transfer_to_zero_or_complete() -> Result<()> {
+    for (w, h) in [(778, 544), (1200, 800)] {
+        let v = frame("transfers-partial", w, h)?;
+        v.horizontal(&["4.0 KB of 2.0 MB", "<1%"]);
+        v.horizontal(&["2.1 MB of 2.1 MB", "99%"]);
+        assert_eq!(v.count("0%"), 0);
+        v.absent("100%");
+    }
+    Ok(())
+}
+
+#[test]
+fn stalled_rows_describe_each_files_current_step_even_on_a_retry() -> Result<()> {
+    for (w, h) in [(778, 544), (1200, 800)] {
+        let v = frame("transfers-slow", w, h)?;
+        v.vertical(&[
+            "Blue-Skies-1.2.0.jar",
+            "Waiting for data…",
+            "Core-Library-1.2.jar",
+            "Saving file…",
+        ]);
+        v.horizontal(&["4.0 KB of 2.0 MB", "<1%"]);
+        v.horizontal(&["2.1 MB of 2.1 MB", "100%"]);
+        assert_eq!(v.count("0%"), 0);
+        v.absent("Retrying · attempt 2");
+    }
+    Ok(())
+}
+
+#[test]
 fn download_error_dims_the_background_and_offers_retry() -> Result<()> {
     let v = frame("transfers-error", 1200, 800)?;
     let background = v.edge_contrast(v.label("Core Launcher").expand(2.));

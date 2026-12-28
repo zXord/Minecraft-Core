@@ -338,6 +338,15 @@ impl Batch {
         );
         self.put(path, &data)
     }
+    pub(crate) fn json_checked(
+        &mut self,
+        path: &str,
+        value: &impl Serialize,
+        expected: Option<&str>,
+    ) -> Result<()> {
+        self.json(path, value)?;
+        self.check_before(path, expected)
+    }
     pub fn copy(&mut self, path: &str, src: &Path) -> Result<()> {
         self.stage(path, |p| {
             atomic(p, |out| {
@@ -375,6 +384,26 @@ impl Batch {
     pub(crate) fn remove_checked(&mut self, path: &str, digest: &str) -> Result<()> {
         self.remove(path)?;
         self.check_before(path, Some(digest))
+    }
+    /// Retire a reviewed file reversibly. A previous identical recovery copy
+    /// is reusable, but a different one must never be overwritten.
+    pub(crate) fn preserve_checked(
+        &mut self,
+        path: &str,
+        digest: &str,
+        target: &str,
+    ) -> Result<()> {
+        match fingerprint(&self.root.child(target)?)? {
+            None => self.copy_checked(target, &self.root.child(path)?, None, digest)?,
+            Some(existing) => {
+                ensure!(
+                    existing == digest,
+                    "A saved copy of {path} is different. Check the recovery folder."
+                );
+                self.verified_input(target, digest)?;
+            }
+        }
+        self.remove_checked(path, digest)
     }
     pub fn remove(&mut self, path: &str) -> Result<()> {
         self.stage(path, |_| Ok(None))

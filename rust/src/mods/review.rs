@@ -59,10 +59,17 @@ impl Proposal {
                         || item.project_id == file.project)
             });
             let Some(old) = existing.next() else { continue };
-            let exact = !file.project.is_empty()
-                && old.project_id == file.project
-                && !old.managed
-                && existing.next().is_none();
+            if let Some(other) = existing.next() {
+                self.conflicts.push(format!(
+                    "{} and {} both match {} in {}. Keep one copy or correct the match in Content.",
+                    old.file,
+                    other.file,
+                    file.name,
+                    group.location.title()
+                ));
+                continue;
+            }
+            let exact = !file.project.is_empty() && old.project_id == file.project && !old.managed;
             if exact && index == 0 && group.replace.is_some() {
                 continue;
             }
@@ -81,7 +88,7 @@ impl Proposal {
             let reason = if old.managed {
                 "is managed by the host. Ask the host to update it."
             } else {
-                "is already installed. Check for duplicate files or review its Modrinth match."
+                "is already installed. Check its Modrinth match in Content."
             };
             self.conflicts.push(format!(
                 "{} in {} {reason}",

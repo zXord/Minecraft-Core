@@ -1,7 +1,7 @@
 //! Keep the results of client-only version checks across tab changes. A scan
 //! belongs to one instance, one target runtime and one set of host file names.
 use super::*;
-use crate::mods::{Item, Location, Store, compatibility::Review};
+use crate::mods::{Item, Store, compatibility::Review};
 mod dialog;
 
 struct Scan {
@@ -127,7 +127,7 @@ impl Desktop {
         interactive: bool,
     ) -> Result<()> {
         ensure!(!self.friend.matching(), "Use the matching client pack");
-        let root = self.root()?;
+        let instance = self.selected()?.clone();
         let check = &mut self.friend.compatibility;
         check.track(&rt, &offered);
         check.clear();
@@ -142,9 +142,10 @@ impl Desktop {
         });
         std::thread::spawn(move || {
             let read = || -> Result<Review> {
+                let root = instance.root()?;
                 let list = match items {
                     Some(v) => v,
-                    None => Store::new(&root, Kind::Client).list(Location::Mods, &job)?,
+                    None => Review::personal_files(&root, &offered, &job)?,
                 };
                 Review::check(&root, &rt, &list, &offered, &hub.web, &job)
             };
@@ -206,7 +207,6 @@ impl Desktop {
             .report
             .clone()
             .context("Refresh the mod list first.")?;
-        let root = self.root()?;
         ensure!(
             !self.hub.active(&self.id()),
             "Stop the client before changing mods"
@@ -218,6 +218,7 @@ impl Desktop {
                 "Updating client mods"
             },
             move |hub, job| {
+                let root = item.root()?;
                 let info;
                 let (rt, offered) = if let Some(session) = &session {
                     info = session.info_with(&job)?;

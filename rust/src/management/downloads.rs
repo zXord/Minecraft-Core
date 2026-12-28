@@ -4,7 +4,7 @@ use super::{Batch, Job, Root, Session, SharedDownload, check_content, hashes_wit
 use crate::{
     control::Source,
     job::downloads::{Origin, Stage},
-    net::Artifact,
+    net::{Artifact, transfer::read_block},
     storage::optional_meta,
 };
 use anyhow::{Context, Result, ensure};
@@ -12,6 +12,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
+    io::{Read, Write},
     path::Path,
 };
 
@@ -22,6 +23,44 @@ pub(super) struct Offer<'a> {
     md5: &'a str,
     sha: Option<&'a str>,
     row: &'a Value,
+}
+
+// A network read can return just a few KiB. Finish a typical mod in memory
+// before touching the synced folder. Large files still stream, with at most
+// four bounded buffers per server queue. The transaction verifies the staged
+// bytes and rechecks them at publication, as it does for provider downloads.
+fn receive(
+    mut input: impl Read,
+    mut remaining: u64,
+    job: &Job,
+    mut save: impl FnMut(&[u8], bool) -> Result<()>,
+) -> Result<()> {
+    const BLOCK: u64 = 4 << 20;
+    job.check()?;
+    let mut buffer = vec![0; remaining.min(BLOCK) as usize];
+    loop {
+        let count = remaining.min(BLOCK) as usize;
+        let last = remaining <= BLOCK;
+        job.measure_max("longestServerReadMs", || -> Result<()> {
+            let filled = read_block(&mut input, &mut buffer[..count], job)?;
+            ensure!(filled == count, "Server download ended early");
+            if last {
+                ensure!(
+                    read_block(&mut input, &mut [0], job)? == 0,
+                    "Server download exceeds the advertised size"
+                );
+            }
+            Ok(())
+        })?;
+        job.check()?;
+        let _local = job.placing_file();
+        job.measure_max("longestFileWriteMs", || save(&buffer[..count], last))?;
+        job.check()?;
+        if last {
+            return Ok(());
+        }
+        remaining -= count as u64;
+    }
 }
 
 impl<'a> Offer<'a> {
@@ -181,9 +220,8 @@ impl Transfer<'_> {
             format!("/api/assets/download/{}/{safe}", self.kind)
         };
         let server = SharedDownload(Source::Server);
-        let response = self
-            .session
-            .get(&path, job)
+        let response = job
+            .measure_max("longestServerResponseMs", || self.session.get(&path, job))
             .map_err(|e| server.classify(e))?;
         if response.status() == reqwest::StatusCode::FORBIDDEN {
             return Err(super::DownloadsDisabled.into());
@@ -191,11 +229,25 @@ impl Transfer<'_> {
         if !response.status().is_success() {
             return Err(anyhow::anyhow!("Host could not send {}", offer.name)).context(server);
         }
-        let mut out = File::create_new(stage)?;
-        crate::archive::copy_bounded(response, &mut out, offer.size, job)
-            .map_err(|e| server.classify(e))?;
-        out.sync_all()?;
-        Ok(())
+        ensure!(
+            response
+                .content_length()
+                .is_none_or(|size| size == offer.size),
+            "Server file size changed. Refresh and review the files again."
+        );
+        let mut output = None;
+        receive(response, offer.size, job, |block, last| {
+            let file = match &mut output {
+                Some(file) => file,
+                None => output.insert(File::create_new(stage)?),
+            };
+            file.write_all(block)?;
+            if last {
+                file.sync_all()?;
+            }
+            Ok(())
+        })
+        .map_err(|e| server.classify(e))
     }
 
     pub(super) fn stage(
@@ -267,7 +319,8 @@ impl Transfer<'_> {
                     self.fetch_from_host(file, &stage, worker)?;
                 }
                 worker.stage_file(Stage::Verifying);
-                let hashes = hashes_with(&stage, Some(worker))?;
+                let hashes = worker
+                    .measure_max("longestFileCheckMs", || hashes_with(&stage, Some(worker)))?;
                 ensure!(
                     file.matches(stage.metadata()?.len(), &hashes),
                     "{} failed verification",
@@ -310,6 +363,107 @@ impl Transfer<'_> {
 mod tests {
     use super::*;
     use crate::{job::downloads::Tracker, management::Management, profile::Server};
+
+    #[test]
+    fn reject_short_and_oversized_bodies_before_saving_the_last_block() {
+        for (input, size) in [(b"short".as_slice(), 6), (b"excess", 5), (b"extra", 0)] {
+            let result = receive(input, size, &Job::observed(), |_, _| {
+                panic!("Unexpected file reached disk")
+            });
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn empty_and_exact_block_payloads_finish_once_and_release_the_writer() -> Result<()> {
+        for n in [0, 1, 4 << 20, 8 << 20] {
+            let job = Job::observed();
+            let mut total = 0;
+            let mut synced = false;
+            receive(std::io::repeat(1).take(n), n, &job, |part, last| {
+                assert!(!synced);
+                assert_eq!(job.traffic().local_writes, 1);
+                assert!(part.len() <= 4 << 20);
+                synced = last;
+                total += part.len() as u64;
+                Ok(())
+            })?;
+            assert!(synced);
+            assert_eq!(total, n);
+            assert_eq!(job.traffic().local_writes, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_and_write_errors_do_not_leave_a_file_marked_as_saving() {
+        let job = Job::observed();
+        let mut saves = 0;
+        let err = receive(std::io::repeat(1), 8 << 20, &job, |_, last| {
+            saves += 1;
+            assert!(!last);
+            job.cancel();
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "Operation cancelled");
+        assert_eq!(saves, 1);
+        assert_eq!(job.traffic().local_writes, 0);
+        let job = Job::observed();
+        let err = receive(&b"data"[..], 4, &job, |_, _| anyhow::bail!("Disk full")).unwrap_err();
+        assert_eq!(err.to_string(), "Disk full");
+        assert_eq!(job.traffic().local_writes, 0);
+    }
+
+    #[test]
+    fn a_shared_payload_does_not_issue_a_disk_write_per_network_fragment() -> Result<()> {
+        use std::io::{self, Read, Write};
+        struct Fragments(usize);
+        impl Read for Fragments {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let n = self.0.min(buffer.len()).min(4096);
+                self.0 -= n;
+                buffer[..n].fill(47);
+                Ok(n)
+            }
+        }
+        #[derive(Default)]
+        struct Sink {
+            writes: usize,
+            bytes: usize,
+        }
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                assert!(buf.iter().all(|&byte| byte == 47));
+                self.writes += 1;
+                self.bytes += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        for size in [2_085_418usize, 2_183_651, 9 * 1024 * 1024 + 7] {
+            let mut sink = Sink::default();
+            receive(
+                Fragments(size),
+                size as u64,
+                &Job::observed(),
+                |data, last| {
+                    sink.write_all(data)?;
+                    assert_eq!(last, sink.bytes == size);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(sink.bytes, size);
+            assert!(
+                sink.writes <= size.div_ceil(4 << 20),
+                "{} writes for {size} bytes",
+                sink.writes
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn launch_rechecks_new_host_requirements_and_rejects_damaged_assets() -> Result<()> {
@@ -356,6 +510,72 @@ mod tests {
             store.set_asset_required(&selected()?, false, &job)?;
             peer.verify_required_assets(&player, &job)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn restored_shared_update_cannot_return_to_the_player_or_an_old_link() -> Result<()> {
+        use crate::mods::{Location, Store, fixtures};
+        use crate::net::Web;
+        use crate::profile::Kind;
+        let tmp = tempfile::tempdir()?;
+        let base = Root::open(tmp.path())?;
+        let host = base.dir("host")?;
+        Server {
+            version: Some("1.21.1".into()),
+            allow_server_downloads: true,
+            ..Default::default()
+        }
+        .save(&host)?;
+        let side = host.dir("client")?;
+        fixtures::seed(&side, "prior.jar", "update")?;
+        let old = side.child("mods/prior.jar")?;
+        let receipt = side.child("minecraft-core-manifests/prior.jar.json")?;
+        let previous = std::fs::read(&old)?;
+        let metadata = std::fs::read(&receipt)?;
+        let job = Job::default();
+        let store = Store::new(&host, Kind::Server);
+        let before = store.list(Location::Shared, &job)?.remove(0);
+        let profile = base.dir("profile")?;
+        let release = fixtures::cached(&profile)?;
+        store.install(
+            &[Location::Shared],
+            &Web::new(&profile)?,
+            &release,
+            Some(&before),
+            &job,
+        )?;
+        assert!(!old.exists() && !receipt.exists());
+        // An external sync can restore the payload and its receipt independently.
+        std::fs::write(&old, &previous)?;
+        let manager = Management::start(&profile, &host, "qa", "127.0.0.1:0".parse()?)?;
+        let session = Session::register(&manager.invite("127.0.0.1")?, "user", "Player")?;
+        let route = "/api/mods/download/prior.jar?location=client";
+        for _ in 0..2 {
+            let info = session.info()?;
+            for key in ["requiredMods", "allClientMods"] {
+                let files = info[key].as_array().unwrap();
+                assert_eq!(files.len(), 1, "{key}");
+                assert_eq!(files[0]["fileName"], "new.jar");
+            }
+            assert_eq!(session.get(route, &job)?.status().as_u16(), 404);
+            assert_eq!(store.list(Location::Shared, &job)?.len(), 1);
+            assert_eq!(
+                std::fs::read(&old)?,
+                previous,
+                "Reading must not edit files"
+            );
+            std::fs::write(&receipt, &metadata)?;
+        }
+        let player = base.dir("player")?;
+        assert_eq!(session.sync(&player, &[], &job)?, 1);
+        assert_eq!(session.sync(&player, &[], &job)?, 0);
+        assert!(player.child("mods/new.jar")?.exists());
+        assert!(!player.child("mods/prior.jar")?.exists());
+        // A filename alone can never retire a replacement or a local edit.
+        std::fs::write(&old, b"different")?;
+        assert_eq!(store.list(Location::Shared, &job)?.len(), 2);
+        assert_eq!(session.get(route, &job)?.status().as_u16(), 200);
         Ok(())
     }
 

@@ -87,6 +87,19 @@ impl Offers {
                 None => crate::storage::sha256(path),
             }
         })?;
+        // Show verified recovered server copies under Repair, never again as
+        // unrelated personal updates. This only affects the current view.
+        for item in &mut data.items {
+            if item.enabled
+                && self
+                    .changes
+                    .replaced
+                    .get(&item.file)
+                    .is_some_and(|r| r.matches_previous(&item.sha256))
+            {
+                item.managed = true;
+            }
+        }
         data.remote = client::Table::new(self.files, &data.items, &self.changes);
         Ok(())
     }

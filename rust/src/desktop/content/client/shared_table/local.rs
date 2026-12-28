@@ -182,6 +182,12 @@ impl Desktop {
             }
             for (idx, entry) in list.iter().enumerate() {
                 let item = &self.content.data.items[entry.index];
+                let duplicate = self
+                    .content
+                    .data
+                    .index()
+                    .duplicates
+                    .contains_key(&entry.index);
                 if mods {
                     let i = usize::from(idx >= split);
                     if idx == 0 || idx == split {
@@ -265,8 +271,20 @@ impl Desktop {
                         tag(
                             ui,
                             cols.status,
-                            if item.enabled { "Enabled" } else { "Disabled" },
-                            if item.enabled { GOOD } else { MUTED },
+                            if duplicate {
+                                "Duplicate"
+                            } else if item.enabled {
+                                "Enabled"
+                            } else {
+                                "Disabled"
+                            },
+                            if duplicate {
+                                WARN
+                            } else if item.enabled {
+                                GOOD
+                            } else {
+                                MUTED
+                            },
                         );
                     }
                     tag(
@@ -279,7 +297,18 @@ impl Desktop {
                         },
                         DIM,
                     );
-                    if let Some((_, update)) = self
+                    if duplicate {
+                        if ActionStyle::Secondary.button(
+                            ui,
+                            cols.update.shrink2(vec2(6., 9.)),
+                            None,
+                            "Keep this",
+                            writable,
+                            12.,
+                        ) {
+                            event = Some(self.content.data.copy_choice(entry));
+                        }
+                    } else if let Some((_, update)) = self
                         .content
                         .updates
                         .iter()

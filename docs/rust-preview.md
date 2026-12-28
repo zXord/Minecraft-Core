@@ -232,6 +232,8 @@ The console and the web panel show two different memory readings. **Java** shows
    In **Library**, enabled mods appear first. Scroll to **Disabled mods** to turn one back on. On a joined client, **My Mods** counts extra local files separately from identical **Required Mods**. Use **Show required** to manage your existing local copies. A different or disabled copy stays visible.
 
    On a host, updating one file keeps the remaining offers in **Updates** or **Library**. **Check for updates** starts a fresh check. If a required library is disabled, review the proposed replacement and reactivation before confirming. Optional files are separate choices and can stay unchecked.
+
+   If two active copies in one folder are marked **Duplicate**, expand the version you want in **Content** and choose **Keep this**. Check the filenames before confirming. Core moves the other copies to recovery. On a joined client, **Repair mods** can clear an older copy without downloading the current file again.
 3. On a client, review the source of each download, open **Launch options** for memory settings and select **Play** when ready.
 4. In **Backups → Saved backups**, choose **World only** or **Full server** and select **Back up now**. Check the scope before restoring. Use **Cleanup** to preview which automatic backups would be removed.
 

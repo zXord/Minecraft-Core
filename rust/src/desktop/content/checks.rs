@@ -179,7 +179,7 @@ impl Desktop {
             return Ok(());
         }
         let list = self.content.data.items.clone();
-        let root = self.root()?;
+        let instance = self.selected()?.clone();
         let (mc, loader) = self.content.current_target();
         let runtime = self.content.data.rt.clone();
         let job = Job::default();
@@ -192,8 +192,9 @@ impl Desktop {
         self.content.checked_at = Some(Instant::now());
         let repaint = self.repaint.clone();
         std::thread::spawn(move || {
-            let result =
-                mods::updates_for(&root, &hub.web, &list, &mc, &loader, runtime.as_ref(), &job);
+            let result = instance.root().and_then(|root| {
+                mods::updates_for(&root, &hub.web, &list, &mc, &loader, runtime.as_ref(), &job)
+            });
             if tx.send(result).is_ok() {
                 repaint.request_repaint();
             }
@@ -218,12 +219,13 @@ impl Desktop {
         if requests.len() == 1 {
             return self.propose_for(first, updates.into_iter().next().map(|(item, _)| item));
         }
+        let jars = mods::ReviewJars::from_listing(&self.content.data.items);
         self.content.allow_incompatible = false;
         self.run(
             "Checking dependencies",
             move |hub, job| {
                 let root = instance.root()?;
-                let store = Store::new(&root, instance.kind);
+                let store = Store::new(&root, instance.kind).for_review(&jars);
                 let combined = store.propose_updates(&hub.web, &requests, &job)?;
                 ensure!(
                     !combined.conflicts.is_empty()
@@ -233,15 +235,17 @@ impl Desktop {
                             .all(|((item, _), request)| combined.covers_update(item, request)),
                     "The mod list changed. Check updates again."
                 );
-                let mut guide = review::Guide::load(
-                    &mods::Copies::default(),
-                    &combined,
-                    &first,
-                    instance.kind,
-                    Default::default(),
-                    &hub.web,
-                    &job,
-                )?;
+                let mut guide = job.measure_max("reviewDetailsMs", || {
+                    review::Guide::load(
+                        &mods::Copies::default(),
+                        &combined,
+                        &first,
+                        instance.kind,
+                        Default::default(),
+                        &hub.web,
+                        &job,
+                    )
+                })?;
                 if linked && guide.linked.is_none() {
                     guide.linked = Some(
                         "These mods need compatible versions of their shared libraries.".into(),

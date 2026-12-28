@@ -866,6 +866,48 @@ mod tests {
     }
 
     #[test]
+    fn ignoring_and_restoring_an_update_wait_for_the_worker_before_changing_badges() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = Root::open(dir.path())?;
+        let mut app = app(&root)?;
+        let host = app.root()?;
+        mods::fixtures::seed(&host, "demo.jar", "demo")?;
+        app.page = Page::Mods;
+        app.content.location = Location::Mods;
+        app.content.mode = Mode::Updates;
+        app.content.checked = true;
+        app.content.data = Listing::server(&host, Location::Mods, &Job::default())?;
+        app.fixture_server_updates()?;
+        assert_eq!(app.server.pending.count(), 1);
+        let finish = |app: &mut Desktop| {
+            assert!(app.busy(), "the event handler ran filesystem work inline");
+            let start = Instant::now();
+            while app.busy() {
+                assert!(start.elapsed() < Duration::from_secs(8));
+                app.dispatch();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        app.handle_row(RowAction::Ignore(
+            "demo.jar".into(),
+            "next".into(),
+            "2.0".into(),
+        ))?;
+        assert_eq!(app.server.pending.count(), 1);
+        finish(&mut app);
+        assert_eq!(app.server.pending.count(), 0);
+        assert_eq!(app.content.data.ignored, mods::ignored(&host)?);
+        assert!(app.content.data.ignored.contains_key("demo.jar"));
+        app.handle_row(RowAction::Unignore("demo.jar".into()))?;
+        assert!(app.content.data.ignored.contains_key("demo.jar"));
+        finish(&mut app);
+        assert!(app.content.updates.is_none());
+        assert!(app.content.data.ignored.is_empty());
+        assert!(mods::ignored(&host)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn single_update_in_a_library_of_400_preserves_the_other_399_and_the_scan_deadline()
     -> Result<()> {
         let dir = tempfile::tempdir()?;

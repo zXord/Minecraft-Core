@@ -264,6 +264,7 @@ impl Page<'_> {
             Vec::new()
         };
         let linked = mods::rows::linked_groups(&self.service.hub.web, &items, &updates);
+        let duplicates = mods::duplicates(&items);
         // Collect peers before the search filter hides any of them. Only
         // these rows need fresh catalog histories during review and submit.
         let mut peers = BTreeMap::<usize, String>::new();
@@ -442,7 +443,17 @@ impl Page<'_> {
                 esc(version)
             )?;
             let selection = hidden("contentType", category) + &hidden("pick.0", &review);
-            if let Some((_, release)) = updates.iter().find(|(v, _)| mods::rows::same(v, item)) {
+            if row
+                .members
+                .iter()
+                .any(|index| duplicates.contains_key(index))
+            {
+                html.push_str(
+                    "<span class=warning>Duplicate · Choose a copy in Core Launcher</span>",
+                );
+            } else if let Some((_, release)) =
+                updates.iter().find(|(v, _)| mods::rows::same(v, item))
+            {
                 let version = hidden("versionId", &release.id);
                 if editable {
                     let enable = !item.enabled && item.location.kind() == "mod";

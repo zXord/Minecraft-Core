@@ -17,6 +17,23 @@ use tokio::{
 };
 use tokio_util::io::StreamReader;
 
+/// Fill one bounded block or stop at EOF. HTTP reads can return a few KiB
+/// at a time. Progress and cancellation still run on every input fragment.
+pub(crate) fn read_block(source: &mut impl Read, buf: &mut [u8], job: &Job) -> Result<usize> {
+    let mut used = 0;
+    while used < buf.len() {
+        job.check()?;
+        match source.read(&mut buf[used..]) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    job.check()?;
+    Ok(used)
+}
+
 fn runtime() -> Result<&'static Runtime> {
     static NETWORK: OnceLock<io::Result<Runtime>> = OnceLock::new();
     NETWORK
