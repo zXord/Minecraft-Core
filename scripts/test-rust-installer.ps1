@@ -78,6 +78,28 @@ function Invoke-SetupCheck([string] $Mode, [string] $Reply, [string] $Expected, 
     if (Test-Path -LiteralPath $restarts) { throw 'An ordinary installer run unexpectedly opened the launcher.' }
     "Passed $Mode $Reply $Expected $Options"
 }
+function Invoke-LateReaderRemoval([switch]$Silent) {
+    # A reader can arrive between preflight and deleting the application.
+    [IO.File]::WriteAllText("$root\late-reader",'')
+    try {
+        if ($Silent) {
+            Invoke-SetupCheck remove allow '' @('/S')
+        } else {
+            Invoke-SetupCheck remove allow done
+        }
+    } finally {
+        # Allow the fixture to release the executable even on a regression.
+        $limit = [DateTime]::UtcNow.AddSeconds(3)
+        while (!(Test-Path -LiteralPath "$root\reader-finished") -and [DateTime]::UtcNow -lt $limit) {
+            Start-Sleep -Milliseconds 50
+        }
+    }
+    foreach ($name in 'reader-ready','reader-finished','late-reader') {
+        Remove-Item -LiteralPath (Join-Path $root $name)
+    }
+    Assert-ProgramFiles $false
+    "Passed uninstall after a late file lock, silent=$Silent."
+}
 function Invoke-AppUpdateCheck([string] $Installed, [switch] $AlreadyClosed, [switch] $FailRegistration) {
     # Match the command already sent by published native launchers. A wizard
     # would get "cancel" so success cannot depend on clicking Update again.
@@ -158,6 +180,16 @@ try {
 !macro RemoveShortcuts
     IfFileExists "__TEST_DIR__\App folder\minecraft-core.exe" +2 0
     Goto failed
+    IfFileExists "__TEST_DIR__\late-reader" 0 reader_done
+    Exec '"__TEST_DIR__\Test payload\minecraft-core.exe" --brief-lock'
+    IfErrors failed
+    StrCpy $4 100
+    wait_for_reader:
+    IfFileExists "__TEST_DIR__\reader-ready" reader_done
+    Sleep 20
+    IntOp $4 $4 - 1
+    StrCmp $4 0 failed wait_for_reader
+    reader_done:
 !macroend
 !macro UnregisterApp
     Delete "__TEST_DIR__\registration"
@@ -223,14 +255,12 @@ try {
             Assert-ProgramFiles $true
         } finally { $locked.Dispose() }
     }
-    Invoke-SetupCheck remove allow done
-    Assert-ProgramFiles $false
+    Invoke-LateReaderRemoval
     [IO.File]::WriteAllText($old, 'old app')
     Invoke-SetupCheck replace-silent allow done @('/S')
     if (Test-Path -LiteralPath $old) { throw 'Silent upgrade missed the original app.' }
     Assert-ProgramFiles $true
-    Invoke-SetupCheck remove allow '' @('/S')
-    Assert-ProgramFiles $false
+    Invoke-LateReaderRemoval -Silent
     Invoke-SetupCheck install allow done
     Assert-ProgramFiles $true
     Invoke-SetupCheck remove allow done

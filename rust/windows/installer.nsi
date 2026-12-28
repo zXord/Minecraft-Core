@@ -150,6 +150,41 @@ FunctionEnd
     ClearErrors
 !macroend
 
+; A reader can briefly lock a file after preflight, especially when the
+; shortcut helper has just run from the installed executable. Only retry
+; access or sharing failures. Never defer deletion to a reboot or delete
+; a second time after Windows has accepted the first request.
+!macro RemoveInstalledFile name label
+    StrCpy $5 40
+    StrCpy $6 0
+    check_${label}:
+    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\${name}") i .r3 ?e'
+    Pop $4
+    StrCmp $3 -1 0 present_${label}
+    StrCmp $4 2 removed_${label}
+    StrCmp $4 3 removed_${label} error_${label}
+    present_${label}:
+    IntOp $3 $3 & 0x411
+    StrCmp $3 0 0 failed
+    StrCmp $6 1 wait_${label}
+    System::Call 'kernel32::DeleteFileW(w "$INSTDIR\${name}") i .r3 ?e'
+    Pop $4
+    StrCmp $3 0 error_${label}
+    StrCpy $6 1
+    Goto check_${label}
+    error_${label}:
+    StrCmp $4 5 wait_${label}
+    StrCmp $4 32 wait_${label}
+    StrCmp $4 33 0 failed
+    wait_${label}:
+    StrCmp $5 0 failed
+    IntOp $5 $5 - 1
+    Sleep 100
+    Goto check_${label}
+    removed_${label}:
+    ClearErrors
+!macroend
+
 Section "Core Launcher"
     InitPluginsDir
     SetOutPath "$PLUGINSDIR"
@@ -225,13 +260,10 @@ Section "Uninstall"
     remove:
     !insertmacro CheckProgramFiles
     !insertmacro RemoveShortcuts
-    Delete "$INSTDIR\minecraft-core.exe"
-    IfFileExists "$INSTDIR\minecraft-core.exe" failed
-    Delete "$INSTDIR\Third-party notices.txt"
-    IfFileExists "$INSTDIR\Third-party notices.txt" failed
+    !insertmacro RemoveInstalledFile "minecraft-core.exe" program
+    !insertmacro RemoveInstalledFile "Third-party notices.txt" notices
     !insertmacro UnregisterApp
-    Delete "$INSTDIR\Uninstall.exe"
-    IfFileExists "$INSTDIR\Uninstall.exe" failed
+    !insertmacro RemoveInstalledFile "Uninstall.exe" uninstaller
     RMDir "$INSTDIR"
     !insertmacro FinishWizard done
     StrCmp $9 0 success

@@ -31,6 +31,21 @@ fn main() {
         .unwrap();
         return;
     }
+    if args[0] == "--brief-lock" {
+        use std::os::windows::fs::OpenOptionsExt;
+        // A reader acquires the installed executable after the initial
+        // preflight, while the shortcut helper is finishing.
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(test.join("App folder/minecraft-core.exe"))
+            .unwrap();
+        fs::write(test.join("reader-ready"), "").unwrap();
+        std::thread::sleep(Duration::from_millis(650));
+        drop(reader);
+        fs::write(test.join("reader-finished"), "").unwrap();
+        return;
+    }
     if args[0] == "--hold" {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(15) {
